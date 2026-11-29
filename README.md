@@ -9,7 +9,7 @@ audio-file decode and encode, system-audio capture, and a hierarchical mixing bu
 
 broaudio is one of the engine libraries of the
 [bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md):
-[bro](https://github.com/wlejon/bro) links it under `BRO_WITH_AUDIO` and exposes it to apps as
+[bro](https://github.com/wlejon/bro) links it and exposes it to apps as
 `AudioContext` through the JavaScript binding in `src/api/` (`broaudio_api`), and
 [brosoundml](https://github.com/wlejon/brosoundml) builds on it. It depends on
 [bromath](https://github.com/wlejon/bromath); the binding needs

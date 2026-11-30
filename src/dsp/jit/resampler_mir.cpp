@@ -392,13 +392,19 @@ KernelOptions makeCpuSimdKernelOptions()
     return opts;
 }
 
-GpuTargetArtifacts compileGpuTargetsFromMir(Function* fn, Module& mod, uint32_t localSizeX)
+GpuTargetArtifacts compileGpuTargetsFromMir(
+    Function* fn,
+    Module& mod,
+    uint32_t localSizeX,
+    const brass::verify::GpuKernelContract* contract = nullptr)
 {
     GpuTargetArtifacts out;
     brass::GpuOptOptions gopt;
     gopt.enable_gpu_superopt = true;
     gopt.enable_small_loop_unroll = true;
     gopt.enable_load_coalesce = true;
+    gopt.enable_proof_guided_opt = (contract != nullptr);
+    gopt.contract = contract;
     brass::optimize_gpu_function(*fn, mod, gopt);
     fn->rebuild_cfg_predecessors();
 
@@ -631,14 +637,16 @@ GpuTargetArtifacts compileResampleMixGpuTargets(MirResampleMode mode, uint32_t l
 {
     Module mod("resampler_mix_gpu_mod");
     Function* fn = buildResampleMixGpuMir(mode, mod);
-    return compileGpuTargetsFromMir(fn, mod, localSizeX);
+    const brass::verify::GpuKernelContract contract = resampler_mix_gpu_contract(mode);
+    return compileGpuTargetsFromMir(fn, mod, localSizeX, &contract);
 }
 
 GpuTargetArtifacts compileStereoMixGpuTargets(uint32_t localSizeX)
 {
     Module mod("stereo_mix_gpu_mod");
     Function* fn = buildStereoMixGpuMir(mod);
-    return compileGpuTargetsFromMir(fn, mod, localSizeX);
+    const brass::verify::GpuKernelContract contract = stereo_mix_gpu_contract();
+    return compileGpuTargetsFromMir(fn, mod, localSizeX, &contract);
 }
 
 brass::verify::GpuKernelContract resampler_mix_gpu_contract(MirResampleMode mode)

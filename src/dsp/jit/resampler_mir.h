@@ -13,6 +13,7 @@
 #include <brass/target/msl_target.hpp>
 #include <brass/target/ptx_target.hpp>
 #include <brass/target/spirv_target.hpp>
+#include <brass/verify/gpu_kernel_prover.hpp>
 #endif
 
 namespace broaudio {
@@ -108,6 +109,9 @@ std::shared_ptr<brass::codegen::KernelFunction> compileStereoMixCpuKernel();
 // Verify GPU portability and compile single-source GPU MIR to SPIR-V, PTX, and MSL.
 GpuTargetArtifacts compileResampleMixGpuTargets(MirResampleMode mode, uint32_t localSizeX = 256);
 GpuTargetArtifacts compileStereoMixGpuTargets(uint32_t localSizeX = 256);
+
+brass::verify::GpuKernelContract resampler_mix_gpu_contract(MirResampleMode mode);
+brass::verify::GpuKernelContract stereo_mix_gpu_contract();
 
 // Execute a compiled SPIR-V resampler+mix kernel on Vulkan (requires brass::gpu::vulkan_available()).
 bool runResampleMixVulkan(

@@ -641,6 +641,37 @@ GpuTargetArtifacts compileStereoMixGpuTargets(uint32_t localSizeX)
     return compileGpuTargetsFromMir(fn, mod, localSizeX);
 }
 
+brass::verify::GpuKernelContract resampler_mix_gpu_contract(MirResampleMode mode)
+{
+    brass::verify::GpuKernelContract c;
+    c.local_size_x = 256;
+    c.buffers = {
+        {0, 0, 3, 4, 4, -1, -1, 2},
+        {2, 0, 4, 4, 4, -1, -1, 2},
+    };
+    if (mode == MirResampleMode::WindowedSinc) {
+        const uint64_t tblBytes = static_cast<uint64_t>(kMirSincNumPhases) * kMirSincKernelSize * sizeof(float);
+        c.buffers.push_back({1, tblBytes, -1, 4, 4, -1, -1, 1});
+    }
+    c.param_constraints = {
+        {3, UINT32_MAX, 1, 0},
+        {4, UINT32_MAX, 1, 0},
+    };
+    return c;
+}
+
+brass::verify::GpuKernelContract stereo_mix_gpu_contract()
+{
+    brass::verify::GpuKernelContract c;
+    c.local_size_x = 256;
+    c.buffers = {
+        {0, 0, 2, 4, 4, -1, -1, 2},
+        {1, 0, 2, 4, 4, -1, -1, 2},
+    };
+    c.param_constraints = {{2, UINT32_MAX, 1, 0}};
+    return c;
+}
+
 bool runResampleMixVulkan(
     const brass::target::SpirvKernel& kernel,
     const float* inputInterleavedStereo,
@@ -693,6 +724,22 @@ bool runResampleMixVulkan(
         return fail("Vulkan filterTable zero failed: " + vulkan_last_error());
     }
     if (!outBuf.zero()) return fail("Vulkan output zero failed: " + vulkan_last_error());
+
+    {
+        const MirResampleMode cmode = (filterTable && filterTableSize > 0)
+            ? MirResampleMode::WindowedSinc : MirResampleMode::Linear;
+        const brass::verify::GpuDispatchArg cargs[5] = {
+            brass::verify::GpuDispatchArg::buffer(inBytes),
+            brass::verify::GpuDispatchArg::buffer(filterTable ? filterTableSize * sizeof(float) : 0u),
+            brass::verify::GpuDispatchArg::buffer(outBytes),
+            brass::verify::GpuDispatchArg::scalar(static_cast<uint64_t>(inputFrames)),
+            brass::verify::GpuDispatchArg::scalar(static_cast<uint64_t>(outputFrames)),
+        };
+        std::string cerr;
+        if (!brass::verify::validate_gpu_dispatch_contract(resampler_mix_gpu_contract(cmode), cargs, &cerr)) {
+            return fail("Resampler dispatch contract violation: " + cerr);
+        }
+    }
 
     uint32_t block = kernel.local_size[0] ? kernel.local_size[0] : 256u;
     uint32_t grid = (static_cast<uint32_t>(outputFrames) + block - 1u) / block;
@@ -748,6 +795,18 @@ bool runStereoMixVulkan(
     }
     if (!inBuf.upload(inputInterleavedStereo, bytes) || !outBuf.zero()) {
         return fail("Vulkan buffer init failed: " + vulkan_last_error());
+    }
+
+    {
+        const brass::verify::GpuDispatchArg cargs[3] = {
+            brass::verify::GpuDispatchArg::buffer(bytes),
+            brass::verify::GpuDispatchArg::buffer(bytes),
+            brass::verify::GpuDispatchArg::scalar(static_cast<uint64_t>(numFrames)),
+        };
+        std::string cerr;
+        if (!brass::verify::validate_gpu_dispatch_contract(stereo_mix_gpu_contract(), cargs, &cerr)) {
+            return fail("StereoMix dispatch contract violation: " + cerr);
+        }
     }
 
     uint32_t block = kernel.local_size[0] ? kernel.local_size[0] : 256u;

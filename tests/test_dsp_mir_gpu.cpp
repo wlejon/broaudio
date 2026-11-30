@@ -70,8 +70,7 @@ void verifyGpuMirFormally(
     const GpuTargetArtifacts& art,
     brass::Function* mirFn,
     const char* label,
-    const std::vector<brass::verify::GpuBufferSpec>& buffers,
-    const std::vector<brass::verify::GpuParamConstraint>& constraints)
+    const brass::verify::GpuKernelContract& contract)
 {
     ASSERT_TRUE(mirFn != nullptr);
     brass::DiagnosticReporter mirDiag;
@@ -89,12 +88,8 @@ void verifyGpuMirFormally(
     ASSERT_TRUE(rep.barriers_uniform);
     ASSERT_TRUE(rep.div_sqrt_ok);
 
-    brass::verify::GpuProverOptions opts;
+    brass::verify::GpuProverOptions opts = contract.to_prover_options(2, 4000);
     opts.local_size_x = std::max(1u, rep.local_size[0]);
-    opts.loop_unroll_bound = 2;
-    opts.max_sat_conflicts = 4000;
-    opts.buffers = buffers;
-    opts.param_constraints = constraints;
 
     auto spvBar = brass::verify::verify_spirv_barrier_uniformity(spvMod, opts);
     ASSERT_TRUE(spvBar.is_uniform());
@@ -190,19 +185,7 @@ void runModeParityAndGpuTest(MirResampleMode mode, const char* label, int inRate
     {
         brass::Module verifyMod("resample_verify_mod");
         brass::Function* mirFn = buildResampleMixGpuMir(mode, verifyMod);
-        std::vector<brass::verify::GpuBufferSpec> bufs = {
-            {0, 0, 3, 4, 4, -1, -1, 2},
-            {2, 0, 4, 4, 4, -1, -1, 2},
-        };
-        if (mode == MirResampleMode::WindowedSinc) {
-            const uint64_t tblBytes = static_cast<uint64_t>(kMirSincNumPhases) * kMirSincKernelSize * sizeof(float);
-            bufs.push_back({1, tblBytes, -1, 4, 4, -1, -1, 1});
-        }
-        std::vector<brass::verify::GpuParamConstraint> pcs = {
-            {3, UINT32_MAX, 1, 0},
-            {4, UINT32_MAX, 1, 0},
-        };
-        verifyGpuMirFormally(gpuArt, mirFn, label, bufs, pcs);
+        verifyGpuMirFormally(gpuArt, mirFn, label, resampler_mix_gpu_contract(mode));
     }
 
     // 3. Vulkan GPU execution parity vs CPU (when Vulkan is available)
@@ -320,10 +303,7 @@ TEST(stereo_mix_mir_cpu_gpu_parity)
     {
         brass::Module verifyMod("stereo_verify_mod");
         brass::Function* mirFn = buildStereoMixGpuMir(verifyMod);
-        verifyGpuMirFormally(
-            gpuArt, mirFn, "stereo_mix",
-            {{0, 0, 2, 4, 4, -1, -1, 2}, {1, 0, 2, 4, 4, -1, -1, 2}},
-            {{2, UINT32_MAX, 1, 0}});
+        verifyGpuMirFormally(gpuArt, mirFn, "stereo_mix", stereo_mix_gpu_contract());
     }
 
     if (brass::gpu::vulkan_available()) {

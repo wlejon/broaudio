@@ -12,7 +12,15 @@
 #if BROAUDIO_HAS_JIT
 #include <brass/gpu/vulkan_driver.hpp>
 #include <brass/mir/builder.hpp>
+#include <brass/mir/gpu_opt.hpp>
 #include <brass/mir/gpu_portability.hpp>
+#include <brass/mir/module.hpp>
+#include <brass/mir/verifier.hpp>
+#include <brass/target/ptx/ptx_isel.hpp>
+#include <brass/target/ptx/ptx_verifier.hpp>
+#include <brass/target/spirv/spirv_binary_reader.hpp>
+#include <brass/target/spirv/spirv_ir.hpp>
+#include <brass/verify/gpu_kernel_prover.hpp>
 #endif
 
 using namespace broaudio;
@@ -56,6 +64,71 @@ void verifyGpuArtifactsValid(const GpuTargetArtifacts& art, const char* label)
     ASSERT_TRUE(art.ptx.find(".entry") != std::string::npos);
     ASSERT_TRUE(!art.msl.source.empty());
     ASSERT_TRUE(art.msl.source.find("kernel void") != std::string::npos);
+}
+
+void verifyGpuMirFormally(
+    const GpuTargetArtifacts& art,
+    brass::Function* mirFn,
+    const char* label,
+    const std::vector<brass::verify::GpuBufferSpec>& buffers,
+    const std::vector<brass::verify::GpuParamConstraint>& constraints)
+{
+    ASSERT_TRUE(mirFn != nullptr);
+    brass::DiagnosticReporter mirDiag;
+    ASSERT_TRUE(brass::verify_function(*mirFn, &mirDiag));
+
+    brass::spirv::Module spvMod;
+    std::string err;
+    ASSERT_TRUE(brass::spirv::parse_binary(art.spirv.words, spvMod, &err));
+    ASSERT_TRUE(brass::spirv::verify_spirv_structural(spvMod, &err));
+
+    const auto rep = brass::verify::prove_spirv_shader_safety(spvMod);
+    ASSERT_TRUE(rep.structural_ok);
+    ASSERT_TRUE(rep.dominance_ok);
+    ASSERT_TRUE(rep.shared_bounds_ok);
+    ASSERT_TRUE(rep.barriers_uniform);
+    ASSERT_TRUE(rep.div_sqrt_ok);
+
+    brass::verify::GpuProverOptions opts;
+    opts.local_size_x = std::max(1u, rep.local_size[0]);
+    opts.loop_unroll_bound = 2;
+    opts.max_sat_conflicts = 4000;
+    opts.buffers = buffers;
+    opts.param_constraints = constraints;
+
+    auto spvBar = brass::verify::verify_spirv_barrier_uniformity(spvMod, opts);
+    ASSERT_TRUE(spvBar.is_uniform());
+
+    auto spvMem = brass::verify::verify_spirv_memory_safety(spvMod, opts);
+    ASSERT_FALSE(spvMem.is_counterexample());
+    ASSERT_TRUE(spvMem.violations.empty());
+    ASSERT_TRUE(spvMem.is_safe() || spvMem.status == brass::verify::EquivStatus::Unknown);
+    ASSERT_TRUE(spvMem.global_accesses_proven > 0);
+
+    brass::GpuOptOptions gopt;
+    gopt.enable_gpu_superopt = true;
+    gopt.enable_small_loop_unroll = true;
+    gopt.enable_load_coalesce = true;
+    brass::optimize_gpu_function(*mirFn, *mirFn->parent(), gopt);
+    mirFn->rebuild_cfg_predecessors();
+    ASSERT_TRUE(brass::verify_function(*mirFn, &mirDiag));
+
+    brass::ptx::PtxISel isel;
+    brass::ptx::Function ptxFn = isel.lower(*mirFn);
+    auto ptxDiags = brass::ptx::verify(ptxFn);
+    ASSERT_TRUE(ptxDiags.empty());
+
+    auto ptxBar = brass::verify::verify_ptx_barrier_uniformity(ptxFn, opts);
+    ASSERT_TRUE(ptxBar.is_uniform());
+
+    auto ptxMem = brass::verify::verify_ptx_memory_safety(ptxFn, opts);
+    ASSERT_FALSE(ptxMem.is_counterexample());
+    ASSERT_TRUE(ptxMem.violations.empty());
+    ASSERT_TRUE(ptxMem.is_safe() || ptxMem.status == brass::verify::EquivStatus::Unknown);
+    std::printf("  [verify]  %-14s spv_global=%u spv_align=%u ptx_global=%u spv_status=%d ptx_status=%d\n",
+                label, spvMem.global_accesses_proven, spvMem.alignments_proven,
+                ptxMem.global_accesses_proven,
+                static_cast<int>(spvMem.status), static_cast<int>(ptxMem.status));
 }
 
 void runModeParityAndGpuTest(MirResampleMode mode, const char* label, int inRate, int outRate, int inFrames)
@@ -113,6 +186,24 @@ void runModeParityAndGpuTest(MirResampleMode mode, const char* label, int inRate
     std::printf("  [gpu-mir] %-14s portable=1, spirv=%zu words (%u B push), ptx=%zu B, msl=%zu B\n",
                 label, gpuArt.spirv.words.size(), gpuArt.spirv.push_constant_bytes,
                 gpuArt.ptx.size(), gpuArt.msl.source.size());
+
+    {
+        brass::Module verifyMod("resample_verify_mod");
+        brass::Function* mirFn = buildResampleMixGpuMir(mode, verifyMod);
+        std::vector<brass::verify::GpuBufferSpec> bufs = {
+            {0, 0, 3, 4, 4, -1, -1, 2},
+            {2, 0, 4, 4, 4, -1, -1, 2},
+        };
+        if (mode == MirResampleMode::WindowedSinc) {
+            const uint64_t tblBytes = static_cast<uint64_t>(kMirSincNumPhases) * kMirSincKernelSize * sizeof(float);
+            bufs.push_back({1, tblBytes, -1, 4, 4, -1, -1, 1});
+        }
+        std::vector<brass::verify::GpuParamConstraint> pcs = {
+            {3, UINT32_MAX, 1, 0},
+            {4, UINT32_MAX, 1, 0},
+        };
+        verifyGpuMirFormally(gpuArt, mirFn, label, bufs, pcs);
+    }
 
     // 3. Vulkan GPU execution parity vs CPU (when Vulkan is available)
     if (brass::gpu::vulkan_available()) {
@@ -225,6 +316,15 @@ TEST(stereo_mix_mir_cpu_gpu_parity)
     std::printf("  [gpu-mir] stereo_mix     portable=1, spirv=%zu words (%u B push), ptx=%zu B, msl=%zu B\n",
                 gpuArt.spirv.words.size(), gpuArt.spirv.push_constant_bytes,
                 gpuArt.ptx.size(), gpuArt.msl.source.size());
+
+    {
+        brass::Module verifyMod("stereo_verify_mod");
+        brass::Function* mirFn = buildStereoMixGpuMir(verifyMod);
+        verifyGpuMirFormally(
+            gpuArt, mirFn, "stereo_mix",
+            {{0, 0, 2, 4, 4, -1, -1, 2}, {1, 0, 2, 4, 4, -1, -1, 2}},
+            {{2, UINT32_MAX, 1, 0}});
+    }
 
     if (brass::gpu::vulkan_available()) {
         std::vector<float> gpuOut;

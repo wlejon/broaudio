@@ -102,7 +102,7 @@ void verifyGpuMirFormally(
     auto spvMem = brass::verify::verify_spirv_memory_safety(spvMod, opts);
     ASSERT_FALSE(spvMem.is_counterexample());
     ASSERT_TRUE(spvMem.violations.empty());
-    ASSERT_TRUE(spvMem.is_safe() || spvMem.status == brass::verify::EquivStatus::Unknown);
+    ASSERT_TRUE(spvMem.is_safe());
     ASSERT_TRUE(spvMem.global_accesses_proven > 0);
 
     brass::GpuOptOptions gopt;
@@ -124,7 +124,7 @@ void verifyGpuMirFormally(
     auto ptxMem = brass::verify::verify_ptx_memory_safety(ptxFn, opts);
     ASSERT_FALSE(ptxMem.is_counterexample());
     ASSERT_TRUE(ptxMem.violations.empty());
-    ASSERT_TRUE(ptxMem.is_safe() || ptxMem.status == brass::verify::EquivStatus::Unknown);
+    ASSERT_TRUE(ptxMem.is_safe());
     std::printf("  [verify]  %-14s spv_global=%u spv_align=%u ptx_global=%u spv_status=%d ptx_status=%d\n",
                 label, spvMem.global_accesses_proven, spvMem.alignments_proven,
                 ptxMem.global_accesses_proven,

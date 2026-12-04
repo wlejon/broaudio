@@ -262,7 +262,12 @@ FitResult fit(const std::shared_ptr<const SynthGraph>& graph, const FitOptions& 
             r.stop = "time";
             break;
         }
-        const std::vector<std::vector<double>> xs = cma->ask(rng);
+        std::vector<std::vector<double>> xs = cma->ask(rng);
+        // The start itself is the first generation's last candidate, so a
+        // fit started from a good guess never returns anything worse than
+        // it. It is the mean, a step of zero: it moves neither the mean nor
+        // the covariance, only competes for the result.
+        if (r.generations == 0) xs.back() = pl.start;
         const int tasks = lam * S;
         std::vector<Clip> clips(tasks);
         std::vector<double> internal(tasks, 0.0);

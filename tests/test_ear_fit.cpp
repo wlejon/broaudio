@@ -337,6 +337,27 @@ TEST(held_parameters_stay_fixed)
     PASS();
 }
 
+TEST(never_worse_than_its_start)
+{
+    auto g = SynthGraph::fromJson(kPluck);
+    const ear::Clip ref = render(g, {{g->paramIndex("o.freq"), 587.0f}, {g->paramIndex("ae.decay"), 0.18f}});
+    ear::FitOptions o;
+    o.params = {{"o.freq"}, {"ae.decay"}};
+    o.params[0].start = 587.0;   // the truth, searched with a wide first step
+    o.params[1].start = 0.18;
+    o.reference = &ref;
+    o.sigma = 0.3;
+    o.population = 8;
+    o.maxEvaluations = 8;        // one generation
+    const ear::FitResult r = ear::fit(g, o);
+    printFit("pluck started at the truth, one generation", r);
+    ASSERT_EQ(r.generations, 1);
+    ASSERT_LT(r.distance, 1e-4);
+    ASSERT_NEAR(r.values[0], 587.0, 1e-2);
+    ASSERT_NEAR(r.values[1], 0.18, 1e-5);
+    PASS();
+}
+
 TEST(external_scorer_sees_batches_on_the_calling_thread)
 {
     auto g = SynthGraph::fromJson(kPluck);

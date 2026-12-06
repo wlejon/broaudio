@@ -7,21 +7,13 @@
 A real-time audio engine library in C++20 with a lock-free, audio-thread-safe design. It covers synthesis, sample playback, streaming sources, effects, spatial audio, MIDI,
 audio-file decode and encode, system-audio capture, and a hierarchical mixing bus.
 
-broaudio is one of the engine libraries of the
-[bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md):
-[bro](https://github.com/wlejon/bro) links it and exposes it to apps as
-`AudioContext` through the JavaScript binding in `src/api/` (`broaudio_api`), and
-[brosoundml](https://github.com/wlejon/brosoundml) builds on it. It depends on
-[bromath](https://github.com/wlejon/bromath); the binding needs
-[bronze](https://github.com/wlejon/bronze) and [brass](https://github.com/wlejon/brass), and brass
-also JIT-compiles fused bus effect chains to native kernels.
+`broaudio` is part of the [bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md): [bro](https://github.com/wlejon/bro) exposes it as `AudioContext` via `src/api/` (`broaudio_api`), and [brosoundml](https://github.com/wlejon/brosoundml) builds on it.
 
-**Platforms.** Built and tested on Windows (MSVC), Linux (GCC and Clang) and macOS (arm64). Device
-I/O goes through a backend-neutral layer (`include/broaudio/device.h`): a native PipeWire client
-on Linux when a daemon is reachable, SDL3 on Windows and macOS and as the Linux fallback, and a
-null backend for tests. SDL is a private dependency; no public header names it. System-audio capture is platform-specific: WASAPI loopback
-on Windows, CoreAudio process taps on macOS 14.2+, the PulseAudio monitor source on Linux (which
-covers pipewire-pulse; no per-application capture there). Everything runs on the CPU.
+It depends on [bromath](https://github.com/wlejon/bromath); the JS binding uses [bronze](https://github.com/wlejon/bronze) and [brass](https://github.com/wlejon/brass), and `brass` also JIT-compiles fused bus effect chains to native kernels.
+
+- **Platforms**: CPU-only; built and tested on Windows (MSVC), Linux (GCC/Clang), and macOS (arm64).
+- **Device I/O (`include/broaudio/device.h`)**: native PipeWire on Linux when reachable, SDL3 on Windows/macOS and as Linux fallback, plus a null backend for tests. SDL is private and absent from public headers.
+- **System-audio capture**: WASAPI loopback on Windows, CoreAudio process taps on macOS 14.2+, and PulseAudio monitor source on Linux (covering `pipewire-pulse`; no per-app capture on Linux).
 
 ## Documentation
 
@@ -76,13 +68,9 @@ cmake --build build
 ctest --test-dir build
 ```
 
-Requires a C++20 compiler and CMake 3.24+. A plain `git clone` is enough: there are no
-submodules. The dependencies ([`bromath`](https://github.com/wlejon/bromath), libremidi, and
-[bronze](https://github.com/wlejon/bronze) with [brass](https://github.com/wlejon/brass) for the
-JavaScript binding) resolve the way every repo in the ecosystem resolves one
-(`cmake/bro_deps.cmake`): an existing target, then a working tree at `../<name>`, then the commit
-`CMakeLists.txt` pins, fetched at configure. SDL3 is an installed package when one is found,
-otherwise the pinned SDL is built too. To consume it from another project:
+Requires a C++20 compiler and CMake 3.24+ (no git submodules). Dependencies (`bromath`, `libremidi`, `SDL3`, and `bronze`/`brass` for the JS binding) resolve from existing targets, sibling checkouts at `../<name>`, or are fetched at configure time via `cmake/bro_deps.cmake`.
+
+To consume `broaudio` from another CMake project:
 
 ```cmake
 add_subdirectory(broaudio)

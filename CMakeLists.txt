@@ -72,11 +72,20 @@ if(BROAUDIO_MIDI)
     bro_dependency(libremidi GITHUB celtera/libremidi REF 6e8dccd92386311413d8d737ef223dfb71a2d0de THIRD_PARTY
                    TARGET libremidi::libremidi
                    OPTIONS LIBREMIDI_NO_JACK=ON LIBREMIDI_NO_PIPEWIRE=ON LIBREMIDI_NO_NETWORK=ON
-                           LIBREMIDI_NO_KEYBOARD=ON)
+                           LIBREMIDI_NO_KEYBOARD=ON LIBREMIDI_NO_BOOST=ON)
     set(CMAKE_MODULE_PATH "${_broaudio_module_path}")
     if(NOT TARGET libremidi::libremidi)
         set(BROAUDIO_MIDI OFF)
         message(STATUS "broaudio: libremidi not found, MIDI support disabled")
+    else()
+        # libremidi's config.hpp picks boost::variant2 over std::variant by
+        # __has_include alone, so a consumer with Boost on its include path (a
+        # classic-mode vcpkg tree) would call midi_in/observer constructors the
+        # library, built without it, does not export. Fix the choice for both.
+        get_target_property(_broaudio_remidi libremidi::libremidi ALIASED_TARGET)
+        if(_broaudio_remidi)
+            target_compile_definitions(${_broaudio_remidi} PUBLIC LIBREMIDI_NO_BOOST_VARIANT2)
+        endif()
     endif()
 endif()
 

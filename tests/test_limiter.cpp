@@ -65,6 +65,34 @@ TEST(limiter_brickwall_never_exceeds_threshold) {
     PASS();
 }
 
+// The gain ramps down ahead of a peak rather than stepping: a quiet signal
+// before a loud burst comes out falling smoothly, every frame's change a
+// small share of the whole reduction, and the burst still comes out at the
+// threshold.
+TEST(limiter_attack_ramps_without_steps) {
+    Limiter lim(SR, 1);
+    lim.setThreshold(-3.0f);
+    const float threshLin = std::pow(10.0f, -3.0f / 20.0f);
+    const int quiet = 4000, loud = 2000;
+    std::vector<float> buf(quiet + loud);
+    for (int i = 0; i < quiet; i++) buf[i] = 0.1f;
+    for (int i = quiet; i < quiet + loud; i++) buf[i] = 4.0f;
+    lim.process(buf.data(), quiet + loud);
+
+    // (5 ms of lookahead: the quiet signal's last frames are what the gain
+    // falls over before the burst comes out of the delay line.)
+    const int delay = static_cast<int>(5.0f * 0.001f * SR);
+    float maxStep = 0.0f;
+    for (int i = 1000; i < quiet + delay; i++) maxStep = std::max(maxStep, std::fabs(buf[i] - buf[i - 1]));
+    // Stepped, the whole reduction (0.1 * (1 - 0.177) = 0.082) fell in one frame.
+    ASSERT_LT(maxStep, 0.082f / 20.0f);
+    float peak = 0.0f;
+    for (int i = quiet + delay; i < quiet + loud; i++) peak = std::max(peak, std::fabs(buf[i]));
+    ASSERT_LT(peak, threshLin + 1e-4f);
+    ASSERT_GT(peak, threshLin - 0.01f);
+    PASS();
+}
+
 TEST(limiter_disabled_passes_through) {
     Limiter lim(SR, 1);
     lim.setEnabled(false);

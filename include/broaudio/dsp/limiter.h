@@ -22,11 +22,10 @@ inline float softLimit(float x) {
 
 // Brickwall lookahead peak limiter.
 //
-// Scans ahead by `lookAhead` ms to find the true peak, then applies
-// gain reduction so the delayed output never exceeds the threshold.
-// Attack is instantaneous (the lookahead provides smoothing), release
-// is configurable. This guarantees the output cannot clip regardless
-// of how hot the input signal is.
+// Delays the signal by `lookAhead` ms and ramps the gain down across that
+// lookahead so it reaches each peak's requirement as the peak comes out:
+// the delayed output never exceeds the threshold, however hot the input,
+// and the gain moves without steps (limiter.cpp). Release is configurable.
 class Limiter {
 public:
     Limiter(int sampleRate = 44100, int channels = 2);
@@ -59,11 +58,13 @@ private:
     size_t delayLen_ = 0;   // in samples (frames * channels)
     size_t delayPos_ = 0;
 
-    // Lookahead peak buffer: circular buffer of per-frame peak values
-    // used to find the true peak within the lookahead window.
-    std::vector<float> peakBuf_;
-    size_t peakLen_ = 0;    // in frames
-    size_t peakPos_ = 0;
+    // The window (lookahead frames + 1): each frame's required gain, and that
+    // held at its window minimum, with the held gains' running sum.
+    std::vector<float> gainBuf_;
+    std::vector<float> holdBuf_;
+    double holdSum_ = 0.0;
+    size_t winLen_ = 0;     // in frames
+    size_t winPos_ = 0;
 
     int sampleRate_;
     int channels_;

@@ -17,8 +17,9 @@ with `-DFETCHCONTENT_SOURCE_DIR_<NAME>=<path>`). There are no submodules.
 
 - [`bromath`](https://github.com/wlejon/bromath), header-only math
 - [bronze](https://github.com/wlejon/bronze) and, through it, [brass](https://github.com/wlejon/brass),
-  for the JavaScript binding. They compile inside the build tree, with the same compiler and CRT.
+  for the JavaScript binding (`broaudio_api`) and for core `broaudio` JIT compilation (fused bus FX chains, per-voice spatial chains, `SynthGraph` layers, and verified JS/brokernel DSP kernels). They compile inside the build tree, with the same compiler and CRT.
 - libremidi, for MIDI input (`BROAUDIO_MIDI`)
+- [`brokernel`](https://github.com/wlejon/brokernel), optional (`BROAUDIO_WITH_BROKERNEL=ON`), for `std::dsp` block and scalar kernels (`KernelDsp` and `compileVerifiedBrokernelDsp`)
 
 ## Standalone
 
@@ -34,9 +35,7 @@ add_subdirectory(broaudio)
 target_link_libraries(your_app PRIVATE broaudio)
 ```
 
-The consumer must provide an SDL3 target (`SDL3::SDL3` or `SDL3::SDL3-static`) before adding the
-subdirectory. A `bromath::bromath` or bronze target that already exists is reused, and pins the
-top-level project declared first win over broaudio's own.
+If the consumer provides `SDL3::SDL3` or `SDL3::SDL3-static`, `bromath::bromath`, or `bronze`/`brass` targets before `add_subdirectory`, those targets are reused. Otherwise `broaudio` resolves them automatically via `find_package` or `bro_dependency` (fetching SDL3 at its pinned commit if absent). Pins declared first by the top-level project win over `broaudio`'s own.
 
 ## Options
 
@@ -46,7 +45,9 @@ top-level project declared first win over broaudio's own.
 | `BROAUDIO_WITH_OPUS` | `ON` | Ogg Opus decoding (file, memory and disk streaming) through broaudio's own Ogg demuxer over libopus: the consumer's `Opus::opus` target, else `find_package(Opus CONFIG)` (vcpkg `opus`). Defines `BROAUDIO_HAS_OPUS`; auto-off without libopus. |
 | (none) | | M4A/AAC: Media Foundation (`mfplat`, `mfuuid`) on Windows and AudioToolbox on macOS are always linked and define `BROAUDIO_HAS_AAC=1`; elsewhere it is 0 and M4A fails with a clear error. |
 | `BROAUDIO_PIPEWIRE` | `ON` | Native PipeWire device backend on Linux when `libpipewire-0.3` is found. Defines `BROAUDIO_HAS_PIPEWIRE` (private). |
-| `BROAUDIO_TESTS` | `ON` | Build the test suite (standalone builds only). |
+| `BROAUDIO_WITH_BROKERNEL` | `OFF` | Enable `brokernel` (`std::dsp`) DSP kernel support via `KernelDsp` and `compileVerifiedBrokernelDsp`. Defines `BROAUDIO_HAS_BROKERNEL=1`. |
+| `BROAUDIO_COVERAGE` | `OFF` | Instrument `broaudio` for gcov coverage (`--coverage -fprofile-update=atomic -O0 -g -UNDEBUG`, GCC/Clang top-level builds only). |
+| `BROAUDIO_TESTS` | `ON` | Build the test suite and `audio_device_probe` (standalone builds only). |
 
 If MIDI or Opus dependencies are missing, the option auto-disables with a status message rather
 than failing the configure.
@@ -71,5 +72,5 @@ counts, and any device events: `audio_device_probe --seconds 60 --mic --list`.
 
 ## Coverage
 
-CI runs a Debug `--coverage` build through gcovr on Linux and uploads an HTML report. On Windows,
+CI runs a `RelWithDebInfo` build with `-DBROAUDIO_COVERAGE=ON` (which scopes `--coverage -O0` to `broaudio` while keeping fetched dependencies uninstrumented) through `gcovr` on Linux and uploads an HTML report. On Windows,
 `pwsh scripts/coverage.ps1` produces the equivalent via OpenCppCoverage from a Debug build.

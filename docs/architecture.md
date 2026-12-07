@@ -3,30 +3,36 @@
 ## Signal flow
 
 ```
-Voices  ──┐
-Clips   ──┤
-Streams ──┼──▶ Bus (child) ──▶ Bus (master) ──▶ Limiter ──▶ Output
-Mic     ──┘         │                │
-                   FX chain         FX chain
-              (filter/delay/    (filter/delay/
-               comp/chorus/      comp/chorus/
-               distortion/       distortion/
-               reverb/EQ)        reverb/EQ)
+Voices / SynthGraph ──┐
+Clips               ──┤──▶ [Per-voice chain: source → air → delay → gain/pan → head+occlusion]
+Streams             ──┤                                       │
+Mic                 ──┘                                       ▼
+                                               Bus (child) ──▶ Bus (master) ──▶ Limiter ──▶ Output
+                                                   │                │
+                                                FX chain         FX chain
+                                      (filter/delay/comp/chorus/reverb/EQ/dist/convolution
+                                                  + VerifiedDspProcessor)
 ```
 
-Buses form a hierarchy under the master bus. Each bus runs its own FX chain, whose order is set by
-`setBusEffectOrder`, and can send to any other bus. The master bus feeds a lookahead limiter before
-output.
+Buses form a hierarchy under the master bus. Each bus runs its own 8-slot FX chain (filter, delay,
+compressor, chorus, reverb, equalizer, distortion, and partitioned convolution reverb), whose order
+is set by `setBusEffectOrder`, plus an optional lock-free `VerifiedDspProcessor` custom DSP stage,
+and can send to any other bus. When Brass JIT is available, active bus FX chains, per-voice spatial
+chains (`voice_jit`), and `SynthGraph` layers compile to native kernels off the audio thread and
+swap in lock-free while preserving bit-exact parity with the C++ reference paths. The master bus
+feeds a lookahead limiter before output.
 
 ## Threading model
 
 The audio callback is hard-realtime. It never locks, allocates, does I/O, or blocks. Scratch
 buffers are pre-allocated. Two mechanisms carry data across the boundary.
 
-**RCU snapshots.** Voice, clip, playback, and bus lists live in `AtomicSharedPtr`
-(`atomic_shared_ptr.h`) over an `RcuDomain` (`rcu.h`, QSBR). The main thread publishes a new list
-and retires the old one; the audio thread reads through a wait-free `ReadScope`. Reclamation runs
-from `Engine::update()`, which callers must tick from a non-audio thread.
+**RCU snapshots.** Voice, clip, playback, and bus lists — along with compiled JIT pipelines,
+`AirFilterTable` tables, `PartitionedConvolver` IRs, propagation delay buffers, and retired
+`VerifiedDspProcessor` kernels — live in `AtomicSharedPtr` (`atomic_shared_ptr.h`) over an
+`RcuDomain` (`rcu.h`, QSBR). The main thread publishes a new object or list and retires the old one;
+the audio thread reads through a wait-free `ReadScope`. Reclamation runs from `Engine::update()`,
+which callers must tick from a non-audio thread.
 
 **Atomic parameter structs.** Per-object params (`dsp/params.h`) are `std::atomic` fields with
 relaxed ordering, plus a `version` counter so the audio thread can batch-apply a coherent set of

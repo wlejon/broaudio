@@ -15,6 +15,11 @@ degradation).
 - **Pitch bend and pan**: per voice.
 - **Unison / supersaw**: 1-8 sub-oscillators per voice with configurable detune spread and stereo
   width, gain-normalized by `1/sqrt(N)`.
+- **Declarative synthesis graphs (`SynthGraph`, `include/broaudio/synth/synth_graph.h`)**:
+  JSON-described multi-layer procedural voices with per-parameter jitter, overrides, and seamless
+  crossfaded/cycle-snapped loops (`SynthLoopOptions`), playable live via `Engine::playSynth` or
+  rendered deterministically offline (`renderSynth`). Each layer shape compiles to a shared Brass
+  JIT kernel bit-exact with the C++ interpreter.
 
 ## Voice management
 
@@ -42,6 +47,16 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
 - **Distortion / waveshaper**: soft clip (tanh), hard clip, foldback, bitcrush, each with drive,
   mix, and output gain.
 - **Equalizer**: 7-band parametric (60 Hz to 16 kHz) with presets.
+- **Convolution reverb (`EffectSlot::Convolution`, 8th slot)**: uniformly partitioned overlap-save
+  FFT convolution (`PartitionedConvolver`, `include/broaudio/dsp/partitioned_convolver.h`, plus
+  standalone `ConvolutionReverb` in `convolution_reverb.h`). IRs are prepared off the audio thread
+  via `setBusConvolutionImpulse` and RCU-published lock-free.
+- **Verified custom DSP kernels (`VerifiedDspProcessor`, `include/broaudio/verified_dsp_kernel.h`)**:
+  compiles a statically checked JS DSP subset — or optional `brokernel` (`std::dsp`) scalar kernels
+  when `BROAUDIO_WITH_BROKERNEL=ON` — via Brass MIR + superoptimization + SMT proofs (zero-alloc,
+  NaN/Inf-free, speaker-protection amplitude clamp) and hot-swaps native kernels onto the audio
+  thread lock-free. `KernelDsp` (`include/broaudio/kernel_dsp.h`) also compiles 1D `brokernel`
+  block kernels with runtime `@knob` scalars.
 - **Master limiter**: lookahead peak limiter on the master bus.
 
 ## Mixing
@@ -97,8 +112,10 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
 - **Tags**: `readAudioTags` / `readAudioTagsFromMemory` (`broaudio/io/audio_tags.h`) read
   title, artist, album, album artist, track/disc (of total), year, genre, the front cover, and
   the length, rate, channels, bit rate and codec, from ID3v2.2–2.4 + ID3v1 (MP3), FLAC
-  comments and pictures, Ogg Vorbis/Opus comments, WAV LIST/INFO and id3 chunks, and MP4
-  `ilst` atoms, without decoding and without reading the whole file.
+  comments and pictures, Ogg Vorbis/Opus comments, WAV LIST/INFO and id3 chunks, MP4
+  `ilst` atoms, and Matroska/WebM (`Tags`/`SimpleTag`, image attachments, `Segment Info` duration,
+  first audio track via `SeekHead` without reading Clusters), without decoding and without reading
+  the whole file.
 - **Encode**: `saveWav` writes 32-bit float WAV; `exportRecordingToWav` dumps captured output.
 - **Offline resampling**: polyphase Kaiser-windowed sinc `resample()` for arbitrary ratios.
 
@@ -108,11 +125,22 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
 - **Per-source positioning**: on voices and on clip playback instances.
 - **Distance models**: linear, inverse, exponential, with configurable ref/max distance and rolloff.
 - **Angle-based stereo panning**: projects source direction onto the listener's right vector.
-- **Head-shadow model**: optional HRTF-style ILD plus a per-ear one-pole lowpass for front/back and
-  elevation cues, all caller-tunable.
-- **Doppler**: per-source and listener velocities with a global `setDopplerFactor`. Clips compose
-  the ratio into their resampling rate, voices fold it into pitch. The ratio is clamped to
-  [0.5, 2.0]. Streaming playbacks are not shifted, since their ring mixer has no resampler.
+- **Head-shadow and occlusion**: optional HRTF-style ILD plus a per-ear one-pole lowpass for
+  front/back and elevation cues, plus per-voice and per-playback occlusion
+  (`setVoiceSpatialOcclusion`, `setPlaybackSpatialOcclusion`).
+- **ISO 9613-1 air absorption (`spatial/air_absorption.h`)**: distance-dependent atmospheric
+  high-frequency attenuation parameterized by temperature, relative humidity, world scale
+  (`setSpatialMetresPerUnit`), and strength; a 7-section cascaded filter table is fitted off the
+  audio thread and RCU-published for RT-safe per-sample interpolation.
+- **Propagation delay and Doppler**: physical propagation delay (`setPlaybackSpatialPropagationDelay`,
+  `setSpatialSpeedOfSound`, `setSpatialMaxPropagationDelay`) runs a smoothed 4-point interpolated
+  delay line so one-shots arrive delayed by `distance / speedOfSound` and moving loops, clips, and
+  streams shift pitch smoothly (Doppler falls naturally out of the delay line, clamped to
+  `[0.5, 2.0]`, replacing rate-based Doppler on that playback). Without propagation delay,
+  `setDopplerFactor` applies velocity-based Doppler to voices and clips (not streams).
+- **Compiled per-voice chains (`spatial/voice_jit.h`)**: Brass JIT compiles SIMD air-absorption lane
+  kernels and per-shape chain kernels (delay, gain/pan, head+occlusion, bus/send taps) off the audio
+  thread with bit-exact parity against `spatial_chain.h`.
 
 ## MIDI
 
@@ -151,12 +179,14 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   wake-word detectors, live ASR, and custom analyzers. `injectMicSamples` drives the same tap chain
   from synthetic audio for headless and test use.
 - **Output recording**: captures up to 60 seconds of engine output.
-- **The ear** (`include/broaudio/ear/ear.h`, JS `bro.ear`): offline, deterministic judgement of a
-  finished clip. `measure` reports timing (peak, attack, tail, Schroeder T60), loudness (peak,
-  RMS, BS.1770 integrated LUFS), spectral centroid and flatness, tonality, and tracked partials
-  with ring times, harmonicity and a ring score; `compare` scores a clip against a reference
-  (loudness-normalised, onset-aligned, rate-matched) by envelope, spectrum and tonality;
-  `spectrogram` renders clips on shared axes into RGBA with a built-in font and PNG writer.
+- **The ear** (`include/broaudio/ear/ear.h`, `include/broaudio/ear/fit.h`, JS `bro.ear`): offline,
+  deterministic judgement and fitting of clips. `measure` reports timing (peak, attack, tail,
+  Schroeder T60), loudness (peak, RMS, BS.1770 integrated LUFS), spectral centroid and flatness,
+  tonality, and tracked partials with ring times, harmonicity and a ring score; `compare` scores a
+  clip against a reference (loudness-normalised, onset-aligned, rate-matched) by envelope, spectrum
+  and tonality; `spectrogram` renders clips on shared axes into RGBA with a built-in font and PNG
+  writer; `ear::fit` optimizes `SynthGraph` parameters with deterministic multi-threaded IPOP CMA-ES
+  against reference clips, measurement/band targets, or an external scorer.
 
 ## System-audio capture
 

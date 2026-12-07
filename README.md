@@ -4,12 +4,16 @@
 [![CodeQL](https://github.com/wlejon/broaudio/actions/workflows/codeql.yml/badge.svg)](https://github.com/wlejon/broaudio/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A real-time audio engine library in C++20 with a lock-free, audio-thread-safe design. It covers synthesis, sample playback, streaming sources, effects, spatial audio, MIDI,
-audio-file decode and encode, system-audio capture, and a hierarchical mixing bus.
+A real-time audio engine library in C++20 with a lock-free, audio-thread-safe design. It covers
+synthesis (oscillators, wavetables, and declarative `SynthGraph` voices), sample playback,
+streaming sources, effects (including partitioned convolution reverb and SMT-verified custom DSP
+kernels), physical spatial audio (occlusion, ISO 9613-1 air absorption, propagation delay), MIDI,
+audio-file decode/encode and tag reading (including Matroska/WebM), offline measurement and
+`ear::fit` parameter search, system-audio capture, and a hierarchical mixing bus.
 
 `broaudio` is part of the [bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md): [bro](https://github.com/wlejon/bro) exposes it as `AudioContext` via `src/api/` (`broaudio_api`), and [brosoundml](https://github.com/wlejon/brosoundml) builds on it.
 
-It depends on [bromath](https://github.com/wlejon/bromath); the JS binding uses [bronze](https://github.com/wlejon/bronze) and [brass](https://github.com/wlejon/brass), and `brass` also JIT-compiles fused bus effect chains to native kernels.
+It depends on [bromath](https://github.com/wlejon/bromath); the JS binding uses [bronze](https://github.com/wlejon/bronze) and [brass](https://github.com/wlejon/brass), and `brass` also JIT-compiles fused bus effect chains, per-voice spatial chains, `SynthGraph` layers, and verified JS/brokernel DSP kernels to native code.
 
 - **Platforms**: CPU-only; built and tested on Windows (MSVC), Linux (GCC/Clang), and macOS (arm64).
 - **Device I/O (`include/broaudio/device.h`)**: native PipeWire on Linux when reachable, SDL3 on Windows/macOS and as Linux fallback, plus a null backend for tests. SDL is private and absent from public headers.

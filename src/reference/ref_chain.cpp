@@ -210,28 +210,30 @@ HeardChain drawChain(const ChainPrior& p, uint64_t seed, int i) {
         if (u(g) < 0.3) c.highpassHz = logUniform(g, 30, 200);
         if (u(g) < 0.3) c.lowpassHz = logUniform(g, 6000, 18000);
     }
+    c.peakDbfs = between(-40, -3);
+    if (u(g) < p.limitChance) {
+        c.limit = 1 + static_cast<int>(u(g) * 3);
+        c.driveDb = between(0.0, p.driveMaxDb);
+    }
+    // Limiting the drop's peak by the drive lifts everything else by as much:
+    // what comes before the drop stays under the onset detector's 1% (-40 dB)
+    // of the peak that is left.
     if (u(g) < p.othersChance) {
         c.others = 1 + static_cast<int>(u(g) * kChainMaxOthers);
         for (int k = 0; k < c.others; ++k) {
             ChainOther& o = c.other[k];
             o.delayMs = between(-250, 420);
-            // Before the drop: under the onset detector's 1% of its peak (-40 dB), with room for the noise.
-            o.peakDb = o.delayMs < 0 ? between(-70, -46) : between(-40, -6);
+            o.peakDb = o.delayMs < 0 ? between(-70, -46) - c.driveDb : between(p.otherMinDb, p.otherMaxDb);
             for (int m = 0; m < kChainOtherModes; ++m) {
                 o.modeHz[m] = logUniform(g, 120, 9000);
-                o.decayMs[m] = logUniform(g, 8, 400);
+                o.decayMs[m] = logUniform(g, 8, p.otherMaxDecayMs);
             }
             o.clickShare = between(0.0, 0.8);
         }
     }
     if (u(g) < p.noiseChance) {
         c.noise = 1 + static_cast<int>(u(g) * 3);
-        c.noiseDb = between(p.noiseMinDb, p.noiseMaxDb);
-    }
-    c.peakDbfs = between(-40, -3);
-    if (u(g) < p.limitChance) {
-        c.limit = 1 + static_cast<int>(u(g) * 3);
-        c.driveDb = between(0.0, p.driveMaxDb);
+        c.noiseDb = between(p.noiseMinDb, p.noiseMaxDb) - c.driveDb;
     }
     c.leadMs = between(0.0, p.leadMaxMs);
     c.outputRate = u(g) < p.rate44Chance ? 44100 : 48000;

@@ -23,8 +23,9 @@
 //   others      other impacts (a few damped modes and a click) before or
 //               after the drop, and a white, pink or brown noise bed; those
 //               before the drop stay under the onset detector's 1% of the
-//               drop's peak (impactFeatures() aligns on the first sample
-//               past it), so the drop is still the event the features read
+//               drop's peak as the output stage leaves it (impactFeatures()
+//               aligns on the first sample past it), so the drop is still
+//               the event the features read
 //   output      a level in dBFS, broaudio's master Limiter, softLimit() or a
 //               hard clip driven past their threshold, leading silence of up
 //               to a few hundred ms, 48 or 44.1 kHz, float or 16-bit
@@ -101,13 +102,16 @@ struct ChainPrior {
     double busReverbChance = 0.35, noiseTailChance = 0.4;   // else no tail
     double rt60Min = 0.2, rt60Max = 2.0;        // log-uniform
     double drrMinDb = -12, drrMaxDb = 25;
-    double sendMin = 0.02, sendMax = 0.6;       // log-uniform
+    double sendMin = 0.02, sendMax = 0.35;      // log-uniform
     double eqChance = 0.6;
     double tiltMaxDbPerOctave = 2.5;
     double bellMaxDb = 6;
     double othersChance = 0.35;
+    double otherMinDb = -40, otherMaxDb = -12;   // peak of an impact after the drop, under the drop's
+    double otherMaxDecayMs = 250;
     double noiseChance = 0.5;
-    double noiseMinDb = -100, noiseMaxDb = -55;  // RMS under the drop's peak (peaks stay under -40 dB)
+    double noiseMinDb = -100, noiseMaxDb = -55;  // RMS under the drop's peak (peaks stay under -40 dB);
+                                                 // both less the limiter's drive
     double limitChance = 0.5;
     double driveMaxDb = 15;
     double leadMaxMs = 300;

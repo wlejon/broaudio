@@ -97,11 +97,39 @@ TEST(sounds_before_the_drop_leave_its_onset) {
     }
     c.noise = HeardChain::kPink;
     c.noiseDb = -60;
-    const auto y = hear(c, x.data(), x.size(), 48000);
     const ImpactFeatures fx = impactFeatures(x.data(), x.size(), 48000);
+    {
+        const auto y = hear(c, x.data(), x.size(), 48000);
+        const ImpactFeatures fy = impactFeatures(y.data(), y.size(), 48000);
+        // The grid still starts at the knock: its loud early cells line up.
+        ASSERT_NEAR(bandMean(fy, 0, 24, 6), bandMean(fx, 0, 24, 6), 3.0);
+    }
+    // Clipped 15 dB past full scale, with the lead's sounds at the ceilings
+    // drawChain leaves them under that drive.
+    c.limit = HeardChain::kHardClip;
+    c.driveDb = 15;
+    c.other[0].peakDb = -46 - c.driveDb;
+    c.noise = HeardChain::kWhite;
+    c.noiseDb = -55 - c.driveDb;
+    const auto y = hear(c, x.data(), x.size(), 48000);
     const ImpactFeatures fy = impactFeatures(y.data(), y.size(), 48000);
-    // The grid still starts at the knock: its loud early cells line up.
-    ASSERT_NEAR(bandMean(fy, 0, 24, 6), bandMean(fx, 0, 24, 6), 3.0);
+    std::printf("    clipped: first frames %.1f dB, clean %.1f dB\n", bandMean(fy, 0, 24, 6), bandMean(fx, 0, 24, 6));
+    ASSERT_NEAR(bandMean(fy, 0, 24, 6), bandMean(fx, 0, 24, 6), 6.0);  // the knock's first frames, not the lead's
+    PASS();
+}
+
+TEST(drawn_chains_keep_the_lead_under_the_onset_line) {
+    const ChainPrior prior;
+    int limited = 0;
+    for (int i = 0; i < 400; ++i) {
+        const HeardChain c = drawChain(prior, 11, i);
+        limited += c.limit != HeardChain::kNoLimit;
+        if (c.noise != HeardChain::kNoNoise) ASSERT_TRUE(c.noiseDb <= prior.noiseMaxDb - c.driveDb + 1e-9);
+        for (int k = 0; k < c.others; ++k) {
+            if (c.other[k].delayMs < 0) ASSERT_TRUE(c.other[k].peakDb <= -46 - c.driveDb + 1e-9);
+        }
+    }
+    ASSERT_GT(limited, 100);
     PASS();
 }
 

@@ -6,9 +6,42 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <future>
+#include <mutex>
+#include <vector>
 
 namespace broaudio {
+
+namespace {
+
+// Fitted air tables, kept for the process by sample rate and conditions: each is
+// fitted once, on a thread, whichever engine asks first.
+struct AirFit {
+    int sampleRate;
+    float temperatureC;
+    float humidityPct;
+    std::shared_future<std::shared_ptr<const AirFilterTable>> table;
+};
+
+std::shared_future<std::shared_ptr<const AirFilterTable>> airFit(int sampleRate, float temperatureC,
+                                                                 float humidityPct)
+{
+    static std::mutex mutex;
+    static std::vector<AirFit> fits;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const AirFit& f : fits) {
+        if (f.sampleRate == sampleRate && f.temperatureC == temperatureC && f.humidityPct == humidityPct)
+            return f.table;
+    }
+    fits.push_back({sampleRate, temperatureC, humidityPct,
+                    std::async(std::launch::async, buildAirFilterTable, sampleRate, temperatureC, humidityPct)
+                        .share()});
+    return fits.back().table;
+}
+
+} // namespace
 
 void Engine::initDistanceState(int maxFrames)
 {
@@ -21,9 +54,21 @@ void Engine::ensureAirTable()
     // pay for it at init.
     std::lock_guard<std::mutex> lock(airWriteMutex_);
     if (airTable_.load()) return;
-    airTable_.store(buildAirFilterTable(sampleRate_,
-                                        airTemperature_.load(std::memory_order_relaxed),
-                                        airHumidity_.load(std::memory_order_relaxed)));
+    airTable_.store(airFit(sampleRate_, airTemperature_.load(std::memory_order_relaxed),
+                           airHumidity_.load(std::memory_order_relaxed))
+                        .get());
+}
+
+bool Engine::prepareAirTable()
+{
+    if (airTable_.load()) return true;
+    std::lock_guard<std::mutex> lock(airWriteMutex_);
+    if (airTable_.load()) return true;
+    auto fit = airFit(sampleRate_, airTemperature_.load(std::memory_order_relaxed),
+                      airHumidity_.load(std::memory_order_relaxed));
+    if (fit.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    airTable_.store(fit.get());
+    return true;
 }
 
 void Engine::setSpatialMetresPerUnit(float metres)
@@ -40,7 +85,7 @@ void Engine::setSpatialAirConditions(float temperatureC, float relativeHumidityP
     std::lock_guard<std::mutex> lock(airWriteMutex_);
     airTemperature_.store(t, std::memory_order_relaxed);
     airHumidity_.store(h, std::memory_order_relaxed);
-    airTable_.store(buildAirFilterTable(sampleRate_, t, h));
+    airTable_.store(airFit(sampleRate_, t, h).get());
 }
 
 void Engine::setSpatialAirAbsorptionStrength(float strength)
@@ -49,11 +94,14 @@ void Engine::setSpatialAirAbsorptionStrength(float strength)
     airStrength_.store(std::max(0.0f, strength), std::memory_order_relaxed);
 }
 
-void Engine::setPlaybackSpatialAirAbsorption(int instanceId, bool enabled)
+void Engine::setPlaybackSpatialAirAbsorption(int instanceId, bool enabled, bool waitForTable)
 {
     auto* pb = findPlayback(instanceId);
     if (!pb) return;
-    if (enabled) ensureAirTable();
+    if (enabled) {
+        if (waitForTable) ensureAirTable();
+        else prepareAirTable();
+    }
     pb->airAbsorption.store(enabled, std::memory_order_relaxed);
 }
 

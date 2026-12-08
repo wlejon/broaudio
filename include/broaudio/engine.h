@@ -635,9 +635,16 @@ public:
     // occlusion, which keeps its own lowpass in the head stage.
     //   setSpatialAirConditions: temperature °C (clamped -20..50) and relative
     //     humidity % (clamped 1..100); defaults 20 / 50. Refits the filter
-    //     table on the calling thread (tens of ms) and publishes it lock-free.
+    //     table (tens of ms) and publishes it lock-free.
     //     The first setPlaybackSpatialAirAbsorption(true) fits the default
     //     table the same way, so engines that never use air never pay for it.
+    //     Fitted tables are kept for the process, by sample rate and
+    //     conditions, so a second engine reuses the first's.
+    //     With waitForTable false it does not wait for the fit: the playback
+    //     is heard without air until the table is published.
+    //   prepareAirTable: start fitting the current conditions' table on a
+    //     thread if none is published; publish it once fitted. Never waits;
+    //     true once a table is published. Call it each frame to publish.
     //   setSpatialAirAbsorptionStrength: multiplies the absorbing distance
     //     (0 = none, 1 = physical, 2 = twice the air); default 1.
     //   setPlaybackSpatialAirAbsorption: per playback, default off. Applies
@@ -645,7 +652,8 @@ public:
     void setSpatialAirConditions(float temperatureC, float relativeHumidityPct);
     void setSpatialAirAbsorptionStrength(float strength);
     float spatialAirAbsorptionStrength() const { return airStrength_.load(std::memory_order_relaxed); }
-    void setPlaybackSpatialAirAbsorption(int instanceId, bool enabled);
+    void setPlaybackSpatialAirAbsorption(int instanceId, bool enabled, bool waitForTable = true);
+    bool prepareAirTable();
     std::shared_ptr<const AirFilterTable> airFilterTable() const { return airTable_.load(); }
 
     // Propagation delay: a spatialized playback with it on is heard

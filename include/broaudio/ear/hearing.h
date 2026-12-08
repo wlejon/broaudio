@@ -84,9 +84,10 @@ struct LoudnessEvent {
     //   fallTime   from the peak down to 50%: about 30 ms when the sound
     //              stops dead, longer the longer it rings (0.39 s for a
     //              tone decaying with a 0.3 s time constant).
-    //   decayTime  from the peak down to 10%: about 0.13 s at least (the
-    //              70 ms weighting), so a dead stop reads near that and a
-    //              ring well above it.
+    //   decayTime  from the peak down to 10%: about 0.13 s for a sustained
+    //              sound stopped dead (the 70 ms weighting; a click too
+    //              short to charge it reads less, ~70 ms for a ball hitting
+    //              concrete), and well above that for a ring.
     double riseTime = NAN;
     double fallTime = NAN;
     double decayTime = NAN;

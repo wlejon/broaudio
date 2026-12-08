@@ -59,7 +59,8 @@ struct LoudnessOptions {
     SoundField field = SoundField::Free;
     // Stationary method: seconds at the start left out of the third-octave
     // levels (the Annex A.4 program's "time skip", e.g. 0.2 s to skip a
-    // filter's settling on a steady sound). 0 = the whole clip.
+    // filter's settling on a steady sound). 0 = the whole clip; one
+    // that leaves nothing makes the stationary fields NaN.
     double timeSkip = 0.0;
     // Find events (transcribe()'s onsets) and report each one's peak.
     bool events = true;

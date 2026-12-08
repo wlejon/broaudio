@@ -239,7 +239,12 @@ CochleagramImage cochleagram(const std::vector<const Clip*>& clips, const std::v
     ta.end = totalDur;
     ta.start = 0.0;
     if (ta.scale == TimeScale::Log) {
-        ta.start = std::clamp(opts.logStart > 0 ? opts.logStart : 0.005, kLoudnessStep / 2, totalDur / 2);
+        // A clip too short for a log axis (under 2 ms) is drawn on a linear one.
+        if (totalDur / 2 > kLoudnessStep / 2) {
+            ta.start = std::clamp(opts.logStart > 0 ? opts.logStart : 0.005, kLoudnessStep / 2, totalDur / 2);
+        } else {
+            ta.scale = TimeScale::Linear;
+        }
     }
 
     // Layout.

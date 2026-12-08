@@ -305,6 +305,15 @@ TEST(empty_and_silent) {
     ASSERT_NEAR(r.nMax, 0.0, 1e-12);
     ASSERT_TRUE(std::isnan(r.sharpness));
     ASSERT_TRUE(r.events.empty());
+    // A time skip past the clip leaves no stationary value (and no image breaks on a tiny clip).
+    const LoudnessReport skipped = loudness(tone(1000, 60, 0.3), skip(0.5));
+    ASSERT_TRUE(std::isnan(skipped.n) && std::isnan(skipped.ln) && skipped.nMax > 0);
+    Clip tiny;
+    tiny.sampleRate = kRate;
+    tiny.samples.assign(48, 0.1f);
+    CochleagramOptions o;
+    o.timeScale = TimeScale::Log;
+    ASSERT_EQ(static_cast<int>(cochleagram({&tiny}, {}, o).panels.size()), 1);
     PASS();
 }
 

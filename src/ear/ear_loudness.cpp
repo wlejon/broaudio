@@ -168,7 +168,8 @@ LoudnessReport loudness(const Clip& clip, const LoudnessOptions& opts) {
 
     // Stationary.
     const size_t skip = static_cast<size_t>(std::floor(std::max(0.0, opts.timeSkip) * iso532::kRate));
-    stationaryFromLevels(r, iso532::stationaryLevels(p, skip));
+    // (Annex A.4 rejects a time skip that leaves nothing; so do the stationary fields: NaN.)
+    if (skip < p.size()) stationaryFromLevels(r, iso532::stationaryLevels(p, skip));
 
     // Time-varying: N(t) at 2 kHz, then every 4th value (500 Hz) as the
     // Annex A.4 program reports it; N'(z, t) on the same frames.

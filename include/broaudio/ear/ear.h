@@ -2,13 +2,17 @@
 
 // The ear: offline analysis of a finished clip, so a program (or an agent)
 // can judge how something sounds from numbers and pictures instead of
-// listening. Three entry points:
+// listening. Four entry points:
 //
 //   measure()      a report on one clip: timing (peak, attack, tail, decay),
 //                  loudness (peak, RMS, BS.1770 integrated LUFS and a
 //                  short-clip K-weighted window loudness), spectral
 //                  centroid and flatness, tonality, and the strongest pure
 //                  partials with how long each rings.
+//   transcribe()   the clip event by event: each onset's rise time, attack
+//                  and body spectra, high- and low-frequency shares, octave
+//                  levels and decays, and partials, with a one-line text
+//                  summary per event.
 //   compare()      how far a clip is from a reference recording, overall and
 //                  broken down by envelope, spectrum and tonality. Lower is
 //                  closer; a clip compared with itself scores 0.
@@ -163,6 +167,99 @@ struct Measurement {
 };
 
 Measurement measure(const Clip& clip, const MeasureOptions& opts = MeasureOptions{});
+
+// transcribe(): the clip as a list of events (impacts, notes, swells), each
+// described in the terms a listener judges a hit by: how sharp its leading
+// edge is, whether its first milliseconds carry a high-frequency click, where
+// its energy sits by octave and how long each octave rings. measure()
+// summarises a whole clip; a material's identity lives in the first ~10 ms
+// of each event, which this keeps apart.
+//
+// Events. Detection runs on a ripple-free envelope: the largest |sample| of
+// each 0.5 ms bin, held (running maximum) over the last 20 ms. An event
+// starts where that envelope reaches thresholdDb of the clip's peak and
+// stands at least 10 dB above the lowest it fell to since the previous
+// event's peak (the first event counts the time before the clip as
+// silence). A ring that decays without rising again 10 dB is one event; an
+// onset within minGapSec of the previous one merges into it. An event spans
+// from 0.5 ms before its onset to 0.5 ms before the next event's onset (or
+// the clip's end).
+//
+// Bands. The event's span is split into kTranscriptBands octaves by a
+// zero-phase partition of its spectrum: power-complementary raised-cosine
+// crossovers (on a log-frequency axis) that run from one band's centre to
+// the next, so a tone at a band centre lies wholly in that band and a band's
+// time resolution is about what an octave's bandwidth allows (~30 ms at
+// 63-125 Hz, under 1 ms from 2 kHz). The lowest band reaches down to DC,
+// the highest up to Nyquist, so the band energies sum to the span's energy.
+// A band whose lower edge (the geometric midpoint with the band below) is at
+// or above the clip's Nyquist reads levelDb -120 and t60 NaN.
+
+// Octave bands the transcript reports, centre frequencies in Hz.
+inline constexpr double kTranscriptBandsHz[] = {63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
+inline constexpr int kTranscriptBands = 9;
+
+struct BandDecay {
+    double centerHz = 0;
+    double levelDb = -120;   // the band's event energy relative to the event's total energy, dB (sums to 0 dB over bands, energy-wise)
+    double attackDb = -120;  // the band's energy in the attack window relative to the event's attack energy, dB
+    // Schroeder decay of the band-filtered event from the band's peak (its
+    // loudest 10 ms RMS), fitted from -5 dB down to -25 dB, or as far as the
+    // band falls above its floor when that still spans >= 10 dB. The floor is
+    // the band's quietest 10 ms RMS after its peak, but no lower than 80 dB
+    // under the loudest band. NaN when the band's peak is within 20 dB of
+    // that floor.
+    double t60 = NAN;
+    double decayRate = 0;    // dB/s, the fitted slope (0 without a fit)
+};
+
+struct Event {
+    double onsetTime = 0;      // seconds; where a 0.5 ms-resolution envelope first reaches 10% of the event peak amplitude
+                               // (resolved to the sample; or twice the level the previous event had decayed to, when that is higher)
+    double peakTime = 0;       // its peak (the largest |sample| of the event)
+    double riseTime = 0;       // 10% -> 90% of peak on that fine envelope, seconds (the leading edge's sharpness)
+    double peakDb = -120;      // sample peak within the event, dBFS
+    double energyDb = -120;    // event energy as dBFS RMS over 1 s equivalent (10*log10(sum x^2 / sr))
+    double duration = 0;       // onset to where the event's envelope falls 60 dB below its peak (or the next onset / clip end)
+    double attackCentroidHz = 0;  // spectral centroid of the attack window: onset - 0.5 ms .. onset + 5 ms
+    double bodyCentroidHz = 0;    // spectral centroid of onset + 5 ms .. onset + 100 ms (or event end); 0 when empty
+    double attackHighDb = -120;   // energy above 2 kHz in the attack window relative to the event's total energy, dB
+    double lowShareDb = -120;     // energy below 200 Hz over the whole event relative to the event's total energy, dB
+    double tonality = 0;          // tonal share of the event's energy (analyzeTonal over the event span)
+    std::vector<BandDecay> bands; // kTranscriptBands entries
+    std::vector<Partial> partials;  // partials inside the event (clip times; energyShare of the event), strongest first, at most 6
+    std::string text;             // one compact line (see Transcript::text)
+};
+// The attack and body windows' spectra are of the window extended by a 2 ms
+// half-cosine taper on each side and zero-padded, so a window that cuts
+// through a low-frequency swing does not smear energy above 2 kHz; their
+// energies are sums of the tapered samples.
+
+struct TranscriptOptions {
+    double minGapSec = 0.03;      // onsets closer than this merge into one event
+    double thresholdDb = -40;     // an onset needs a jump of the fine envelope to within this of the clip's peak
+    int maxEvents = 32;
+};
+
+struct Transcript {
+    int sampleRate = 0;
+    double duration = 0;
+    std::vector<Event> events;   // in time order
+    // A header line ("transcript 48000 Hz 1.500 s 3 events") and one line
+    // per event:
+    //   t=0.734s peak -12.3dBFS rise 0.4ms dur 0.43s attack 2.9kHz body 640Hz
+    //   hi(>2k) -8dB lo(<200) -14dB tonal 0.12 | bands 63:-30 125:-22 ...
+    //   | t60 125:0.08 1k:0.31 4k:0.12 | partials 3390Hz(t60 1.2s) ...
+    // (on one line). bands lists every band below Nyquist as label:levelDb
+    // (rounded); t60 lists, in seconds, the bands that have one and a
+    // levelDb of at least -30 dB (quieter bands carry only leakage of
+    // their neighbours' onsets; their fields still hold it); partials
+    // lists the event's partials with their t60 ("-" when they do not
+    // decay), and "none" when there are none.
+    std::string text;
+};
+
+Transcript transcribe(const Clip& clip, const TranscriptOptions& opts = TranscriptOptions{});
 
 struct CompareOptions {
     bool align = true;       // align onsets (then refine within maxShift)

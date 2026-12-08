@@ -107,6 +107,10 @@ struct TonalAnalysis {
 };
 TonalAnalysis analyzeTonal(const Clip& clip);
 
+// One qualifying track as a Partial (times relative to the analysed clip,
+// energyShare of `totalEnergy`, ratio NaN). ear_measure.cpp.
+Partial describeTrack(const Track& t, double hopSec, double totalEnergy);
+
 // Least-squares slope of y over x.
 double slope(const std::vector<double>& x, const std::vector<double>& y);
 

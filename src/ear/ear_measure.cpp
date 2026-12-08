@@ -167,7 +167,9 @@ void measureSpectrum(const Clip& clip, const TonalAnalysis& ta, const MeasureOpt
     }
 }
 
-Partial describeTrack(const Track& t, double hopSec, double totalEnergy) {
+} // namespace
+
+Partial detail::describeTrack(const Track& t, double hopSec, double totalEnergy) {
     Partial p;
     double wsum = 0.0, fsum = 0.0;
     size_t peak = 0;
@@ -204,6 +206,8 @@ Partial describeTrack(const Track& t, double hopSec, double totalEnergy) {
     p.ratio = NAN;
     return p;
 }
+
+namespace {
 
 struct Cluster {
     double freqHz = 0;

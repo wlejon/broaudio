@@ -182,11 +182,25 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
 - **The ear** (`include/broaudio/ear/ear.h`, `include/broaudio/ear/fit.h`, JS `bro.ear`): offline,
   deterministic judgement and fitting of clips. `measure` reports timing (peak, attack, tail,
   Schroeder T60), loudness (peak, RMS, BS.1770 integrated LUFS), spectral centroid and flatness,
-  tonality, and tracked partials with ring times, harmonicity and a ring score; `compare` scores a
+  tonality, and tracked partials with ring times, harmonicity and a ring score; `transcribe` lists
+  the clip's events (onsets on a 0.5 ms envelope) with each one's rise time, attack and body
+  centroids, energy above 2 kHz in the first 5 ms, energy below 200 Hz, octave-band levels, attack
+  shares and Schroeder decays, and partials, plus a one-line text per event; `compare` scores a
   clip against a reference (loudness-normalised, onset-aligned, rate-matched) by envelope, spectrum
   and tonality; `spectrogram` renders clips on shared axes into RGBA with a built-in font and PNG
   writer; `ear::fit` optimizes `SynthGraph` parameters with deterministic multi-threaded IPOP CMA-ES
-  against reference clips, measurement/band targets, or an external scorer.
+  against reference clips, measurement/band targets, or an external scorer. `check`
+  (`include/broaudio/ear/check.h`) compares one event of a clip with one of a reference, feature by
+  feature from their transcripts, each difference scaled by a rough audibility threshold.
+- **The impact reference** (`include/broaudio/reference/impact.h`, JS `bro.ear.reference`): what a
+  solid sphere dropped onto a floor sounds like, from physics. Elastic-plastic contact (Hertz, then
+  Thornton past the limiting contact pressure, so restitution is predicted) integrated at a
+  sub-microsecond step with the sphere's rigid motion and its exact spheroidal modes (Lamb's
+  frequency equation); the exact radiation of the rigid stop and of each mode (spherical Hankel
+  series), the floor as a rigid mirror. It returns the pressure at an observer with its rigid and
+  modal parts, the contact force, each contact and mode, the Hertz closed forms and notes on what
+  was assumed. A handbook material table (granite, concrete, steel, glass, oak, aluminium, brick,
+  marble, rubber) supplies the constants.
 
 ## System-audio capture
 

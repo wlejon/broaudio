@@ -26,6 +26,9 @@ Value earClipValue(const broaudio::ear::Clip& c);
 // bro.ear.fit (host_audio_ear_fit.cpp).
 void registerEarFit(ObjectBuilder& ear);
 
+// bro.ear.reference and bro.ear.check (host_audio_ear_reference.cpp).
+void registerEarReference(ObjectBuilder& ear);
+
 // The async fits' JS-thread half (host_audio_ear_fit_job.cpp): scoring
 // requests, progress and completion are delivered here. tickAsyncJobs calls
 // the first; shutdownAsyncJobs the second.

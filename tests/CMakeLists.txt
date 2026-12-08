@@ -54,6 +54,9 @@ set(BROAUDIO_TESTS
     test_midi_input
     test_ear
     test_ear_fit
+    test_ear_transcript
+    test_reference_impact
+    test_ear_check
     test_air_absorption
     test_propagation_delay
     test_param_ramps

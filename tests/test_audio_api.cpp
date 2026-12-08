@@ -352,7 +352,7 @@ static void test_ear_script() {
         (function() {
             const ear = bro.ear;
             if (typeof ear.loadClap !== "function") throw new Error("installEar replaced bro.ear");
-            for (const k of ["measure", "compare", "spectrogram"]) {
+            for (const k of ["measure", "transcribe", "compare", "spectrogram"]) {
                 if (typeof ear[k] !== "function") throw new Error("missing bro.ear." + k);
             }
             const sr = 48000;
@@ -375,6 +375,33 @@ static void test_ear_script() {
 
             // Deterministic: the same report twice.
             if (JSON.stringify(ear.measure(a, { sampleRate: sr })) !== JSON.stringify(m)) throw new Error("measure not deterministic");
+
+            // transcribe: two hits of the ringing tone, 0.5 s apart.
+            const two = new Float32Array(sr * 2);
+            const hit = tone(440, 0.05, 0.4, 0.7);
+            two.set(hit, Math.floor(0.1 * sr));
+            two.set(hit, Math.floor(0.6 * sr));
+            const tr = ear.transcribe({ samples: two, sampleRate: sr });
+            if (tr.sampleRate !== sr || tr.events.length !== 2) throw new Error("transcribe events " + tr.events.length);
+            if (Math.abs(tr.events[1].onsetTime - 0.6) > 0.002) throw new Error("onset " + tr.events[1].onsetTime);
+            if (tr.events[0].bands.length !== 9 || tr.events[0].bands[8].centerHz !== 16000) throw new Error("bands");
+            if (!tr.events[0].bands.some((b) => b.t60 === null)) throw new Error("band t60 null");
+            if (typeof tr.events[0].text !== "string" || tr.text.split("\n").length !== 3) throw new Error("text " + tr.text);
+            if (ear.transcribe(new Float32Array(sr), { sampleRate: sr }).events.length !== 0) throw new Error("silence");
+
+            // reference + check: a granite ball on concrete, checked against itself and against the tone.
+            const phys = ear.reference({ material: "stone", floor: "concrete", radius: 0.15, speed: 2, duration: 0.3 });
+            if (phys.contacts.length !== 1 || !(phys.contacts[0].duration > 0)) throw new Error("reference contact");
+            if (phys.pressure.sampleRate !== 48000 || phys.pressure.samples.length !== 14400) throw new Error("reference clip");
+            if (!(phys.modes.length > 0) || phys.material.name !== "granite") throw new Error("reference modes/material");
+            if (typeof phys.text !== "string" || !Array.isArray(phys.notes)) throw new Error("reference text");
+            const same = ear.check(phys.pressure, phys);
+            if (same.audible !== 0) throw new Error("self check audible " + same.text);
+            const off = ear.check(hit, phys, { sampleRate: sr });
+            if (!(off.audible > 0) || !(off.findings.length > 0)) throw new Error("check found nothing");
+            let badMaterial = false;
+            try { ear.reference({ material: "unobtainium", radius: 0.1, speed: 1 }); } catch (e) { badMaterial = e instanceof TypeError; }
+            if (!badMaterial) throw new Error("unknown material did not throw");
 
             // White noise, as a stereo {samples, sampleRate, channels} object.
             let seed = 1;

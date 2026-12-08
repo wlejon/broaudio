@@ -1,7 +1,7 @@
 // `bro.ear`: offline analysis of a finished clip (include/broaudio/ear/ear.h)
 // for scripts that judge a sound from numbers and pictures: measure(),
-// compare() and spectrogram(); fit() (host_audio_ear_fit.cpp) searches a
-// SynthGraph's parameters against them.
+// transcribe(), compare() and spectrogram(); fit() (host_audio_ear_fit.cpp)
+// searches a SynthGraph's parameters against them.
 //
 // A clip argument is any of
 //   - a path string, decoded with loadAudioFile and resolved like every
@@ -14,7 +14,7 @@
 // the calling thread and is deterministic.
 //
 // `bro.ear` is shared: another library (brosoundml's CLAP scorer) mounts
-// `loadClap` onto the same object, so installEar adds its three functions to
+// `loadClap` onto the same object, so installEar adds its functions to
 // an existing `bro.ear` instead of replacing it.
 
 #include "host_audio_internal.h"
@@ -139,6 +139,22 @@ void setNum(ObjectBuilder& b, std::string_view name, double d) {
     else b.set(name, ev::fromDouble(d));
 }
 
+Value partialValue(const ear::Partial& p) {
+    ObjectBuilder o;
+    o.set("freqHz", p.freqHz);
+    o.set("peakDb", p.peakDb);
+    o.set("startTime", p.startTime);
+    o.set("peakTime", p.peakTime);
+    o.set("endTime", p.endTime);
+    o.set("ringTime", p.ringTime);
+    o.set("decayRate", p.decayRate);
+    setNum(o, "t60", p.t60);
+    o.set("stabilityCents", p.stabilityCents);
+    o.set("energyShare", p.energyShare);
+    setNum(o, "ratio", p.ratio);
+    return o.get();
+}
+
 Value measurementValue(const ear::Measurement& m) {
     ObjectBuilder r;
     r.set("sampleRate", static_cast<double>(m.sampleRate));
@@ -177,22 +193,7 @@ Value measurementValue(const ear::Measurement& m) {
         r.set("timeline", arr.get());
     }
     {
-        ev::Persistent arr(hostArrayOf(m.partials.size(), [&](size_t i) {
-            const ear::Partial& p = m.partials[i];
-            ObjectBuilder o;
-            o.set("freqHz", p.freqHz);
-            o.set("peakDb", p.peakDb);
-            o.set("startTime", p.startTime);
-            o.set("peakTime", p.peakTime);
-            o.set("endTime", p.endTime);
-            o.set("ringTime", p.ringTime);
-            o.set("decayRate", p.decayRate);
-            setNum(o, "t60", p.t60);
-            o.set("stabilityCents", p.stabilityCents);
-            o.set("energyShare", p.energyShare);
-            setNum(o, "ratio", p.ratio);
-            return o.get();
-        }));
+        ev::Persistent arr(hostArrayOf(m.partials.size(), [&](size_t i) { return partialValue(m.partials[i]); }));
         r.set("partials", arr.get());
     }
     {
@@ -225,6 +226,66 @@ Value measureFn(Value, std::span<const Value> a) {
         if (numberProp(opts.get(), "slices", d)) o.slices = static_cast<int>(std::clamp(d, 1.0, 1024.0));
     }
     return measurementValue(ear::measure(c.clip, o));
+}
+
+Value eventValue(const ear::Event& e) {
+    ObjectBuilder r;
+    r.set("onsetTime", e.onsetTime);
+    r.set("peakTime", e.peakTime);
+    r.set("riseTime", e.riseTime);
+    r.set("peakDb", e.peakDb);
+    r.set("energyDb", e.energyDb);
+    r.set("duration", e.duration);
+    r.set("attackCentroidHz", e.attackCentroidHz);
+    r.set("bodyCentroidHz", e.bodyCentroidHz);
+    r.set("attackHighDb", e.attackHighDb);
+    r.set("lowShareDb", e.lowShareDb);
+    r.set("tonality", e.tonality);
+    {
+        ev::Persistent arr(hostArrayOf(e.bands.size(), [&](size_t i) {
+            const ear::BandDecay& b = e.bands[i];
+            ObjectBuilder o;
+            o.set("centerHz", b.centerHz);
+            o.set("levelDb", b.levelDb);
+            o.set("attackDb", b.attackDb);
+            setNum(o, "t60", b.t60);
+            o.set("decayRate", b.decayRate);
+            return o.get();
+        }));
+        r.set("bands", arr.get());
+    }
+    {
+        ev::Persistent arr(hostArrayOf(e.partials.size(), [&](size_t i) { return partialValue(e.partials[i]); }));
+        r.set("partials", arr.get());
+    }
+    r.set("text", e.text);
+    return r.get();
+}
+
+Value transcribeFn(Value, std::span<const Value> a) {
+    if (a.empty()) return ev::throwTypeError("bro.ear.transcribe(clip, opts?): clip is required");
+    ev::Persistent clip(a[0]);
+    ev::Persistent opts(a.size() > 1 ? a[1] : ev::undefined());
+    const double rate = optRate(opts.get());
+    ClipArg c;
+    if (!readClip(clip.get(), rate, "bro.ear.transcribe", c)) return ev::undefined();
+    ear::TranscriptOptions o;
+    if (ev::isObject(opts.get())) {
+        double d;
+        if (numberProp(opts.get(), "minGapSec", d)) o.minGapSec = std::clamp(d, 0.0, 10.0);
+        if (numberProp(opts.get(), "thresholdDb", d)) o.thresholdDb = std::clamp(d, -120.0, 0.0);
+        if (numberProp(opts.get(), "maxEvents", d)) o.maxEvents = static_cast<int>(std::clamp(d, 0.0, 4096.0));
+    }
+    const ear::Transcript t = ear::transcribe(c.clip, o);
+    ObjectBuilder r;
+    r.set("sampleRate", static_cast<double>(t.sampleRate));
+    r.set("duration", t.duration);
+    {
+        ev::Persistent arr(hostArrayOf(t.events.size(), [&](size_t i) { return eventValue(t.events[i]); }));
+        r.set("events", arr.get());
+    }
+    r.set("text", t.text);
+    return r.get();
 }
 
 Value compareFn(Value, std::span<const Value> a) {
@@ -441,9 +502,11 @@ void installEar() {
     Value earVal = ev::getProperty(broObj.get(), "ear");
     ObjectBuilder earObj = ev::isObject(earVal) ? ObjectBuilder(earVal) : ObjectBuilder();
     earObj.def("measure", 2, measureFn);
+    earObj.def("transcribe", 2, transcribeFn);
     earObj.def("compare", 3, compareFn);
     earObj.def("spectrogram", 2, spectrogramFn);
     registerEarFit(earObj);
+    registerEarReference(earObj);
     broObj.set("ear", earObj.get());
     ev::setGlobalValue("bro", broObj.get());
 }

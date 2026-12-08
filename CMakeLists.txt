@@ -202,6 +202,12 @@ add_library(broaudio STATIC
     src/ear/ear_cmaes.cpp
     src/ear/ear_fit.cpp
     src/ear/ear_fit_objective.cpp
+    src/ear/ear_transcript.cpp
+    src/ear/ear_check.cpp
+    src/reference/ref_materials.cpp
+    src/reference/ref_special.cpp
+    src/reference/ref_sphere_modes.cpp
+    src/reference/ref_impact.cpp
 )
 
 # Loopback / process-audio capture: Windows uses WASAPI, macOS uses CoreAudio

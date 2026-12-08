@@ -204,6 +204,9 @@ add_library(broaudio STATIC
     src/ear/ear_fit_objective.cpp
     src/ear/ear_transcript.cpp
     src/ear/ear_check.cpp
+    src/ear/ear_iso532.cpp
+    src/ear/ear_loudness.cpp
+    src/ear/ear_cochleagram.cpp
     src/reference/ref_materials.cpp
     src/reference/ref_special.cpp
     src/reference/ref_sphere_modes.cpp

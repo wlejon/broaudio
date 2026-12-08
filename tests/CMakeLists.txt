@@ -339,7 +339,8 @@ if(TARGET broaudio_api)
         foreach(api_test broaudio_test_api broaudio_test_api_drift
                          broaudio_test_destination broaudio_test_api_gc
                          broaudio_test_api_live broaudio_test_api_contract
-                         broaudio_test_api_synth broaudio_test_api_ear_fit broaudio_test_api_offline)
+                         broaudio_test_api_synth broaudio_test_api_ear_fit broaudio_test_api_ear_impact
+                         broaudio_test_api_offline)
             add_test(NAME ${api_test}_gcstress COMMAND ${api_test})
             if(WIN32)
                 set_tests_properties(${api_test}_gcstress PROPERTIES

@@ -4,7 +4,8 @@
 // natural units, the raw estimates in the reader's (log) units, a misfit
 // percentile and a text report.
 //
-// opts.weights is a reader file; without it, the reader in data/ of the
+// opts.weights is a reader file (resolved and permission-checked like a clip
+// path); without it, the reader in data/ of the
 // broaudio tree this was built from (BROAUDIO_IMPACT_READER_DEFAULT). Loaded
 // readers are kept per path for the life of the process.
 
@@ -66,7 +67,7 @@ Value readImpactFn(Value, std::span<const Value> a) {
         Value rv = ev::getProperty(opts.get(), "sampleRate");
         if (ev::isNumber(rv)) rate = ev::toDouble(rv);
         Value wv = ev::getProperty(opts.get(), "weights");
-        if (ev::isString(wv)) path = ev::toUtf8(wv);
+        if (ev::isString(wv)) path = audioReadPath(ev::toUtf8(wv));  // resolved and gated like a clip path
         else if (!ev::isUndefined(wv)) return ev::throwTypeError(std::string(who) + ": opts.weights must be a path");
         Value lv = ev::getProperty(opts.get(), "levelTrusted");
         if (ev::isBool(lv)) levelTrusted = ev::toBool(lv);

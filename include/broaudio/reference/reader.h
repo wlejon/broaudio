@@ -5,9 +5,10 @@
 // For each physical quantity it gives a mean and a spread (a Gaussian in the
 // label's units, logs natural as in bank.h) and so an 80% interval, and for
 // the clip as a whole a misfit percentile: how unlike every training drop it
-// is. It was trained on reference banks (bank.h) with the grid perturbed the
-// way game audio perturbs it (level offsets, spectral tilt, a noise floor,
-// onset jitter), so it reads designed sounds as well as simulated ones.
+// is. It was trained on reference banks (bank.h) with the grid perturbed in
+// feature space the way game audio perturbs it (level offsets, spectral tilt,
+// a noise floor, onset jitter); a designed sound unlike any such drop reads
+// with a high misfit.
 //
 // The network is a multilayer perceptron: ReLU hidden layers, a linear output
 // layer with two values per label (the mean and the log-variance, both in the

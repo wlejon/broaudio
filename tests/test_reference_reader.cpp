@@ -2,7 +2,9 @@
 // a save and load in float and in half precision; the shipped reader
 // (data/impact_reader.bin) reads freshly simulated drops (a seed no bank it
 // was trained or calibrated on used) close to their truth for the labels
-// sounds pin down, with most truths inside the 80% intervals; a steady tone
+// sounds pin down, with most truths inside the 80% intervals; it reads drops
+// heard through fresh listening chains near their radius and contact time,
+// most of them as ordinary drops; a steady tone
 // reads as unlike any drop; speed and energy appear only with a trusted level.
 
 #include "test_harness.h"
@@ -153,6 +155,40 @@ TEST(shipped_reader_reads_fresh_drops_near_truth) {
         ASSERT_TRUE(mae < checks[c].meanAbsMax);
         ASSERT_TRUE(cover >= 0.5);
     }
+    PASS();
+}
+
+TEST(shipped_reader_reads_drops_heard_through_chains) {
+    // Fresh drops heard through fresh listening chains (seeds no bank used):
+    // the radius and contact time stay close, and most read as ordinary drops.
+    ImpactReader r;
+    ASSERT_TRUE(loadImpactReader(kShipped, r));
+    BankPrior prior;
+    double errRadius = 0, errContact = 0;
+    int drops = 0, typical = 0;
+    for (int i = 0; drops < 10 && i < 60; ++i) {
+        SphereDrop d;
+        float labels[kLabelCount];
+        ImpactReference out;
+        if (!drawDrop(prior, 7770321, i, d, labels) || !sphereDrop(d, out) || out.contacts.empty()) continue;
+        const HeardChain chain = drawChain(ChainPrior{}, 7770321, i);
+        const std::vector<float> pcm = hear(chain, out.pressure.data(), out.pressure.size(), out.sampleRate);
+        const ImpactFeatures f = impactFeatures(pcm.data(), pcm.size(), chain.outputRate);
+        if (!f.ok) continue;
+        const ImpactReading rd = readImpact(r, f, false);
+        ++drops;
+        typical += rd.misfitPercentile < 95 ? 1 : 0;
+        for (const ImpactEstimate& e : rd.labels) {
+            if (e.label == "logRadius") errRadius += std::fabs(e.mean - labels[kLogRadius]);
+            if (e.label == "logContact") errContact += std::fabs(e.mean - std::log(out.contacts[0].duration));
+        }
+    }
+    ASSERT_TRUE(drops >= 8);
+    std::printf("    heard drops: radius mean |error| %.3f, contact %.3f, %d of %d under misfit 95\n", errRadius / drops,
+                errContact / drops, typical, drops);
+    ASSERT_TRUE(errRadius / drops < 0.4);
+    ASSERT_TRUE(errContact / drops < 0.4);
+    ASSERT_TRUE(typical >= drops * 7 / 10);
     PASS();
 }
 

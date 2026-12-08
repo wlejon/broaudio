@@ -41,6 +41,7 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
     const float maxDelaySamples = maxDelaySec * static_cast<float>(sampleRate_);
     const float airStrength = airStrength_.load(std::memory_order_relaxed);
     const float dopplerFactor = dopplerFactor_.load(std::memory_order_relaxed);
+    const bool engineHrtf = spatialHrtf_.load(std::memory_order_relaxed);
     const float delaySmooth = 1.0f - std::exp(-1.0f / (kDelaySmoothSeconds * static_cast<float>(sampleRate_)));
     // One refcount per block, not per playback. The RCU snapshot keeps its own
     // reference, so this copy never frees the table on the audio thread.
@@ -151,6 +152,13 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
             P.head = computeHeadParams(sr, headModel_, sampleRate_,
                                        pb.spatial.occlusion.load(std::memory_order_relaxed));
             P.stages |= kStageHead;
+            const int8_t hrtfOv = pb.hrtfOverride.load(std::memory_order_relaxed);
+            const bool useHrtf = hrtfOv >= 0 ? (hrtfOv > 0) : engineHrtf;
+            if (useHrtf) {
+                P.hrtf = computeHrtfParams(sr, sampleRate_);
+            } else {
+                pb.chain.hrtf.primed = false;
+            }
 
             const float metres = bromath::vlen(pb.spatial.position() - listener_.position()) * mpu;
             PropagationDelayBuffer* db = pb.delayBuffer.load(std::memory_order_acquire);
@@ -189,6 +197,7 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
             // Re-enabling spatial later snaps rather than sweeping from stale state.
             pb.chain.delayPrimed = false;
             pb.chain.airPrimed = false;
+            pb.chain.hrtf.primed = false;
         }
 
         // --- Gain and send ramps ---

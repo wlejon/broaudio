@@ -130,4 +130,13 @@ void Engine::setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTa
     pb->reflectionSeq.store(s + 2u, std::memory_order_release);
 }
 
+void Engine::setPlaybackSpatialHrtf(int instanceId, int mode)
+{
+    ClipPlayback* pb = findPlayback(instanceId);
+    if (!pb) return;
+    const int8_t clamped = mode < 0 ? static_cast<int8_t>(-1)
+                                    : (mode > 0 ? static_cast<int8_t>(1) : static_cast<int8_t>(0));
+    pb->hrtfOverride.store(clamped, std::memory_order_relaxed);
+}
+
 } // namespace broaudio

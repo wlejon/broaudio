@@ -315,4 +315,68 @@ inline HeadParams computeHeadParams(const SpatialResult& sr, const HeadModel& hm
     return hp;
 }
 
+// Parametric binaural HRTF parameters: Woodworth spherical-head ITD plus
+// anthropometric pinna elevation notch and concha front/back presence peak.
+struct HrtfParams {
+    bool enabled = false;
+    float itdLeftSamples = 0.0f;
+    float itdRightSamples = 0.0f;
+    // Pinna elevation notch biquad (DF-II transposed)
+    float pB0 = 1.0f, pB1 = 0.0f, pB2 = 0.0f, pA1 = 0.0f, pA2 = 0.0f;
+    // Concha front/back presence biquad (DF-II transposed)
+    float cB0 = 1.0f, cB1 = 0.0f, cB2 = 0.0f, cA1 = 0.0f, cA2 = 0.0f;
+};
+
+namespace detail {
+inline void designPeakingBiquad(float freqHz, float gainDb, float Q, int sampleRate,
+                                float& b0, float& b1, float& b2, float& a1, float& a2) {
+    const float sr = static_cast<float>(std::max(sampleRate, 8000));
+    const float fc = std::clamp(freqHz, 80.0f, sr * 0.46f);
+    const float q = std::max(Q, 0.25f);
+    const float A = std::pow(10.0f, gainDb / 40.0f);
+    const float w0 = 6.28318530718f * fc / sr;
+    const float cosw = std::cos(w0);
+    const float alpha = std::sin(w0) / (2.0f * q);
+    const float invA0 = 1.0f / (1.0f + alpha / A);
+    b0 = (1.0f + alpha * A) * invA0;
+    b1 = (-2.0f * cosw) * invA0;
+    b2 = (1.0f - alpha * A) * invA0;
+    a1 = (-2.0f * cosw) * invA0;
+    a2 = (1.0f - alpha / A) * invA0;
+}
+} // namespace detail
+
+inline HrtfParams computeHrtfParams(const SpatialResult& sr, int sampleRate) {
+    HrtfParams out;
+    out.enabled = true;
+    const float fs = static_cast<float>(std::max(sampleRate, 8000));
+
+    // Woodworth spherical-head ITD (a = 8.75 cm, c = 343 m/s)
+    const float pan = std::clamp(sr.pan, -1.0f, 1.0f);
+    const float theta = std::asin(pan);
+    const float itd = std::clamp(
+        (0.0875f / 343.0f) * (std::fabs(theta) + std::fabs(pan)) * fs,
+        0.0f, 96.0f);
+    if (pan > 0.0f) {
+        out.itdLeftSamples = itd;
+        out.itdRightSamples = 0.0f;
+    } else {
+        out.itdLeftSamples = 0.0f;
+        out.itdRightSamples = itd;
+    }
+
+    // Anthropometric pinna elevation notch: ~6.2 kHz below -> ~8.4 kHz horizon -> ~12 kHz overhead
+    const float fNotch = std::clamp(
+        6200.0f + 2200.0f * (sr.elevation + 1.0f) + (sr.elevation > 0.0f ? 1400.0f * sr.elevation : 0.0f),
+        4000.0f, fs * 0.45f);
+    detail::designPeakingBiquad(fNotch, -7.5f, 3.2f, sampleRate,
+                                out.pB0, out.pB1, out.pB2, out.pA1, out.pA2);
+
+    // Concha front/back presence cue at 4.2 kHz (+2.5 dB front, -2.5 dB behind)
+    detail::designPeakingBiquad(4200.0f, 2.5f * std::clamp(sr.frontBack, -1.0f, 1.0f), 1.4f, sampleRate,
+                                out.cB0, out.cB1, out.cB2, out.cA1, out.cA2);
+
+    return out;
+}
+
 } // namespace broaudio

@@ -89,12 +89,28 @@ struct VoiceChainParams {
     float pan = 0.0f;
 
     HeadParams head;
+    HrtfParams hrtf;
 
     float* bus = nullptr;               // interleaved stereo accumulation target
     float* send = nullptr;              // interleaved stereo send target, or null
 
     int reflectionCount = 0;
     EarlyReflectionTap reflections[kMaxEarlyReflections] = {};
+};
+
+// Per-voice binaural HRTF audio-thread state (fractional ITD delay lines +
+// pinna notch & concha presence DF-II transposed biquads).
+struct HrtfState {
+    static constexpr int kItdSize = 128;
+    static constexpr int kItdMask = kItdSize - 1;
+    float itdLineL[kItdSize] = {};
+    float itdLineR[kItdSize] = {};
+    int itdWrite = 0;
+    float itdCurL = 0.0f;
+    float itdCurR = 0.0f;
+    bool primed = false;
+    float pZ1L = 0.0f, pZ2L = 0.0f, pZ1R = 0.0f, pZ2R = 0.0f;
+    float cZ1L = 0.0f, cZ2L = 0.0f, cZ1R = 0.0f, cZ2R = 0.0f;
 };
 
 // Audio-thread state of one voice's chain.
@@ -121,6 +137,7 @@ struct VoiceChainState {
     bool panValid = false;
 
     SpatialFilter head;
+    HrtfState hrtf;
     float reflectionZ[kMaxEarlyReflections] = {};
 };
 
@@ -144,6 +161,8 @@ void chainGainPan(VoiceChainState& s, float distanceGain, float pan,
                   const float* const* ch, int nch, float* L, float* R, int n);
 
 void chainHead(VoiceChainState& s, const HeadParams& hp, float* L, float* R, int n);
+
+void chainHrtf(const HrtfParams& hp, HrtfState& st, float* L, float* R, int n);
 
 // bus += L/R; send += L/R * send amount (per-sample ramp) when send != null.
 void chainTaps(VoiceChainState& s, const float* L, const float* R,

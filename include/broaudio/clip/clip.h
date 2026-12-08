@@ -145,6 +145,8 @@ struct ClipPlayback {
     // setPlaybackSpatialAirAbsorption / setPlaybackSpatialPropagationDelay).
     std::atomic<bool> airAbsorption{false};
     std::atomic<bool> propagationDelay{false};
+    // Per-playback HRTF override: -1 = inherit Engine::spatialHrtfEnabled(), 0 = off, 1 = on.
+    std::atomic<int8_t> hrtfOverride{-1};
     // Delay memory, owned by the playback. Allocated and replaced on the
     // control thread (the old one is RCU-retired); the audio thread loads it
     // once per block. Freed with the playback, which the RCU list outlives.

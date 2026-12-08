@@ -12,6 +12,7 @@ set(BROAUDIO_TESTS
     test_biquad
     test_fft
     test_spatial
+    test_spatial_hrtf
     test_modulation
     test_wavetable
     test_compressor

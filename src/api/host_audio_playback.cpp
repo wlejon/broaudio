@@ -6,6 +6,7 @@
 // file). Every method is a thin call into broaudio::Engine.
 
 #include "host_audio_internal.h"
+#include <cctype>
 
 namespace broaudio::api {
 
@@ -225,6 +226,39 @@ void registerAudioContextPlayback(ObjectBuilder& b) {
     b.def("setPlaybackSpatialPropagationDelay", 2, [](Value, std::span<const Value> a) {
         auto* e = getAudioEngine();
         if (e && a.size() >= 2) e->setPlaybackSpatialPropagationDelay(i32At(a, 0), boolAt(a, 1));
+        return ev::undefined();
+    });
+
+    b.def("setSpatialPanningModel", 1, [](Value, std::span<const Value> a) {
+        auto* e = getAudioEngine();
+        if (e && !a.empty()) {
+            std::string m = ev::toUtf8(a[0]);
+            for (char& c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            e->setSpatialPanningModel(m == "hrtf");
+        }
+        return ev::undefined();
+    });
+
+    b.def("getSpatialPanningModel", 0, [](Value, std::span<const Value>) {
+        auto* e = getAudioEngine();
+        return ev::fromUtf8((e && e->spatialHrtfEnabled()) ? "HRTF" : "equalpower");
+    });
+
+    b.def("setPlaybackSpatialHrtf", 2, [](Value, std::span<const Value> a) {
+        auto* e = getAudioEngine();
+        if (e && a.size() >= 2) {
+            int mode = -1;
+            if (!ev::isUndefined(a[1]) && !ev::isNull(a[1])) {
+                if (ev::isString(a[1])) {
+                    std::string s = ev::toUtf8(a[1]);
+                    if (s == "auto" || s == "inherit") mode = -1;
+                    else mode = (s == "hrtf" || s == "HRTF" || s == "true") ? 1 : 0;
+                } else {
+                    mode = ev::toBool(a[1]) ? 1 : 0;
+                }
+            }
+            e->setPlaybackSpatialHrtf(i32At(a, 0), mode);
+        }
         return ev::undefined();
     });
 

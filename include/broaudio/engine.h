@@ -672,6 +672,9 @@ public:
     float spatialMaxPropagationDelay() const { return maxPropagationDelay_.load(std::memory_order_relaxed); }
     void setPlaybackSpatialPropagationDelay(int instanceId, bool enabled);
     void setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTap* taps, int count);
+    void setSpatialPanningModel(bool hrtf) { spatialHrtf_.store(hrtf, std::memory_order_relaxed); }
+    bool spatialHrtfEnabled() const { return spatialHrtf_.load(std::memory_order_relaxed); }
+    void setPlaybackSpatialHrtf(int instanceId, int mode);
 
     // Compiled voice chains (spatial/voice_jit.h). Each playback's per-voice
     // chain runs through a brass kernel shared by every voice of its shape
@@ -853,6 +856,7 @@ private:
     std::atomic<float> airStrength_{1.0f};
     std::atomic<float> airTemperature_{20.0f};
     std::atomic<float> airHumidity_{50.0f};
+    std::atomic<bool> spatialHrtf_{false};
     AtomicSharedPtr<const AirFilterTable> airTable_{rcu_};
     std::mutex airWriteMutex_;   // serialises air-table publishes
     // Planar source scratch (2 x MAX) and the chain's stereo scratch (2 x MAX),

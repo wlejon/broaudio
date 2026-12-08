@@ -40,6 +40,7 @@ int voiceJitAirLanes(const VoiceChainParams& p)
 
 int voiceJitShape(const VoiceChainParams& p, const VoiceChainState& s)
 {
+    if (p.hrtf.enabled) return -1;
     VoiceJitTopology t;
     t.stereo = p.channels == 2;
     if ((p.stages & kStageDelay) && p.delayBuf) {

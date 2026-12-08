@@ -153,6 +153,80 @@ void chainHead(VoiceChainState& s, const HeadParams& hp, float* L, float* R, int
     for (int i = 0; i < n; ++i) s.head.process(L[i], R[i], hp);
 }
 
+void chainHrtf(const HrtfParams& hp, HrtfState& st, float* L, float* R, int n)
+{
+    if (!hp.enabled || n <= 0) return;
+    if (!st.primed) {
+        st.itdCurL = hp.itdLeftSamples;
+        st.itdCurR = hp.itdRightSamples;
+        std::memset(st.itdLineL, 0, sizeof(st.itdLineL));
+        std::memset(st.itdLineR, 0, sizeof(st.itdLineR));
+        st.pZ1L = st.pZ2L = st.pZ1R = st.pZ2R = 0.0f;
+        st.cZ1L = st.cZ2L = st.cZ1R = st.cZ2R = 0.0f;
+        st.itdWrite = 0;
+        st.primed = true;
+    }
+    const float tgtL = std::clamp(hp.itdLeftSamples, 0.0f, 96.0f);
+    const float tgtR = std::clamp(hp.itdRightSamples, 0.0f, 96.0f);
+    float dL = st.itdCurL;
+    float dR = st.itdCurR;
+    int w = st.itdWrite;
+    float pZ1L = st.pZ1L, pZ2L = st.pZ2L, pZ1R = st.pZ1R, pZ2R = st.pZ2R;
+    float cZ1L = st.cZ1L, cZ2L = st.cZ2L, cZ1R = st.cZ1R, cZ2R = st.cZ2R;
+    constexpr float kSlew = 0.01f;
+    constexpr int kMask = HrtfState::kItdMask;
+
+    for (int i = 0; i < n; ++i) {
+        dL += kSlew * (tgtL - dL);
+        dR += kSlew * (tgtR - dR);
+
+        st.itdLineL[w] = L[i];
+        st.itdLineR[w] = R[i];
+
+        const float rpL = static_cast<float>(w) - dL;
+        const float flL = std::floor(rpL);
+        const int i0L = static_cast<int>(flL);
+        const float fL = rpL - flL;
+        float xL = st.itdLineL[i0L & kMask];
+        xL += fL * (st.itdLineL[(i0L + 1) & kMask] - xL);
+
+        const float rpR = static_cast<float>(w) - dR;
+        const float flR = std::floor(rpR);
+        const int i0R = static_cast<int>(flR);
+        const float fR = rpR - flR;
+        float xR = st.itdLineR[i0R & kMask];
+        xR += fR * (st.itdLineR[(i0R + 1) & kMask] - xR);
+
+        // Pinna elevation notch (DF-II transposed)
+        const float yPL = hp.pB0 * xL + pZ1L;
+        pZ1L = hp.pB1 * xL - hp.pA1 * yPL + pZ2L;
+        pZ2L = hp.pB2 * xL - hp.pA2 * yPL;
+
+        const float yPR = hp.pB0 * xR + pZ1R;
+        pZ1R = hp.pB1 * xR - hp.pA1 * yPR + pZ2R;
+        pZ2R = hp.pB2 * xR - hp.pA2 * yPR;
+
+        // Concha front/back presence peak (DF-II transposed)
+        const float yCL = hp.cB0 * yPL + cZ1L;
+        cZ1L = hp.cB1 * yPL - hp.cA1 * yCL + cZ2L;
+        cZ2L = hp.cB2 * yPL - hp.cA2 * yCL;
+
+        const float yCR = hp.cB0 * yPR + cZ1R;
+        cZ1R = hp.cB1 * yPR - hp.cA1 * yCR + cZ2R;
+        cZ2R = hp.cB2 * yPR - hp.cA2 * yCR;
+
+        L[i] = yCL;
+        R[i] = yCR;
+        w = (w + 1) & kMask;
+    }
+
+    st.itdCurL = dL;
+    st.itdCurR = dR;
+    st.itdWrite = w;
+    st.pZ1L = pZ1L; st.pZ2L = pZ2L; st.pZ1R = pZ1R; st.pZ2R = pZ2R;
+    st.cZ1L = cZ1L; st.cZ2L = cZ2L; st.cZ1R = cZ1R; st.cZ2R = cZ2R;
+}
+
 void chainTaps(VoiceChainState& s, const float* L, const float* R,
                float* bus, float* send, int n)
 {
@@ -220,6 +294,8 @@ void runVoiceChain(const VoiceChainParams& p, VoiceChainState& s,
     chainGainPan(s, p.distanceGain, p.pan, ch, nch, L, R, n);
     if (p.stages & kStageHead)
         chainHead(s, p.head, L, R, n);
+    if (p.hrtf.enabled)
+        chainHrtf(p.hrtf, s.hrtf, L, R, n);
     chainTaps(s, L, R, p.bus, (p.stages & kStageSend) ? p.send : nullptr, n);
     if (p.reflectionCount > 0 && p.delayBuf)
         chainReflections(p, s, n);

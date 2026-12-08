@@ -192,6 +192,11 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   against reference clips, measurement/band targets, or an external scorer. `check`
   (`include/broaudio/ear/check.h`) compares one event of a clip with one of a reference, feature by
   feature from their transcripts, each difference scaled by a rough audibility threshold.
+  `include/broaudio/ear/hearing.h` (JS `bro.ear.loudness`, `bro.ear.cochleagram`) holds the
+  standard hearing models: Zwicker loudness per ISO 532-1 (stationary and time-varying: sone, phon,
+  specific loudness over Bark, the loudness envelope, Nmax, N5, per-event peaks with rise and fall
+  times), DIN 45692 sharpness in acum, both at a declared full-scale level, and a cochleagram that
+  draws specific loudness over Bark and time with the loudness envelope under each clip.
 - **The impact reference** (`include/broaudio/reference/impact.h`, JS `bro.ear.reference`): what a
   solid sphere dropped onto a floor sounds like, from physics. Elastic-plastic contact (Hertz, then
   Thornton past the limiting contact pressure, so restitution is predicted) integrated at a

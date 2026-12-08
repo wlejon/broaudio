@@ -107,6 +107,7 @@ Value referenceFn(Value, std::span<const Value> a) {
     num(spec.get(), "dropHeight", d.dropHeight);
     num(spec.get(), "restitution", d.restitution);
     if (num(spec.get(), "maxImpacts", v)) d.maxImpacts = static_cast<int>(std::clamp(v, 1.0, 1000.0));
+    if (num(spec.get(), "maxModes", v)) d.maxModes = static_cast<int>(std::clamp(v, 0.0, 100000.0));
     num(spec.get(), "duration", d.duration);
     if (num(spec.get(), "sampleRate", v)) d.sampleRate = static_cast<int>(std::lround(v));
     num(spec.get(), "maxModeHz", d.maxModeHz);

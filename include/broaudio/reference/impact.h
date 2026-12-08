@@ -85,6 +85,8 @@ struct SphereDrop {
     double duration = 2.0;       // s of output
     int sampleRate = 48000;
     double maxModeHz = 22000;
+    int maxModes = 0;            // > 0: only the lowest this many below maxModeHz (a soft or large sphere has
+                                 // hundreds, and both finding and simulating them grow with the count)
     double airDensity = 1.204;   // kg/m^3
     double soundSpeed = 343.0;   // m/s
 };

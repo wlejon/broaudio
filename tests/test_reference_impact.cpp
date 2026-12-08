@@ -155,6 +155,25 @@ TEST(plastic_bounces_follow_ballistics) {
     PASS();
 }
 
+TEST(mode_budget_keeps_the_lowest) {
+    // A soft, large sphere: hundreds of modes under 22 kHz. A budget of 12
+    // keeps exactly the 12 lowest the full search finds.
+    SphereDrop d;
+    namedMaterial("rubber", d.sphere);
+    namedMaterial("concrete", d.floor);
+    d.radius = 0.1;
+    d.speed = 1.0;
+    d.duration = 0.1;
+    d.maxModes = 12;
+    ImpactReference r;
+    ASSERT_TRUE(sphereDrop(d, r));
+    ASSERT_EQ(r.modes.size(), static_cast<size_t>(12));
+    const std::vector<SphereMode> all = sphereModes(d.sphere, d.radius, 3.0 * r.modes.back().mode.freqHz);
+    ASSERT_GT(all.size(), static_cast<size_t>(12));
+    for (size_t i = 0; i < 12; ++i) ASSERT_NEAR(r.modes[i].mode.freqHz, all[i].freqHz, 1e-6 * all[i].freqHz);
+    PASS();
+}
+
 TEST(compact_dipole_pressure) {
     // A soft rubber ball: a ~2 ms contact, so the sphere is acoustically small
     // and its pressure is the dipole's rho a^3 cos(theta) / (2 r) (a_dot / c + a / r)

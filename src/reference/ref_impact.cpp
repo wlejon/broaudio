@@ -237,7 +237,23 @@ bool sphereDrop(const SphereDrop& spec, ImpactReference& out, std::string* error
     detail::RadiationScratch sc;
     std::vector<cplx> tmp;
     std::vector<ModeState> modes;
-    for (const SphereMode& sm0 : sphereModes(sm, R, maxHz)) {
+    // With a mode budget, search upward from a low bound until it holds enough: the
+    // search costs far more at high frequencies, where the modes crowd.
+    std::vector<SphereMode> found;
+    if (spec.maxModes > 0) {
+        for (double hz = std::min(maxHz, 250.0);; hz = std::min(maxHz, hz * 2.0)) {
+            found = sphereModes(sm, R, hz);
+            if (static_cast<int>(found.size()) >= spec.maxModes || hz >= maxHz) break;
+        }
+        if (static_cast<int>(found.size()) > spec.maxModes) {
+            found.resize(static_cast<size_t>(spec.maxModes));
+            out.notes.push_back(fmt("only the lowest %.0f modes are simulated (up to %.0f Hz)",
+                                    static_cast<double>(spec.maxModes), found.back().freqHz));
+        }
+    } else {
+        found = sphereModes(sm, R, maxHz);
+    }
+    for (const SphereMode& sm0 : found) {
         ModeState ms;
         ms.mode = sm0;
         ms.omega = 2.0 * kPi * sm0.freqHz;

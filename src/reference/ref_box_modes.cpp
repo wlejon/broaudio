@@ -69,6 +69,22 @@ Vec3 BoxModal::displacement(const Mode& mode, const Vec3& p) const {
     return u;
 }
 
+double surfaceModalMass(const BoxModal& modal, const BoxModal::Mode& md) {
+    // The largest displacement on the octant's outer faces, which reflect onto the whole surface.
+    const OctantMesh& mesh = modal.mesh;
+    double peak = 0;
+    for (int ix = 0; ix < mesh.nodes[0]; ++ix) {
+        for (int iy = 0; iy < mesh.nodes[1]; ++iy) {
+            for (int iz = 0; iz < mesh.nodes[2]; ++iz) {
+                if (ix != mesh.nodes[0] - 1 && iy != mesh.nodes[1] - 1 && iz != mesh.nodes[2] - 1) continue;
+                const size_t n = static_cast<size_t>(mesh.nodeIndex(ix, iy, iz)) * 3;
+                peak = std::max(peak, md.u[n] * md.u[n] + md.u[n + 1] * md.u[n + 1] + md.u[n + 2] * md.u[n + 2]);
+            }
+        }
+    }
+    return peak > 0 ? 1.0 / peak : 0.0;
+}
+
 bool solveBoxModal(const Material& mat, const std::array<double, 3>& size, int maxModes, double maxHz,
                    BoxModal& out, std::string* error) {
     auto fail = [&](const std::string& m) {
@@ -207,25 +223,13 @@ bool boxModes(const Material& m, const std::array<double, 3>& size, int maxModes
     out.elements = modal.fullElements;
     out.dofs = modal.maxDofs;
     out.seconds = modal.seconds;
-    const detail::OctantMesh& mesh = modal.mesh;
     for (const detail::BoxModal::Mode& md : modal.modes) {
         BoxMode b;
         b.freqHz = md.omega / (2.0 * 3.14159265358979323846);
         b.symmetry = md.cls;
         b.rank = md.rank;
         b.residual = md.residual;
-        // The largest displacement on the surface (the octant's outer faces).
-        double peak = 0;
-        for (int ix = 0; ix < mesh.nodes[0]; ++ix) {
-            for (int iy = 0; iy < mesh.nodes[1]; ++iy) {
-                for (int iz = 0; iz < mesh.nodes[2]; ++iz) {
-                    if (ix != mesh.nodes[0] - 1 && iy != mesh.nodes[1] - 1 && iz != mesh.nodes[2] - 1) continue;
-                    const size_t n = static_cast<size_t>(mesh.nodeIndex(ix, iy, iz)) * 3;
-                    peak = std::max(peak, md.u[n] * md.u[n] + md.u[n + 1] * md.u[n + 1] + md.u[n + 2] * md.u[n + 2]);
-                }
-            }
-        }
-        b.modalMass = peak > 0 ? 1.0 / peak : 0.0;
+        b.modalMass = detail::surfaceModalMass(modal, md);
         out.modes.push_back(b);
     }
     return true;

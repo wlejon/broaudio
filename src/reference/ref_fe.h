@@ -108,6 +108,9 @@ struct BoxModal {
     Vec3 displacement(const Mode& mode, const Vec3& p) const;
 };
 
+// The modal mass of `mode` for its shape scaled to unit largest displacement on the surface.
+double surfaceModalMass(const BoxModal& modal, const BoxModal::Mode& mode);
+
 bool solveBoxModal(const Material& m, const std::array<double, 3>& size, int maxModes, double maxHz,
                    BoxModal& out, std::string* error);
 

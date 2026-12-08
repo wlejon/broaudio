@@ -88,6 +88,8 @@ foreach(test ${BROAUDIO_TESTS})
     target_compile_definitions(${test} PRIVATE BROAUDIO_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
     add_test(NAME ${test} COMMAND ${test})
 endforeach()
+# The box reference's tests reach its internal radiation and panel solver.
+target_include_directories(test_reference_box PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
 # Real-device measurement tool (latency, xruns, device events); not a test.
 add_executable(audio_device_probe audio_device_probe.cpp)

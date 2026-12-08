@@ -352,7 +352,7 @@ static void test_ear_script() {
         (function() {
             const ear = bro.ear;
             if (typeof ear.loadClap !== "function") throw new Error("installEar replaced bro.ear");
-            for (const k of ["measure", "transcribe", "compare", "spectrogram"]) {
+            for (const k of ["measure", "transcribe", "compare", "spectrogram", "loudness", "cochleagram"]) {
                 if (typeof ear[k] !== "function") throw new Error("missing bro.ear." + k);
             }
             const sr = 48000;
@@ -442,8 +442,27 @@ static void test_ear_script() {
             const side = ear.spectrogram([a, a], { sampleRate: sr, layout: "side", scale: "mel" });
             if (side.panels[0].y !== side.panels[1].y) throw new Error("side layout");
 
+            // loudness (ISO 532-1) and cochleagram: a 1 kHz tone at 60 dB SPL in pascals.
+            const pa = new Float32Array(sr);
+            for (let i = 0; i < sr; i++) pa[i] = 0.02 * Math.SQRT2 * Math.sin(2 * Math.PI * 1000 * i / sr);
+            const ld = ear.loudness(pa, { sampleRate: sr, timeSkip: 0.2 });
+            if (Math.abs(ld.N - 4.02) > 0.2 || Math.abs(ld.LN - 60) > 1) throw new Error("loudness N " + ld.N + " LN " + ld.LN);
+            if (ld.field !== "free" || ld.fullScaleDbSpl !== 94 || ld.timeStep !== 0.002) throw new Error("loudness fields");
+            if (!(ld.specific instanceof Float32Array) || ld.specific.length !== 240) throw new Error("specific");
+            if (ld.envelope.length !== 500 || ld.frames !== 500 || ld.thirdOctaveDb.length !== 28) throw new Error("envelope");
+            if (!(ld.Nmax >= ld.N5) || !(ld.sharpness > 0.9 && ld.sharpness < 1.2)) throw new Error("Nmax/N5/S " + ld.Nmax + " " + ld.N5 + " " + ld.sharpness);
+            if (ld.events.length !== 1 || ld.specificTime !== undefined || typeof ld.text !== "string") throw new Error("events/text");
+            const louder = ear.loudness(pa, { sampleRate: sr, timeSkip: 0.2, fullScaleDbSpl: 104, specific: true, events: false });
+            if (Math.abs(louder.N / ld.N - 2) > 0.15 || louder.specificTime.length !== 500 * 240 || louder.events.length !== 0) throw new Error("fullScaleDbSpl " + louder.N);
+            if (ear.loudness(pa, { sampleRate: sr, field: "diffuse" }).field !== "diffuse") throw new Error("diffuse");
+            const cg = ear.cochleagram([pa, ref], { sampleRate: sr, width: 200, labels: ["tone"], path: COCHLEA_PATH, timeScale: "log" });
+            if (cg.data.length !== cg.width * cg.height * 4 || cg.panels.length !== 2 || cg.panels[0].label !== "tone") throw new Error("cochleagram");
+            if (cg.path !== COCHLEA_PATH || !(cg.maxSpecific > 0) || !(cg.panels[0].Nmax > 0)) throw new Error("cochleagram fields");
+
             // Errors.
             function throwsType(f) { try { f(); } catch (e) { return e instanceof TypeError; } return false; }
+            if (!throwsType(() => ear.loudness(pa, { sampleRate: sr, field: "open" }))) throw new Error("bad field");
+            if (!throwsType(() => ear.cochleagram(pa, { sampleRate: sr, timeScale: "bark" }))) throw new Error("bad timeScale");
             if (!throwsType(() => ear.measure(new Float32Array(10)))) throw new Error("bare array without sampleRate");
             if (!throwsType(() => ear.measure(42))) throw new Error("number clip");
             if (!throwsType(() => ear.spectrogram(ref, { layout: "diagonal" }))) throw new Error("bad layout");
@@ -458,6 +477,9 @@ static void test_ear_script() {
     };
     replace("WAV_PATH", wavPath);
     replace("PNG_PATH", pngPath);
+    const std::string cochleaPath = (dir / "cochlea.png").generic_string();
+    fs::remove(cochleaPath);
+    replace("COCHLEA_PATH", cochleaPath);
 
     // Another library's member of bro.ear, present before installEar runs.
     ev::CallResult pre = bronze::eval::evalScript("globalThis.bro = { ear: { loadClap: function () { return 1; } } }; 0");
@@ -476,6 +498,7 @@ static void test_ear_script() {
     char sig[8] = {};
     png.read(sig, 8);
     TEST_CHECK(sig[0] == static_cast<char>(0x89) && sig[1] == 'P' && sig[2] == 'N' && sig[3] == 'G');
+    TEST_CHECK(fs::file_size(cochleaPath) > 8);
 }
 
 static void test_verified_dsp_script() {

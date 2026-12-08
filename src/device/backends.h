@@ -21,4 +21,14 @@ std::unique_ptr<AudioBackend> createNullAudioBackend();
 std::unique_ptr<AudioBackend> createPipeWireAudioBackend(std::string* error);
 #endif
 
+#if BROAUDIO_HAS_WASAPI
+// Native Windows WASAPI shared-mode audio backend with IAudioClock timing.
+std::unique_ptr<AudioBackend> createWasapiAudioBackend(std::string* error);
+#endif
+
+#if BROAUDIO_HAS_COREAUDIO
+// Native macOS CoreAudio HAL / AudioUnit backend with hardware latency queries.
+std::unique_ptr<AudioBackend> createCoreAudioBackend(std::string* error);
+#endif
+
 } // namespace broaudio::detail

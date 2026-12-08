@@ -251,6 +251,49 @@ void decorateAudioContextProto(ObjectBuilder& b) {
         return ev::fromDouble(e ? e->outputLatencySeconds() : 0.0);
     }, nullptr);
 
+    b.accessor("totalOutputLatency", [](Value, std::span<const Value>) {
+        auto* e = getAudioEngine();
+        return ev::fromDouble(e ? e->totalPlayoutLatencySeconds() : 0.0);
+    }, nullptr);
+
+    b.accessor("outputLatencyOffset",
+        [](Value, std::span<const Value>) {
+            auto* e = getAudioEngine();
+            return ev::fromDouble(e ? e->outputLatencyOffsetSeconds() : 0.0);
+        },
+        [](Value, std::span<const Value> a) {
+            auto* e = getAudioEngine();
+            if (e && !a.empty()) e->setOutputLatencyOffsetSeconds(numAt(a, 0));
+            return ev::undefined();
+        });
+
+    b.def("getLimiterStats", 0, [](Value, std::span<const Value>) {
+        auto* e = getAudioEngine();
+        ObjectBuilder o;
+        if (e) {
+            const LimiterStats s = e->limiterStats();
+            o.set("totalFrames", ev::fromDouble(static_cast<double>(s.totalFrames)));
+            o.set("activeFrames", ev::fromDouble(static_cast<double>(s.activeFrames)));
+            o.set("activeRatio", ev::fromDouble(s.activeRatio()));
+            o.set("peakReductionDb", ev::fromDouble(s.peakReductionDb));
+            o.set("lastReductionDb", ev::fromDouble(s.lastReductionDb));
+            o.set("lookAheadSeconds", ev::fromDouble(e->limiterLookaheadSeconds()));
+        } else {
+            o.set("totalFrames", ev::fromDouble(0.0));
+            o.set("activeFrames", ev::fromDouble(0.0));
+            o.set("activeRatio", ev::fromDouble(0.0));
+            o.set("peakReductionDb", ev::fromDouble(0.0));
+            o.set("lastReductionDb", ev::fromDouble(0.0));
+            o.set("lookAheadSeconds", ev::fromDouble(0.0));
+        }
+        return o.get();
+    });
+
+    b.def("resetLimiterStats", 0, [](Value, std::span<const Value>) {
+        if (auto* e = getAudioEngine()) e->resetLimiterStats();
+        return ev::undefined();
+    });
+
     b.accessor("baseLatency", [](Value, std::span<const Value>) {
         return ev::fromDouble(0.0);
     }, nullptr);

@@ -40,6 +40,8 @@ namespace broaudio {
 enum class AudioBackendKind {
     Auto,      // BROAUDIO_BACKEND env, then platform policy (see selectAudioBackend)
     PipeWire,
+    Wasapi,
+    CoreAudio,
     Sdl,
     Null,
 };
@@ -89,6 +91,8 @@ struct AudioStreamConfig {
     std::string appName;
     std::string streamName;     // e.g. "Output", "Microphone"
     std::string role;           // PipeWire media.role ("Game", "Music", "Communication", ...); empty = none
+    // Null backend: simulated output latency in seconds (> 0 overrides period/sampleRate).
+    double simulatedLatencySeconds = 0.0;
 };
 
 struct AudioStreamInfo {

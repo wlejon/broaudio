@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -37,6 +38,25 @@ public:
 
     float getThreshold() const { return 20.0f * std::log10(std::max(thresholdLin_, 1e-12f)); }
     bool isEnabled() const { return enabled_; }
+    int lookAheadFrames() const {
+        return (enabled_ && channels_ > 0) ? static_cast<int>(delayLen_ / static_cast<size_t>(channels_)) : 0;
+    }
+    double lookAheadSeconds() const {
+        return (enabled_ && sampleRate_ > 0 && channels_ > 0)
+            ? static_cast<double>(delayLen_ / static_cast<size_t>(channels_)) / static_cast<double>(sampleRate_)
+            : 0.0;
+    }
+
+    uint64_t totalFrames() const { return totalFrames_.load(std::memory_order_relaxed); }
+    uint64_t activeFrames() const { return activeFrames_.load(std::memory_order_relaxed); }
+    float minGainObserved() const { return minGain_.load(std::memory_order_relaxed); }
+    float lastGainObserved() const { return lastGain_.load(std::memory_order_relaxed); }
+    void resetStats() {
+        totalFrames_.store(0, std::memory_order_relaxed);
+        activeFrames_.store(0, std::memory_order_relaxed);
+        minGain_.store(1.0f, std::memory_order_relaxed);
+        lastGain_.store(1.0f, std::memory_order_relaxed);
+    }
 
     void process(float* buffer, size_t frames);
     void reset();
@@ -68,6 +88,11 @@ private:
 
     int sampleRate_;
     int channels_;
+
+    std::atomic<uint64_t> totalFrames_{0};
+    std::atomic<uint64_t> activeFrames_{0};
+    std::atomic<float> minGain_{1.0f};
+    std::atomic<float> lastGain_{1.0f};
 };
 
 } // namespace broaudio

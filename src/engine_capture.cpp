@@ -158,7 +158,7 @@ void Engine::injectMicSamples(const float* samples, int numSamples)
     dispatchMicTaps(samples, numSamples);
 }
 
-Engine::MicTap::~MicTap()
+EngineMicTap::~EngineMicTap()
 {
     delete resampler;
     resampler = nullptr;

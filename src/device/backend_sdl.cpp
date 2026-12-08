@@ -102,8 +102,16 @@ public:
         int devFrames = 0;
         if (dev != 0 && SDL_GetAudioDeviceFormat(dev, &devSpec, &devFrames)
             && devFrames > 0 && devSpec.freq > 0) {
-            // Only SDL's device buffer is visible from here: a lower bound.
-            out.latencySeconds = static_cast<double>(devFrames) / static_cast<double>(devSpec.freq);
+            // Device buffer plus any frames currently queued inside SDL's stream/resampler.
+            double lat = static_cast<double>(devFrames) / static_cast<double>(devSpec.freq);
+            const int frameBytes = cfg_.channels * static_cast<int>(sizeof(float));
+            if (frameBytes > 0 && cfg_.sampleRate > 0) {
+                const int queuedBytes = SDL_GetAudioStreamQueued(stream_);
+                if (queuedBytes > 0) {
+                    lat += static_cast<double>(queuedBytes / frameBytes) / static_cast<double>(cfg_.sampleRate);
+                }
+            }
+            out.latencySeconds = lat;
             out.periodFrames = static_cast<int>(
                 static_cast<double>(devFrames) * cfg_.sampleRate / devSpec.freq + 0.5);
         }

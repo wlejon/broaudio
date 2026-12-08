@@ -17,8 +17,6 @@
 
 namespace broaudio {
 
-static constexpr float VOICE_AMPLITUDE = 0.1f;
-
 // ---------------------------------------------------------------------------
 // Engine lifecycle
 // ---------------------------------------------------------------------------
@@ -107,6 +105,7 @@ bool Engine::openOutputStream(std::string* error)
     sc.appName = config.appName;
     sc.streamName = "Output";
     sc.role = config.outputRole;
+    sc.simulatedLatencySeconds = config.simulatedLatencySeconds;
     outStream_ = backend_->openStream(sc, &Engine::outputCallback, this, error);
     return outStream_ != nullptr;
 }
@@ -156,6 +155,89 @@ bool Engine::reopenDevice()
 double Engine::outputLatencySeconds() const
 {
     return outStream_ ? outStream_->info().latencySeconds : 0.0;
+}
+
+double Engine::limiterLookaheadSeconds() const
+{
+    return masterLimiter_.lookAheadSeconds();
+}
+
+int Engine::limiterLookaheadFrames() const
+{
+    return masterLimiter_.lookAheadFrames();
+}
+
+void Engine::setOutputLatencyOffsetSeconds(double seconds)
+{
+    if (!std::isfinite(seconds)) return;
+    outputLatencyOffsetSec_.store(std::clamp(seconds, -0.5, 2.0), std::memory_order_relaxed);
+}
+
+double Engine::totalPlayoutLatencySeconds() const
+{
+    return std::max(0.0, outputLatencySeconds() + limiterLookaheadSeconds() + outputLatencyOffsetSeconds());
+}
+
+void Engine::publishPlayoutClock(bool realtime) noexcept
+{
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const double nowMs = std::chrono::duration<double, std::milli>(now).count();
+    const uint64_t samples = samplesGenerated_.load(std::memory_order_relaxed);
+    const double totalLat = totalPlayoutLatencySeconds();
+    const uint32_t seq = clockSeq_.load(std::memory_order_relaxed);
+    clockSeq_.store(seq + 1, std::memory_order_release);
+    clockSnap_.samplePos = samples;
+    clockSnap_.sampleRate = sampleRate_;
+    clockSnap_.steadyTimeMs = nowMs;
+    clockSnap_.totalLatencySeconds = totalLat;
+    clockSnap_.realtime = realtime;
+    clockSeq_.store(seq + 2, std::memory_order_release);
+}
+
+PlayoutClockSnapshot Engine::playoutClockSnapshot() const
+{
+    PlayoutClockSnapshot snap{};
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const uint32_t s1 = clockSeq_.load(std::memory_order_acquire);
+        if (s1 & 1u) continue;
+        snap = clockSnap_;
+        const uint32_t s2 = clockSeq_.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            if (s1 == 0) {
+                const auto now = std::chrono::steady_clock::now().time_since_epoch();
+                snap.samplePos = samplesGenerated_.load(std::memory_order_relaxed);
+                snap.sampleRate = sampleRate_;
+                snap.steadyTimeMs = std::chrono::duration<double, std::milli>(now).count();
+                snap.totalLatencySeconds = totalPlayoutLatencySeconds();
+                snap.realtime = outStream_ != nullptr;
+            }
+            return snap;
+        }
+    }
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    snap.samplePos = samplesGenerated_.load(std::memory_order_relaxed);
+    snap.sampleRate = sampleRate_;
+    snap.steadyTimeMs = std::chrono::duration<double, std::milli>(now).count();
+    snap.totalLatencySeconds = totalPlayoutLatencySeconds();
+    snap.realtime = outStream_ != nullptr;
+    return snap;
+}
+
+LimiterStats Engine::limiterStats() const
+{
+    LimiterStats s;
+    s.totalFrames = masterLimiter_.totalFrames();
+    s.activeFrames = masterLimiter_.activeFrames();
+    const float minG = std::max(masterLimiter_.minGainObserved(), 1e-6f);
+    const float lastG = std::max(masterLimiter_.lastGainObserved(), 1e-6f);
+    s.peakReductionDb = 20.0f * std::log10(minG);
+    s.lastReductionDb = 20.0f * std::log10(lastG);
+    return s;
+}
+
+void Engine::resetLimiterStats()
+{
+    masterLimiter_.resetStats();
 }
 
 double Engine::inputLatencySeconds() const
@@ -333,6 +415,7 @@ void Engine::renderInternal(int numFrames)
         buffer[i] = (buffer[i * 2] + buffer[i * 2 + 1]) * 0.5f;
     }
     outputBuffer_.write(buffer, numFrames);
+    publishPlayoutClock(/*realtime=*/false);
 
     // NOTE: samplesGenerated_ is advanced by generateSamples() above (the single
     // source of truth, shared with the realtime processOutputChunk path). The
@@ -545,402 +628,7 @@ void Engine::processOutputChunk(float* out, int numFrames)
         buffer[i] = (buffer[i * 2] + buffer[i * 2 + 1]) * 0.5f;
     }
     engine->outputBuffer_.write(buffer, numFrames);
-}
-
-void Engine::generateSamples(int numFrames, const BusList& buses)
-{
-    auto currentVoices = voices_.load();
-
-    double baseTime = static_cast<double>(samplesGenerated_.load(std::memory_order_relaxed))
-                      / static_cast<double>(sampleRate_);
-    double sampleDt = 1.0 / static_cast<double>(sampleRate_);
-    double endTime = baseTime + numFrames * sampleDt;
-
-    // Drain scheduled events and apply them sample-accurately.
-    // Events are sorted by the caller; we apply all events whose timestamp
-    // falls within this callback's time window.
-    {
-        uint32_t r = eventRead_.load(std::memory_order_relaxed);
-        uint32_t w = eventWrite_.load(std::memory_order_acquire);
-        while (r != w) {
-            auto& ev = eventRing_[r];
-            if (ev.when > endTime) break; // future event, leave in queue
-
-            // Find the voice and apply the trigger
-            for (auto& v : *currentVoices) {
-                if (v->id == ev.voiceId) {
-                    if (ev.type == ScheduledEvent::Type::NoteOn) {
-                        v->markStart(ev.when);
-                    } else {
-                        v->markRelease(ev.when);
-                    }
-                    break;
-                }
-            }
-
-            r = (r + 1) % EVENT_RING_SIZE;
-        }
-        eventRead_.store(r, std::memory_order_release);
-    }
-
-    // Build a quick lookup: bus id → buffer pointer
-    // Master bus is always present; unknown bus ids fall back to master
-    float* masterBuf = nullptr;
-    for (auto& bus : buses) {
-        if (bus->id == MASTER_BUS_ID) { masterBuf = bus->buffer.data(); break; }
-    }
-
-    for (auto& voicePtr : *currentVoices) {
-        Voice& voice = *voicePtr;
-
-        if (voice.triggerStart.exchange(false, std::memory_order_acquire)) {
-            // A pending release older than this start (a rapid noteOff +
-            // noteOn) must not put the new note straight into Release; one
-            // issued after it (start + stop in the same tick) still applies,
-            // below. The stamps order them (Voice::markStart / markRelease).
-            voice.appliedStartSeq = voice.startSeq.load(std::memory_order_relaxed);
-            voice.pendingReleaseAt = std::numeric_limits<double>::infinity();
-            if (voice.active && voice.started) {
-                // Retrigger: voice is still sounding. Keep phase continuous
-                // to avoid waveform discontinuity (click). Start attack from
-                // current envelope level so there's no sudden amplitude jump.
-                voice.envStage = EnvStage::Attack;
-            } else {
-                // Fresh start from silence.
-                voice.started = true;
-                voice.active = true;
-                for (int u = 0; u < Voice::MAX_UNISON; u++)
-                    voice.phases[u] = 0.0f;
-                voice.envStage = EnvStage::Attack;
-                voice.envLevel = 0.0f;
-                // Snap smoothers to initial values (no fade-in from 0)
-                voice.smoothGain.init(sampleRate_);
-                voice.smoothGain.snap(VOICE_AMPLITUDE * voice.gain.load(std::memory_order_relaxed));
-                voice.smoothPan.init(sampleRate_);
-                voice.smoothPan.snap(voice.pan.load(std::memory_order_relaxed));
-                voice.smoothFreq.init(sampleRate_);
-                voice.smoothFreq.snap(voice.frequency.load(std::memory_order_relaxed));
-            }
-        }
-
-        if (voice.triggerRelease.exchange(false, std::memory_order_acquire)) {
-            const uint32_t rel = voice.releaseSeq.load(std::memory_order_relaxed);
-            const bool predatesStart =
-                static_cast<int32_t>(rel - voice.appliedStartSeq) < 0;
-            // The release lands at its own time inside the block (below),
-            // so a noteOff scheduled later than a noteOn in the same block
-            // still lets the note sound until then.
-            if (!predatesStart) {
-                voice.pendingReleaseAt = std::min(voice.pendingReleaseAt,
-                                                  voice.releaseTime.load(std::memory_order_relaxed));
-            }
-        }
-
-        if (!voice.active || !voice.started) continue;
-        if (voice.envStage == EnvStage::Done) continue;
-
-        // Find target bus buffer
-        int targetBusId = voice.busId.load(std::memory_order_relaxed);
-        float* buf = nullptr;
-        for (auto& bus : buses) {
-            if (bus->id == targetBusId) { buf = bus->buffer.data(); break; }
-        }
-        if (!buf) buf = masterBuf;
-        if (!buf) continue;
-
-        // Find send bus buffer (if configured)
-        int sendId = voice.sendBusId.load(std::memory_order_relaxed);
-        float baseSendAmt = voice.sendAmount.load(std::memory_order_relaxed);
-        float* sendBuf = nullptr;
-        if (sendId >= 0 && baseSendAmt > 0.0f) {
-            for (auto& bus : buses) {
-                if (bus->id == sendId) { sendBuf = bus->buffer.data(); break; }
-            }
-        }
-
-        voice.smoothFreq.set(voice.frequency.load(std::memory_order_relaxed));
-        voice.smoothGain.set(VOICE_AMPLITUDE * voice.gain.load(std::memory_order_relaxed));
-        voice.smoothPan.set(voice.pan.load(std::memory_order_relaxed));
-        float pitchBendSemitones = voice.pitchBend.load(std::memory_order_relaxed);
-        float attRate = voice.attackRate.load(std::memory_order_relaxed);
-        float decCoeff = voice.decayCoeff.load(std::memory_order_relaxed);
-        float susLevel = voice.sustainLevel.load(std::memory_order_relaxed);
-        float relCoeff = voice.releaseCoeff.load(std::memory_order_relaxed);
-        double startTime = voice.startTime.load(std::memory_order_relaxed);
-        Waveform wf = voice.waveform.load(std::memory_order_relaxed);
-
-        // Load wavetable bank if needed (lock-free shared_ptr read)
-        std::shared_ptr<const WavetableBank> wtBank;
-        if (wf == Waveform::Wavetable) {
-            wtBank = voice.wavetable.load(std::memory_order_acquire);
-            if (!wtBank) continue;  // no wavetable set, skip this voice
-        }
-
-        bool isNoise = (wf == Waveform::WhiteNoise || wf == Waveform::PinkNoise
-                        || wf == Waveform::BrownNoise);
-
-        // Update unison cache if parameters changed
-        int unisonN = voice.unisonCountCached;
-        {
-            uint32_t uv = voice.unisonVersion.load(std::memory_order_acquire);
-            if (uv != voice.unisonVersionSeen) {
-                voice.unisonVersionSeen = uv;
-                unisonN = voice.unisonCount.load(std::memory_order_relaxed);
-                voice.unisonCountCached = unisonN;
-                float detune = voice.unisonDetune.load(std::memory_order_relaxed);
-                float width = voice.unisonStereoWidth.load(std::memory_order_relaxed);
-                for (int u = 0; u < unisonN; u++) {
-                    if (unisonN > 1) {
-                        float t = static_cast<float>(u) / static_cast<float>(unisonN - 1);
-                        voice.unisonDetunes[u] = detune * (t - 0.5f);
-                        voice.unisonPans[u] = width * (t * 2.0f - 1.0f);
-                    } else {
-                        voice.unisonDetunes[u] = 0.0f;
-                        voice.unisonPans[u] = 0.0f;
-                    }
-                }
-            }
-        }
-        float unisonGainNorm = 1.0f / std::sqrt(static_cast<float>(unisonN));
-
-        // Pre-compute spatial result once per block (positions don't change within a callback)
-        float voiceSpatialGain = 1.0f;
-        float voiceSpatialPan = 0.0f;
-        HeadParams voiceHeadParams;
-        bool voiceSpatialActive = voice.spatial.spatialEnabled.load(std::memory_order_relaxed);
-        if (voiceSpatialActive) {
-            auto sr = computeSpatial(listener_, voice.spatial);
-            voiceSpatialGain = sr.gain;
-            voiceSpatialPan = sr.pan;
-            voiceHeadParams = computeHeadParams(sr, headModel_, sampleRate_,
-                                                voice.spatial.occlusion.load(std::memory_order_relaxed));
-            // Doppler folds into pitch: 12·log2(ratio) semitones on top of
-            // the voice's pitch bend (block-rate, like the rest of spatial).
-            float dop = computeDopplerRatio(
-                listener_, voice.spatial,
-                dopplerFactor_.load(std::memory_order_relaxed),
-                speedOfSound_.load(std::memory_order_relaxed)
-                    / metresPerUnit_.load(std::memory_order_relaxed));
-            voice.spatial.lastDopplerRatio.store(dop, std::memory_order_relaxed);
-            if (dop != 1.0f)
-                pitchBendSemitones += 12.0f * std::log2(dop);
-        }
-
-        // Filter parameter pickup (block-rate). Coefficients are recomputed
-        // once per block when modulation is non-unity, then smoothly
-        // interpolated across the block by stepSmoothing(). Per-sample
-        // recompute (sin/cos/pow) is too expensive at polyphony.
-        bool filterStateChanged = false;
-        float filterBaseCutoff = 1000.0f;
-        float filterBaseQ = 1.0f;
-        {
-            uint32_t fv = voice.filterVersion.load(std::memory_order_acquire);
-            if (fv != voice.filterVersionSeen) {
-                voice.filterVersionSeen = fv;
-                bool wasEnabled = voice.filter.enabled;
-                voice.filter.enabled = voice.filterEnabled.load(std::memory_order_relaxed);
-                voice.filter.type = static_cast<BiquadFilter::Type>(
-                    voice.filterType.load(std::memory_order_relaxed));
-                filterStateChanged = true;
-                if (voice.filter.enabled && !wasEnabled) {
-                    voice.filter.reset();
-                    voice.filter.primed = false; // snap on first compute
-                }
-            }
-            filterBaseCutoff = voice.filterFrequency.load(std::memory_order_relaxed);
-            filterBaseQ = voice.filterQ.load(std::memory_order_relaxed);
-        }
-
-        for (int i = 0; i < numFrames; i++) {
-            double t = baseTime + i * sampleDt;
-            if (t < startTime) continue;
-
-            if (t >= voice.pendingReleaseAt) {
-                voice.pendingReleaseAt = std::numeric_limits<double>::infinity();
-                if (voice.envStage == EnvStage::Attack || voice.envStage == EnvStage::Decay
-                    || voice.envStage == EnvStage::Sustain) {
-                    voice.envStage = EnvStage::Release;
-                }
-            }
-
-            switch (voice.envStage) {
-                case EnvStage::Attack:
-                    voice.envLevel += attRate;
-                    if (voice.envLevel >= 1.0f) {
-                        voice.envLevel = 1.0f;
-                        voice.envStage = EnvStage::Decay;
-                    }
-                    break;
-                case EnvStage::Decay:
-                    voice.envLevel = susLevel + (voice.envLevel - susLevel) * decCoeff;
-                    if (voice.envLevel - susLevel < 0.001f) {
-                        voice.envLevel = susLevel;
-                        voice.envStage = EnvStage::Sustain;
-                    }
-                    break;
-                case EnvStage::Sustain:
-                    voice.envLevel = susLevel;
-                    if (susLevel < 0.0001f) {
-                        voice.envLevel = 0.0f;
-                        voice.envStage = EnvStage::Done;
-                        voice.active = false;
-                    }
-                    break;
-                case EnvStage::Release:
-                    voice.envLevel *= relCoeff;
-                    if (voice.envLevel < 0.0001f) {
-                        voice.envLevel = 0.0f;
-                        voice.envStage = EnvStage::Done;
-                        voice.active = false;
-                    }
-                    break;
-                case EnvStage::Done:
-                case EnvStage::Idle:
-                    break;
-            }
-
-            if (voice.envStage == EnvStage::Done) break;
-
-            // Run modulation matrix for this sample
-            ModValues mod;
-            modMatrix_.process(mod, voice.modState, voice.envLevel, sampleRate_);
-
-            // Step smoothers per sample
-            float baseFreq = voice.smoothFreq.next();
-            float gain = voice.smoothGain.next();
-            float basePan = voice.smoothPan.next();
-
-            // Apply pitch bend + mod pitch to frequency
-            float totalPitchSemitones = pitchBendSemitones + mod.pitch;
-            float freq = baseFreq * std::exp2(totalPitchSemitones / 12.0f);
-
-            // Apply mod gain and pan
-            float finalGain = gain * voice.envLevel * mod.gain;
-            float finalPan = std::clamp(basePan + mod.pan, -1.0f, 1.0f);
-
-            // Spatial override: if enabled, apply distance attenuation but skip panGains —
-            // the head model handles all L/R differentiation.
-            if (voiceSpatialActive) {
-                finalGain *= voiceSpatialGain;
-                finalPan = 0.0f; // center — head model does L/R
-            }
-
-            // Generate sample(s) — unison sums N oscillators with per-osc pan
-            float sumL = 0.0f, sumR = 0.0f;
-            float monoSum = 0.0f;
-
-            if (isNoise) {
-                // Noise doesn't benefit from unison — generate once
-                float s = generateNoise(wf, voice.noiseState);
-                monoSum = s;
-                float panL, panR;
-                panGains(finalPan, panL, panR);
-                sumL = s * panL;
-                sumR = s * panR;
-            } else {
-                for (int u = 0; u < unisonN; u++) {
-                    float uFreq = freq * std::exp2(voice.unisonDetunes[u] / 12.0f);
-                    float uPhaseInc = uFreq / static_cast<float>(sampleRate_);
-
-                    float s;
-                    if (wf == Waveform::Wavetable) {
-                        s = wtBank->sample(voice.phases[u], uPhaseInc);
-                    } else {
-                        s = generateSample(wf, voice.phases[u], uPhaseInc);
-                    }
-
-                    s *= unisonGainNorm;
-                    monoSum += s;
-
-                    float uPan = std::clamp(finalPan + voice.unisonPans[u], -1.0f, 1.0f);
-                    float panL, panR;
-                    panGains(uPan, panL, panR);
-                    sumL += s * panL;
-                    sumR += s * panR;
-
-                    voice.phases[u] += uPhaseInc;
-                    if (voice.phases[u] >= 1.0f) voice.phases[u] -= 1.0f;
-                }
-            }
-
-            // Per-voice filter (modulated by mod matrix) — runs on mono sum.
-            // Coefficients are recomputed at block start (i == 0) using mod
-            // values from this sample, then smoothly interpolated across the
-            // block. This keeps the expensive sin/cos out of the inner loop.
-            if (voice.filter.enabled) {
-                if (i == 0 || filterStateChanged) {
-                    voice.filter.frequency = std::clamp(filterBaseCutoff * mod.filterFreq, 20.0f, 20000.0f);
-                    voice.filter.Q = std::clamp(filterBaseQ * mod.filterQ, 0.1f, 30.0f);
-                    voice.filter.computeCoefficients(sampleRate_);
-                    voice.filter.prepareSmoothing(numFrames);
-                    filterStateChanged = false;
-                }
-                float filteredMono = voice.filter.process(monoSum, 0);
-                voice.filter.stepSmoothing();
-                float ratio = (monoSum != 0.0f) ? filteredMono / monoSum : 0.0f;
-                sumL *= ratio;
-                sumR *= ratio;
-            }
-
-            float outL = sumL * finalGain;
-            float outR = sumR * finalGain;
-
-            // Directional filter: front/back + elevation cues
-            if (voiceSpatialActive)
-                voice.spatialFilter.process(outL, outR, voiceHeadParams);
-
-            buf[i * 2]     += outL;
-            buf[i * 2 + 1] += outR;
-
-            // Aux send (base amount + mod matrix delaySend)
-            if (sendBuf) {
-                float sendLevel = std::clamp(baseSendAmt + mod.delaySend, 0.0f, 1.0f);
-                float sendGain = gain * voice.envLevel * sendLevel;
-                sendBuf[i * 2]     += sumL * sendGain;
-                sendBuf[i * 2 + 1] += sumR * sendGain;
-            }
-        }
-    }
-
-    // Flag finished voices for non-realtime cleanup. The actual list rebuild
-    // (which involves heap alloc/dealloc) happens in Engine::update() on a
-    // non-audio thread. Persistent voices (VoiceAllocator-managed) are
-    // ignored here — they stay in the list for reuse.
-    if (!voiceCleanupNeeded_.load(std::memory_order_relaxed)) {
-        for (auto& v : *currentVoices) {
-            if (v->started && (v->envStage == EnvStage::Done || !v->active)
-                && !v->persistent.load(std::memory_order_relaxed)) {
-                voiceCleanupNeeded_.store(true, std::memory_order_release);
-                break;
-            }
-        }
-    }
-
-    samplesGenerated_.fetch_add(static_cast<uint64_t>(numFrames), std::memory_order_relaxed);
-}
-
-void Engine::reapFinishedVoicesLocked()
-{
-    // Caller must hold voiceWriteMutex_.
-    auto current = voices_.load();
-    bool needRebuild = false;
-    for (auto& v : *current) {
-        if (v->started && (v->envStage == EnvStage::Done || !v->active)
-            && !v->persistent.load(std::memory_order_relaxed)) {
-            needRebuild = true;
-            break;
-        }
-    }
-    if (!needRebuild) return;
-
-    auto newList = std::make_shared<VoiceList>();
-    newList->reserve(current->size());
-    for (auto& v : *current) {
-        bool finished = v->started && (v->envStage == EnvStage::Done || !v->active);
-        bool persistent = v->persistent.load(std::memory_order_relaxed);
-        if (!finished || persistent) newList->push_back(v);
-    }
-    voices_.store(std::move(newList));
+    engine->publishPlayoutClock(/*realtime=*/true);
 }
 
 void Engine::update()

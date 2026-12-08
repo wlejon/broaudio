@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -45,7 +46,14 @@ public:
         i.sampleRate = cfg_.sampleRate;
         i.channels = cfg_.channels;
         i.periodFrames = period_;
-        i.latencySeconds = static_cast<double>(period_) / cfg_.sampleRate;
+        double lat = static_cast<double>(period_) / cfg_.sampleRate;
+        if (cfg_.simulatedLatencySeconds > 0.0) {
+            lat = cfg_.simulatedLatencySeconds;
+        } else if (const char* env = std::getenv("BROAUDIO_NULL_LATENCY_MS")) {
+            const double ms = std::atof(env);
+            if (ms > 0.0) lat = ms * 1e-3;
+        }
+        i.latencySeconds = lat;
         i.deviceName = "null";
         return i;
     }

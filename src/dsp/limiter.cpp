@@ -65,6 +65,8 @@ void Limiter::process(float* buffer, size_t frames)
     const float threshold = thresholdLin_;
     const float relCoeff = std::exp(-1.0f / (releaseMs_ * 0.001f * static_cast<float>(sampleRate_)));
     const double invWin = 1.0 / static_cast<double>(winLen_);
+    uint64_t blockActive = 0;
+    float blockMinGain = 1.0f;
 
     for (size_t f = 0; f < frames; f++) {
         float framePeak = 0.0f;
@@ -90,6 +92,9 @@ void Limiter::process(float* buffer, size_t frames)
         if (smooth < envelope_) envelope_ = smooth;
         else envelope_ = smooth + (envelope_ - smooth) * relCoeff;
 
+        if (envelope_ < 0.999f) ++blockActive;
+        if (envelope_ < blockMinGain) blockMinGain = envelope_;
+
         for (int ch = 0; ch < channels_; ch++) {
             size_t idx = f * channels_ + ch;
             size_t dIdx = delayPos_ + ch;
@@ -99,6 +104,13 @@ void Limiter::process(float* buffer, size_t frames)
         }
         delayPos_ = (delayPos_ + channels_) % delayLen_;
     }
+
+    totalFrames_.fetch_add(static_cast<uint64_t>(frames), std::memory_order_relaxed);
+    if (blockActive > 0) activeFrames_.fetch_add(blockActive, std::memory_order_relaxed);
+    lastGain_.store(envelope_, std::memory_order_relaxed);
+    float prevMin = minGain_.load(std::memory_order_relaxed);
+    while (blockMinGain < prevMin &&
+           !minGain_.compare_exchange_weak(prevMin, blockMinGain, std::memory_order_relaxed)) {}
 }
 
 } // namespace broaudio

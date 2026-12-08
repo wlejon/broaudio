@@ -248,6 +248,10 @@ public:
     // Thread-safe.
     void release() noexcept { releaseRequested_.store(true, std::memory_order_relaxed); }
 
+    // Lock-free control-thread request to clear resonator/filter state (while
+    // preserving newly queued excitations) when reusing a pooled voice slot.
+    void requestStateClear() noexcept;
+
     // The voice's parameter values after overrides and jitter.
     const std::vector<float>& values() const noexcept;
     const SynthGraph& graph() const noexcept { return *graph_; }

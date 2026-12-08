@@ -112,6 +112,16 @@ void Engine::setPlaybackSpatialPropagationDelay(int instanceId, bool enabled)
     pb->propagationDelay.store(enabled, std::memory_order_release);
 }
 
+void Engine::resetPlaybackSpatialState(int instanceId, bool clearSynthState)
+{
+    ClipPlayback* pb = findPlayback(instanceId);
+    if (!pb) return;
+    if (clearSynthState && pb->synth) {
+        pb->synth->requestStateClear();
+    }
+    pb->chainResetReq.fetch_add(1u, std::memory_order_release);
+}
+
 void Engine::setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTap* taps, int count)
 {
     std::lock_guard<std::mutex> lock(mediaWriteMutex_);

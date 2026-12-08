@@ -432,6 +432,85 @@ void Engine::stopRecording()
     }
 }
 
+void Engine::startMonitorTap(double maxSeconds)
+{
+    if (!(maxSeconds > 0.0)) maxSeconds = 60.0;
+    const double wantFrames = std::ceil(maxSeconds * static_cast<double>(sampleRate_));
+    const double capFrames = static_cast<double>(MAX_RECORD_SAMPLES / 2);
+    const uint64_t frames = static_cast<uint64_t>(std::max(1.0, std::min(wantFrames, capFrames)));
+
+    monitorActive_.store(false, std::memory_order_release);
+    auto tap = monitorTap_.load();
+    if (!tap || tap->capacityFrames != frames) {
+        auto fresh = std::make_shared<EngineMonitorTap>();
+        fresh->capacityFrames = frames;
+        fresh->ring.assign(static_cast<size_t>(frames) * 2, 0.0f);
+        std::lock_guard<std::mutex> lock(mediaWriteMutex_);
+        monitorTap_.store(std::move(fresh));
+    }
+    const uint64_t nowSample = samplesGenerated_.load(std::memory_order_acquire);
+    monitorStartSample_.store(nowSample, std::memory_order_relaxed);
+    monitorEndSample_.store(nowSample, std::memory_order_relaxed);
+    monitorActive_.store(true, std::memory_order_release);
+}
+
+void Engine::tapMonitor(const float* stereo, int numFrames, uint64_t blockStart)
+{
+    if (!monitorActive_.load(std::memory_order_acquire) || numFrames <= 0) return;
+    auto tap = monitorTap_.load();
+    if (!tap || tap->capacityFrames == 0) return;
+    const uint64_t cap = tap->capacityFrames;
+    float* ring = tap->ring.data();
+    const uint64_t startSample = monitorStartSample_.load(std::memory_order_relaxed);
+    const uint64_t blockEnd = blockStart + static_cast<uint64_t>(numFrames);
+    if (blockEnd <= startSample) return;
+    // If startSample raced slightly behind blockStart on first chunk, snap startSample forward.
+    uint64_t curEnd = monitorEndSample_.load(std::memory_order_relaxed);
+    if (curEnd == startSample && blockStart > startSample) {
+        monitorStartSample_.store(blockStart, std::memory_order_relaxed);
+    }
+    const uint64_t copyFrom = std::max(blockStart, startSample);
+    const int skip = static_cast<int>(copyFrom - blockStart);
+    const int count = numFrames - skip;
+    for (int i = 0; i < count; ++i) {
+        const size_t at = static_cast<size_t>((copyFrom + static_cast<uint64_t>(i)) % cap) * 2;
+        ring[at]     = stereo[(skip + i) * 2];
+        ring[at + 1] = stereo[(skip + i) * 2 + 1];
+    }
+    monitorEndSample_.store(blockEnd, std::memory_order_release);
+}
+
+bool Engine::stopMonitorTap(MonitorCapture& out)
+{
+    out = MonitorCapture{};
+    monitorActive_.store(false, std::memory_order_release);
+
+    out.sampleRate = sampleRate_;
+    out.clock = playoutClockSnapshot();
+    out.deviceLatencySeconds = std::max(0.0, outputLatencySeconds() + outputLatencyOffsetSeconds());
+
+    auto tap = monitorTap_.load();
+    const uint64_t endSample = monitorEndSample_.load(std::memory_order_acquire);
+    uint64_t startSample = monitorStartSample_.load(std::memory_order_acquire);
+    if (!tap || tap->capacityFrames == 0 || endSample <= startSample) {
+        out.startSample = startSample;
+        return false;
+    }
+    uint64_t count = endSample - startSample;
+    if (count > tap->capacityFrames) {
+        startSample = endSample - tap->capacityFrames;
+        count = tap->capacityFrames;
+    }
+    out.startSample = startSample;
+    out.stereo.resize(static_cast<size_t>(count) * 2);
+    for (uint64_t i = 0; i < count; ++i) {
+        const size_t from = static_cast<size_t>((startSample + i) % tap->capacityFrames) * 2;
+        out.stereo[static_cast<size_t>(i) * 2]     = tap->ring[from];
+        out.stereo[static_cast<size_t>(i) * 2 + 1] = tap->ring[from + 1];
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Spectrum analysis
 // ---------------------------------------------------------------------------

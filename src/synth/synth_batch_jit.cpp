@@ -320,11 +320,12 @@ int renderSynthVoiceBatch(SynthVoice* const* voices,
         }
         if (nSameShape < 2) continue;
 
-        // Poll reconfigure & separate idle-sleeping voices from active lanes.
+        // Poll state clear & reconfigure, then separate idle-sleeping voices from active lanes.
         const uint64_t blockEnd = blockStartSample + static_cast<uint64_t>(n);
         for (int m = 0; m < nSameShape; ++m) {
             const int j = idxList[m];
             SynthVoiceData& vd = *voices[j]->d_;
+            vd.pollStateClear();
             vd.pollReconfigure();
             const uint32_t qHead = vd.exciteHead.load(std::memory_order_acquire);
             uint32_t qScan = vd.exciteTail.load(std::memory_order_relaxed);
@@ -390,7 +391,8 @@ int renderSynthVoiceBatch(SynthVoice* const* voices,
                     chActive[c] = true;
                     std::memset(sc.ex[c], 0, sizeof(float) * static_cast<size_t>(chunk) * kSynthBatchLanes);
                     for (int l = 0; l < nActive; ++l) {
-                        const float lvl = voices[activeIdx[l]]->d_->continuousLevel[c];
+                        const SynthVoiceData& vd = *voices[activeIdx[l]]->d_;
+                        const float lvl = vd.continuousLevel[c] * vd.continuousScale[c];
                         if (lvl != 0.0f) {
                             for (int i = 0; i < chunk; ++i) sc.ex[c][i * kSynthBatchLanes + l] = lvl;
                         }
@@ -448,8 +450,9 @@ int renderSynthVoiceBatch(SynthVoice* const* voices,
                         }
                     } else if (ev.mode == SynthExciteMode::Continuous) {
                         vd.continuousLevel[c] = ev.amplitude;
+                        const float scaled = ev.amplitude * vd.continuousScale[c];
                         for (int i = rel; i < chunk; ++i) {
-                            sc.ex[c][i * kSynthBatchLanes + l] = ev.amplitude;
+                            sc.ex[c][i * kSynthBatchLanes + l] = scaled;
                         }
                         if (std::fabs(ev.amplitude) > 1e-6f) {
                             vd.idleSilent.store(false, std::memory_order_relaxed);

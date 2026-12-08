@@ -159,6 +159,93 @@ TEST(excite_engine_live_and_shape_costs) {
     eng.shutdown();
 }
 
+TEST(pooled_voice_reset_snaps_delay_and_gain) {
+    Engine eng;
+    ASSERT_TRUE(eng.initHeadless());
+    eng.setMasterGain(1.0f);
+    eng.setSpatialSpeedOfSound(343.0f);
+    eng.setListenerPosition(0.0f, 0.0f, 0.0f);
+    auto g = SynthGraph::fromJson(kBellExciteGraph);
+    ASSERT_TRUE(g->precompile());
+
+    // Spawn a pooled persistent voice at a far distance (34.3 m = 100 ms delay),
+    // and let it prime on the audio thread at gain 0.
+    Engine::SynthPlayOptions po;
+    po.persistent = true;
+    po.spatial = true;
+    po.gain = 0.0f;
+    po.position[0] = 34.3f;
+    po.trigger.seed = 7;
+    po.trigger.jitter = false;
+    const int pb = eng.playSynth(g, po);
+    ASSERT_TRUE(pb > 0);
+    eng.setPlaybackSpatialPropagationDelay(pb, true);
+    for (int i = 0; i < 8; ++i) eng.renderBlock(128);
+
+    // Now reassign the pooled voice to a near emitter (3.43 m = 10 ms delay),
+    // reset spatial+synth state, snap gain to 1.0, and fire an impulse at sample `emitSample`.
+    const uint64_t emitSample = static_cast<uint64_t>(std::llround(eng.currentTime() * eng.sampleRate())) + 64;
+    eng.setPlaybackSpatialPosition(pb, 3.43f, 0.0f, 0.0f);
+    eng.resetPlaybackSpatialState(pb, true);
+    eng.setPlaybackGain(pb, 1.0f, 0.0f);
+    ASSERT_TRUE(eng.exciteSynth(pb, { emitSample, 0, SynthExciteMode::Impulse, 1.0f }));
+
+    eng.startMonitorTap(2.0);
+    // Also verify user recording stays completely independent.
+    ASSERT_FALSE(eng.isRecording());
+    for (int i = 0; i < 64; ++i) eng.renderBlock(128);
+    MonitorCapture cap;
+    ASSERT_TRUE(eng.stopMonitorTap(cap));
+    ASSERT_FALSE(eng.isRecording());
+    ASSERT_TRUE(cap.numFrames() >= 64 * 128);
+
+    // Find first sample where post-limiter stereo output exceeds 0.02.
+    const int sr = cap.sampleRate;
+    const int limDelay = eng.limiterLookaheadFrames();
+    int firstHitFrame = -1;
+    for (size_t i = 0; i < cap.numFrames(); ++i) {
+        const float a = std::max(std::fabs(cap.stereo[i * 2]), std::fabs(cap.stereo[i * 2 + 1]));
+        if (a > 0.02f) { firstHitFrame = static_cast<int>(i); break; }
+    }
+    ASSERT_TRUE(firstHitFrame >= 0);
+    const double actualDelayMs =
+        (static_cast<double>(cap.startSample + static_cast<uint64_t>(firstHitFrame)) -
+         static_cast<double>(emitSample) - static_cast<double>(limDelay)) * 1000.0 / sr;
+    // Must snap cleanly to ~10.0 ms (not 100 ms from the previous far emitter!).
+    ASSERT_TRUE(actualDelayMs >= 8.5 && actualDelayMs <= 12.5);
+
+    eng.stopPlayback(pb);
+    eng.shutdown();
+}
+
+TEST(continuous_excite_unity_steady_state) {
+    // Verify Continuous excitation settles at unity DC (0 dB), NOT 1/(1-decayMul) (+55 dB)!
+    const char* kContGraph = R"({
+        "nodes": {
+            "sl": { "type": "excite", "channel": "slide", "attack": 0.015, "decay": 0.08 }
+        },
+        "output": "sl"
+    })";
+    auto g = SynthGraph::fromJson(kContGraph);
+    ASSERT_TRUE(g != nullptr);
+    SynthVoice v(g, 48000, SynthTrigger{1, false, {}}, /*persistent=*/true);
+    ASSERT_TRUE(v.pushExcitation({ 0, 1, SynthExciteMode::Continuous, 0.5f }));
+
+    std::vector<float> buf(256, 0.0f);
+    float peak = 0.0f;
+    float last = 0.0f;
+    for (int b = 0; b < 60; ++b) {
+        v.renderAt(buf.data(), 256, static_cast<uint64_t>(b) * 256, true);
+        for (float s : buf) {
+            peak = std::max(peak, std::fabs(s));
+            last = s;
+        }
+    }
+    // Must converge tightly to 0.50 (never > 0.55 or 277.0!).
+    ASSERT_TRUE(peak <= 0.55f);
+    ASSERT_TRUE(last >= 0.45f && last <= 0.52f);
+}
+
 int main() {
     return runAllTests();
 }

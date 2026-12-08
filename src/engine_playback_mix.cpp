@@ -137,6 +137,33 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
         if (!targetBuf) targetBuf = masterBuf;
         if (!targetBuf) continue;
 
+        // Lock-free spatial-chain reset when a pooled playback slot changes owner:
+        // snap delay line, air filter, HRTF, and gain/pan ramps on sample 0 so the
+        // new emitter's transient neither slews from a stale distance nor fades in.
+        const uint32_t resetReq = pb.chainResetReq.load(std::memory_order_acquire);
+        if (resetReq != pb.chainResetSeen) {
+            pb.chainResetSeen = resetReq;
+            pb.chain.airPrimed = false;
+            pb.chain.delayPrimed = false;
+            pb.chain.writePos = 0;
+            pb.chain.delayS1 = pb.chain.delayS2 = pb.chain.delayOut = 0.0f;
+            pb.chain.panValid = false;
+            pb.chain.gain.primed = false;
+            pb.chain.distanceGain.primed = false;
+            pb.chain.pan.primed = false;
+            pb.chain.send.primed = false;
+            pb.chain.head = SpatialFilter{};
+            pb.chain.hrtf.primed = false;
+            std::memset(pb.chain.reflectionZ, 0, sizeof(pb.chain.reflectionZ));
+            std::memset(pb.chain.reflectionDelay, 0, sizeof(pb.chain.reflectionDelay));
+            std::memset(pb.chain.reflectionGainL, 0, sizeof(pb.chain.reflectionGainL));
+            std::memset(pb.chain.reflectionGainR, 0, sizeof(pb.chain.reflectionGainR));
+            std::memset(pb.chain.reflectionPrimed, 0, sizeof(pb.chain.reflectionPrimed));
+            if (PropagationDelayBuffer* db = pb.delayBuffer.load(std::memory_order_acquire)) {
+                std::fill(db->data.begin(), db->data.end(), 0.0f);
+            }
+        }
+
         VoiceChainParams P;
         P.channels = clip && clip->channels == 2 ? 2 : 1;
         P.bus = targetBuf;

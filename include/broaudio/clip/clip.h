@@ -160,6 +160,10 @@ struct ClipPlayback {
     // The per-voice chain's audio-thread state (air, delay, gain/pan ramps,
     // head filter) — see spatial/spatial_chain.h.
     VoiceChainState chain;
+    // Lock-free spatial-chain reset handshake (control increments Req, audio
+    // thread resets `chain` & zeroes `delayBuffer` when Req != Seen).
+    std::atomic<uint32_t> chainResetReq{0};
+    uint32_t chainResetSeen = 0;
     // A one-shot whose source has ended keeps running its chain on silence
     // until the propagation delay has drained (audio thread only).
     bool sourceEnded = false;

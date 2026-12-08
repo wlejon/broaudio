@@ -218,7 +218,8 @@ void runVoiceChainJit(VoiceJitFn fn, const VoiceChainParams& p, VoiceChainState&
     a.headCoeffR = p.head.coeffR;
 
     fn(&a, &s, n);
-    if (p.reflectionCount > 0 && p.delayBuf)
+    if (p.delayBuf && (p.reflectionCount > 0 || s.reflectionPrimed[0] || s.reflectionPrimed[1] ||
+                       s.reflectionPrimed[2] || s.reflectionPrimed[3]))
         chainReflections(p, s, n);
 }
 

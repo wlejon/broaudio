@@ -403,6 +403,11 @@ public:
     int recordChannels() const { return recordOutputChannels_; }
     static constexpr size_t MAX_RECORD_SAMPLES = size_t(1) << 27;
 
+    // Non-intrusive post-limiter playout monitor tap (for AV-sync recording).
+    void startMonitorTap(double maxSeconds = 60.0);
+    bool stopMonitorTap(MonitorCapture& out);
+    bool isMonitorTapActive() const { return monitorActive_.load(std::memory_order_relaxed); }
+
     // --- Audio Clips ---
 
     int createClip(const float* samples, int numSamples, int channels = 1);
@@ -671,6 +676,9 @@ public:
     void setSpatialMaxPropagationDelay(float seconds);
     float spatialMaxPropagationDelay() const { return maxPropagationDelay_.load(std::memory_order_relaxed); }
     void setPlaybackSpatialPropagationDelay(int instanceId, bool enabled);
+    // Reset per-voice spatial chain (delay, air, HRTF, gain/pan ramps) and
+    // optionally SynthVoice resonator state when reusing a pooled playback slot.
+    void resetPlaybackSpatialState(int instanceId, bool clearSynthState = true);
     void setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTap* taps, int count);
     void setSpatialPanningModel(bool hrtf) { spatialHrtf_.store(hrtf, std::memory_order_relaxed); }
     bool spatialHrtfEnabled() const { return spatialHrtf_.load(std::memory_order_relaxed); }
@@ -937,6 +945,12 @@ private:
     std::atomic<bool> recording_{false};
     std::vector<float> recordOutput_;
     int recordOutputChannels_ = 1;
+
+    void tapMonitor(const float* stereo, int numFrames, uint64_t blockStart);
+    AtomicSharedPtr<EngineMonitorTap> monitorTap_{rcu_};
+    std::atomic<uint64_t> monitorStartSample_{0};
+    std::atomic<uint64_t> monitorEndSample_{0};
+    std::atomic<bool> monitorActive_{false};
 
     // Sample-accurate scheduled events (main thread writes, audio thread reads)
     using ScheduledEvent = EngineScheduledEvent;

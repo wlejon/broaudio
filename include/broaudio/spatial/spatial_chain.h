@@ -139,6 +139,10 @@ struct VoiceChainState {
     SpatialFilter head;
     HrtfState hrtf;
     float reflectionZ[kMaxEarlyReflections] = {};
+    float reflectionDelay[kMaxEarlyReflections] = {};
+    float reflectionGainL[kMaxEarlyReflections] = {};
+    float reflectionGainR[kMaxEarlyReflections] = {};
+    bool reflectionPrimed[kMaxEarlyReflections] = {};
 };
 
 // --- Stages. `ch` are the planar source channels (1 or 2), processed in place.

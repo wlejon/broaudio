@@ -96,13 +96,46 @@ struct LimiterStats {
     }
 };
 
+// Monotonic steady clock in milliseconds, matching bro::util::currentTimeMs()
+// (QueryPerformanceCounter on Windows, CLOCK_MONOTONIC on POSIX) so cross-library
+// elapsed calculations never suffer clock-epoch skew.
+double steadyClockMs() noexcept;
+
 // Torn-free playout clock correlation snapshot published by the audio thread.
 struct PlayoutClockSnapshot {
     uint64_t samplePos = 0;
     int      sampleRate = 44100;
-    double   steadyTimeMs = 0.0;       // steady_clock milliseconds when samplePos was produced
+    double   steadyTimeMs = 0.0;       // steadyClockMs() when samplePos was produced
     double   totalLatencySeconds = 0.0; // device + limiter lookahead + user offset
     bool     realtime = false;         // true when driven by an AudioStream callback
+};
+
+// Post-limiter playout monitor capture (independent of startRecording()).
+// Because samples are captured post-limiter right before output to the device,
+// each sample S hits the listener's ear after `deviceLatencySeconds` (device +
+// user offset, WITHOUT adding limiterLookaheadSeconds a second time).
+struct MonitorCapture {
+    std::vector<float> stereo;         // interleaved L, R
+    uint64_t startSample = 0;          // absolute engine sample of frame 0
+    int      sampleRate = 44100;
+    double   deviceLatencySeconds = 0.0;
+    PlayoutClockSnapshot clock{};
+
+    size_t numFrames() const noexcept { return stereo.size() / 2; }
+
+    double sampleToEarMs(double sampleIndex, bool steppedHeadless = false) const noexcept {
+        const double sr = sampleRate > 0 ? static_cast<double>(sampleRate) : 44100.0;
+        if (clock.realtime && !steppedHeadless) {
+            return clock.steadyTimeMs +
+                   ((sampleIndex - static_cast<double>(clock.samplePos)) / sr + deviceLatencySeconds) * 1000.0;
+        }
+        return (sampleIndex / sr + deviceLatencySeconds) * 1000.0;
+    }
+};
+
+struct EngineMonitorTap {
+    uint64_t capacityFrames = 0;
+    std::vector<float> ring;           // capacityFrames * 2 floats
 };
 
 // Internal engine-owned structs kept out of engine.h to stay concise.

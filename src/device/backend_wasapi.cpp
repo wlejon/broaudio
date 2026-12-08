@@ -253,18 +253,23 @@ private:
                         callbacks_.fetch_add(1, std::memory_order_relaxed);
                         frames_.fetch_add(avail, std::memory_order_relaxed);
                         // Measure true queued + endpoint latency after writing this chunk.
+                        // In WASAPI shared mode IAudioClock::GetPosition reports actual
+                        // endpoint playout position, so (writtenSec - playedSec) already
+                        // includes postPad + shared-mode engine/endpoint latency without
+                        // adding streamLatencySec_ a second time.
                         UINT32 postPad = padding + avail;
                         if (SUCCEEDED(client_->GetCurrentPadding(&postPad))) {
-                            double lat = streamLatencySec_ + static_cast<double>(postPad) / cfg_.sampleRate;
+                            const double padSec = static_cast<double>(postPad) / cfg_.sampleRate;
+                            double lat = streamLatencySec_ + padSec;
                             if (clock_ && clockFreq_ > 0) {
                                 UINT64 pos = 0, qpc = 0;
-                                if (SUCCEEDED(clock_->GetPosition(&pos, &qpc))) {
+                                if (SUCCEEDED(clock_->GetPosition(&pos, &qpc)) && pos > 0) {
                                     const double playedSec = static_cast<double>(pos) / static_cast<double>(clockFreq_);
                                     const double writtenSec = static_cast<double>(frames_.load(std::memory_order_relaxed))
                                                               / static_cast<double>(cfg_.sampleRate);
                                     const double clockDiff = writtenSec - playedSec;
                                     if (clockDiff > 0.0 && clockDiff < 2.0) {
-                                        lat = std::max(lat, streamLatencySec_ + clockDiff);
+                                        lat = std::max(padSec, clockDiff);
                                     }
                                 }
                             }

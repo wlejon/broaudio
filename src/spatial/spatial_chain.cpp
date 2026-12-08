@@ -245,7 +245,7 @@ void chainTaps(VoiceChainState& s, const float* L, const float* R,
 
 void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n)
 {
-    if (p.reflectionCount <= 0 || !p.delayBuf || !p.bus || n <= 0) return;
+    if (!p.delayBuf || !p.bus || n <= 0) return;
     const PropagationDelayBuffer& buf = *p.delayBuf;
     if (buf.capacity < 8) return;
     const float* L0 = buf.data.data();
@@ -254,17 +254,39 @@ void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n)
     const float pg = s.gain.value;
     const int count = std::min(p.reflectionCount, kMaxEarlyReflections);
     const int baseW = s.writePos - n;
+    const float invN = 1.0f / static_cast<float>(n);
 
-    for (int t = 0; t < count; ++t) {
-        const EarlyReflectionTap& tap = p.reflections[t];
-        if (tap.gainL == 0.0f && tap.gainR == 0.0f) continue;
-        const float d = std::clamp(tap.delayFrames, 2.0f, maxD);
-        const float lp = std::clamp(tap.lpCoeff, 0.0f, 0.995f);
+    for (int t = 0; t < kMaxEarlyReflections; ++t) {
+        const bool active = t < count;
+        const float targetGL = active ? (p.reflections[t].gainL * pg) : 0.0f;
+        const float targetGR = active ? (p.reflections[t].gainR * pg) : 0.0f;
+        const float prevGL = s.reflectionGainL[t];
+        const float prevGR = s.reflectionGainR[t];
+        if (!active && std::fabs(prevGL) < 1e-6f && std::fabs(prevGR) < 1e-6f) {
+            s.reflectionPrimed[t] = false;
+            continue;
+        }
+        const float targetD = active ? std::clamp(p.reflections[t].delayFrames, 2.0f, maxD)
+                                     : std::clamp(s.reflectionDelay[t], 2.0f, maxD);
+        if (!s.reflectionPrimed[t] || (std::fabs(prevGL) < 1e-5f && std::fabs(prevGR) < 1e-5f)) {
+            s.reflectionDelay[t] = targetD;
+            s.reflectionPrimed[t] = true;
+        }
+        const float lp = active ? std::clamp(p.reflections[t].lpCoeff, 0.0f, 0.995f) : 0.5f;
         const float oneMinusLp = 1.0f - lp;
-        const float gL = tap.gainL * pg;
-        const float gR = tap.gainR * pg;
+        const float stepGL = (targetGL - prevGL) * invN;
+        const float stepGR = (targetGR - prevGR) * invN;
+        float gL = prevGL;
+        float gR = prevGR;
+        float d = s.reflectionDelay[t];
         float z = s.reflectionZ[t];
+
         for (int i = 0; i < n; ++i) {
+            gL += stepGL;
+            gR += stepGR;
+            const float dd = std::clamp((targetD - d) * 0.002f, -0.25f, 0.25f);
+            d = std::clamp(d + dd, 2.0f, maxD);
+
             const float rp = static_cast<float>(baseW + i) - d;
             const float fl = std::floor(rp);
             const float frac = rp - fl;
@@ -277,6 +299,10 @@ void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n)
             p.bus[2 * i + 1] += z * gR;
         }
         s.reflectionZ[t] = z;
+        s.reflectionDelay[t] = d;
+        s.reflectionGainL[t] = targetGL;
+        s.reflectionGainR[t] = targetGR;
+        if (!active) s.reflectionPrimed[t] = false;
     }
 }
 
@@ -297,7 +323,8 @@ void runVoiceChain(const VoiceChainParams& p, VoiceChainState& s,
     if (p.hrtf.enabled)
         chainHrtf(p.hrtf, s.hrtf, L, R, n);
     chainTaps(s, L, R, p.bus, (p.stages & kStageSend) ? p.send : nullptr, n);
-    if (p.reflectionCount > 0 && p.delayBuf)
+    if (p.delayBuf && (p.reflectionCount > 0 || s.reflectionPrimed[0] || s.reflectionPrimed[1] ||
+                       s.reflectionPrimed[2] || s.reflectionPrimed[3]))
         chainReflections(p, s, n);
 }
 

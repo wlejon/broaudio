@@ -71,6 +71,9 @@ struct SynthVoiceData {
     std::atomic<uint32_t> exciteHead{0};
     std::atomic<uint32_t> exciteTail{0};
     float continuousLevel[kSynthExciteChannels] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // Per-channel (1 - decayMul) unity-DC scaling so Continuous excitation tracks
+    // `amplitude` at 0 dB steady state instead of integrating by 1/(1 - decayMul).
+    float continuousScale[kSynthExciteChannels] = {1.0f, 1.0f, 1.0f, 1.0f};
     // Audio-thread scratch buffers for per-sample excitation channels.
     float exScratch[kSynthExciteChannels][kExciteChunk] = {};
 
@@ -79,6 +82,10 @@ struct SynthVoiceData {
     uint32_t reconfigAppliedSeq = 0;
     std::vector<std::vector<float>> reconfigLayerK;
     std::vector<float> reconfigStagingK;
+    float reconfigContScale[kSynthExciteChannels] = {1.0f, 1.0f, 1.0f, 1.0f};
+    std::atomic<uint32_t> stateClearReq{0};
+    uint32_t stateClearSeen = 0;
+    uint32_t baseSeed = 0;
 
     // Resolve the trigger's values (snapped to whole cycles over
     // `snapFrames` when > 0) and build every layer's state.
@@ -95,6 +102,8 @@ struct SynthVoiceData {
     void publishReconfigure(const SynthGraphData& g, const SynthTrigger& t);
     // Apply staged reconfigure on audio thread if ready.
     void pollReconfigure();
+    // Clear resonator/filter/delay state on audio thread when requested (preserves exciteRing).
+    void pollStateClear() noexcept;
     // An endless voice's next n frames layer by layer: layer l into outs[l]
     // (overwriting). mixSynthLayers of them is bit for bit what render()
     // gives for the same frames.

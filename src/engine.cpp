@@ -15,7 +15,31 @@
 #include <cstring>
 #include <algorithm>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
 namespace broaudio {
+
+double steadyClockMs() noexcept
+{
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {};
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return static_cast<double>(counter.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) * 1e-6;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Engine lifecycle
@@ -180,8 +204,7 @@ double Engine::totalPlayoutLatencySeconds() const
 
 void Engine::publishPlayoutClock(bool realtime) noexcept
 {
-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    const double nowMs = std::chrono::duration<double, std::milli>(now).count();
+    const double nowMs = steadyClockMs();
     const uint64_t samples = samplesGenerated_.load(std::memory_order_relaxed);
     const double totalLat = totalPlayoutLatencySeconds();
     const uint32_t seq = clockSeq_.load(std::memory_order_relaxed);
@@ -204,20 +227,18 @@ PlayoutClockSnapshot Engine::playoutClockSnapshot() const
         const uint32_t s2 = clockSeq_.load(std::memory_order_acquire);
         if (s1 == s2) {
             if (s1 == 0) {
-                const auto now = std::chrono::steady_clock::now().time_since_epoch();
                 snap.samplePos = samplesGenerated_.load(std::memory_order_relaxed);
                 snap.sampleRate = sampleRate_;
-                snap.steadyTimeMs = std::chrono::duration<double, std::milli>(now).count();
+                snap.steadyTimeMs = steadyClockMs();
                 snap.totalLatencySeconds = totalPlayoutLatencySeconds();
                 snap.realtime = outStream_ != nullptr;
             }
             return snap;
         }
     }
-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
     snap.samplePos = samplesGenerated_.load(std::memory_order_relaxed);
     snap.sampleRate = sampleRate_;
-    snap.steadyTimeMs = std::chrono::duration<double, std::milli>(now).count();
+    snap.steadyTimeMs = steadyClockMs();
     snap.totalLatencySeconds = totalPlayoutLatencySeconds();
     snap.realtime = outStream_ != nullptr;
     return snap;
@@ -409,6 +430,12 @@ void Engine::renderInternal(int numFrames)
     }
 
     tapRecord(buffer, numFrames);
+    {
+        const uint64_t blockEnd = samplesGenerated_.load(std::memory_order_relaxed);
+        const uint64_t blockStart = blockEnd >= static_cast<uint64_t>(numFrames)
+                                        ? blockEnd - static_cast<uint64_t>(numFrames) : 0;
+        tapMonitor(buffer, numFrames, blockStart);
+    }
 
     // Mono mixdown to output ring buffer for analysis
     for (int i = 0; i < numFrames; i++) {
@@ -596,6 +623,12 @@ void Engine::processOutputChunk(float* out, int numFrames)
         std::memset(buffer, 0, numFloats * sizeof(float));
     }
     engine->tapRecord(buffer, numFrames);
+    {
+        const uint64_t blockEnd = engine->samplesGenerated_.load(std::memory_order_relaxed);
+        const uint64_t blockStart = blockEnd >= static_cast<uint64_t>(numFrames)
+                                        ? blockEnd - static_cast<uint64_t>(numFrames) : 0;
+        engine->tapMonitor(buffer, numFrames, blockStart);
+    }
 
     // Mix mic monitor (direct-to-output, only when not routed through a bus)
     if (micBusId < 0 && !engine->micMuted_.load(std::memory_order_relaxed)) {

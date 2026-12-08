@@ -211,6 +211,7 @@ add_library(broaudio STATIC
     src/reference/ref_special.cpp
     src/reference/ref_sphere_modes.cpp
     src/reference/ref_impact.cpp
+    src/reference/ref_bank.cpp
 )
 
 # Loopback / process-audio capture: Windows uses WASAPI, macOS uses CoreAudio
@@ -390,6 +391,13 @@ endif()
 
 # Bronze JavaScript API (before tests, which add a test against it)
 add_subdirectory(src/api)
+
+# Command-line tools (top-level builds only)
+option(BROAUDIO_TOOLS "Build broaudio's command-line tools" ON)
+if(BROAUDIO_TOOLS AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    add_executable(broaudio_reference_bank tools/reference_bank.cpp)
+    target_link_libraries(broaudio_reference_bank PRIVATE broaudio)
+endif()
 
 # Tests
 option(BROAUDIO_TESTS "Build broaudio tests" ON)

@@ -205,7 +205,11 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   series), the floor as a rigid mirror. It returns the pressure at an observer with its rigid and
   modal parts, the contact force, each contact and mode, the Hertz closed forms and notes on what
   was assumed. A handbook material table (granite, concrete, steel, glass, oak, aluminium, brick,
-  marble, rubber) supplies the constants.
+  marble, rubber) supplies the constants. `include/broaudio/reference/bank.h` keeps many drops with
+  random physics as labels plus features (an onset-aligned grid of critical-band energies over 16
+  log-spaced frames, and the absolute level): a clip read against the bank gets its nearest drops'
+  physics with spreads and a misfit, and each label gets an identifiability score (how much drops
+  that sound alike agree on it). `broaudio_reference_bank` generates, scores and reads banks.
 
 ## System-audio capture
 

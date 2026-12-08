@@ -57,6 +57,7 @@ set(BROAUDIO_TESTS
     test_ear_transcript
     test_reference_impact
     test_reference_bank
+    test_ear_cues
     test_ear_check
     test_ear_loudness
     test_air_absorption

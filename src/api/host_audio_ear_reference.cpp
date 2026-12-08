@@ -13,6 +13,7 @@
 #include "host_audio_internal.h"
 
 #include <broaudio/ear/check.h>
+#include <broaudio/ear/cues.h>
 #include <broaudio/reference/impact.h>
 
 #include <cmath>
@@ -272,11 +273,76 @@ Value checkFn(Value, std::span<const Value> a) {
     return out.get();
 }
 
+Value cuesFn(Value, std::span<const Value> a) {
+    const char* who = "bro.ear.cues";
+    if (a.empty()) return ev::throwTypeError(std::string(who) + "(clip, opts?): a clip is required");
+    ev::Persistent clipV(a[0]);
+    ev::Persistent opts(a.size() > 1 ? a[1] : ev::undefined());
+    double rate = 0;
+    num(opts.get(), "sampleRate", rate);
+    ear::Clip clip;
+    if (!readEarClip(clipV.get(), rate, who, clip)) return ev::undefined();
+    const ear::Cues c = ear::cues(clip);
+    ObjectBuilder out;
+    {
+        ev::Persistent arr(hostArrayOf(c.partials.size(), [&](size_t i) {
+            const ear::PartialLoss& p = c.partials[i];
+            ObjectBuilder po;
+            setNum(po, "freqHz", p.freqHz);
+            setNum(po, "t60", p.t60);
+            setNum(po, "lossFactor", p.lossFactor);
+            setNum(po, "levelDb", p.levelDb);
+            return po.get();
+        }));
+        out.set("partials", arr.get());
+    }
+    setNum(out, "lossFactor", c.lossFactor);
+    out.set("material", c.material);
+    setNum(out, "resonantShare", c.resonantShare);
+    out.set("resonanceBands", static_cast<double>(c.resonanceBands));
+    {
+        ev::Persistent arr(hostArrayOf(c.resonanceHz.size(), [&](size_t i) { return ev::fromDouble(c.resonanceHz[i]); }));
+        out.set("resonanceHz", arr.get());
+    }
+    {
+        ev::Persistent arr(hostArrayOf(c.formants.size(), [&](size_t i) {
+            ObjectBuilder fo;
+            setNum(fo, "freqHz", c.formants[i].freqHz);
+            setNum(fo, "prominenceDb", c.formants[i].prominenceDb);
+            return fo.get();
+        }));
+        out.set("formants", arr.get());
+    }
+    setNum(out, "glideOctaves", c.glideOctaves);
+    setNum(out, "glideStartHz", c.glideStartHz);
+    setNum(out, "glideEndHz", c.glideEndHz);
+    {
+        ev::Persistent arr(hostArrayOf(c.bounces.size(), [&](size_t i) {
+            const ear::Bounce& b = c.bounces[i];
+            ObjectBuilder bo;
+            setNum(bo, "time", b.time);
+            setNum(bo, "peakDb", b.peakDb);
+            setNum(bo, "gapBefore", b.gapBefore);
+            setNum(bo, "impliedSpeed", b.impliedSpeed);
+            setNum(bo, "impliedHeight", b.impliedHeight);
+            setNum(bo, "levelChangeDb", b.levelChangeDb);
+            setNum(bo, "expectedChangeDb", b.expectedChangeDb);
+            return bo.get();
+        }));
+        out.set("bounces", arr.get());
+    }
+    setNum(out, "impliedRestitution", c.impliedRestitution);
+    setNum(out, "bounceMismatchDb", c.bounceMismatchDb);
+    out.set("text", c.text);
+    return out.get();
+}
+
 } // namespace
 
 void registerEarReference(ObjectBuilder& ear) {
     ear.def("reference", 1, referenceFn);
     ear.def("check", 3, checkFn);
+    ear.def("cues", 2, cuesFn);
 }
 
 } // namespace broaudio::api

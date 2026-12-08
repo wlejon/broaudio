@@ -15,11 +15,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <objbase.h>
+#include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
-#include <mmdeviceapi.h>
-#include <objbase.h>
 
 #include <algorithm>
 #include <atomic>

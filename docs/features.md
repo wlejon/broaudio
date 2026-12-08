@@ -210,7 +210,7 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   log-spaced frames, and the absolute level): a clip read against the bank gets its nearest drops'
   physics with spreads and a misfit, and each label gets an identifiability score (how much drops
   that sound alike agree on it). `broaudio_reference_bank` generates, scores and reads banks.
-  `include/broaudio/reference/box.h` (JS `shape: 'box'`) does the same for rectangular solids
+  `include/broaudio/reference/box.h` (JS `shape: 'box'`) is the drop reference for rectangular solids
   (blocks, beams, slabs, panes) landing flat, on an edge or on a corner: free-free modes by 27-node
   finite elements (one octant, eight parity classes, shift-invert block Lanczos), a 6-DOF body
   touching the floor through Thornton caps at its corners and along its edges, bouncing and rocking

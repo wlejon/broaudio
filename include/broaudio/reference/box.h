@@ -19,7 +19,8 @@
 //               thickness).
 //   contact     the body is rigid in 6 DOF plus its modes. Its 8 corners and
 //               points spaced edgeSpacing apart along its 12 edges are
-//               spherical caps of radius edgeRadius, each with its own
+//               spherical caps of radius edgeRadius (by default 3 mm, or a
+//               quarter of the smallest dimension if less), each with its own
 //               Thornton elastic-plastic law against the floor (Hertz, then
 //               linear plastic loading past the limiting contact pressure,
 //               elastic unloading onto a dent the cap keeps for its next
@@ -51,7 +52,12 @@
 // than a free body's, most below the coincidence frequency; between k a 0.5
 // and 2 neither limit holds and the blend is an interpolation; rotation has
 // no compact term (a centred box's rotation is a quadrupole, left out); the
-// air squeezed between a face and the floor is not modelled.
+// air squeezed between a face and the floor is not modelled. A face turned
+// to the floor reaches the observer only through the mirror, where at low
+// frequency it nearly cancels the opposite face (the air the body pumps
+// under itself): a slab lying flat rings about 10 dB below its free-field
+// level in its lowest mode, and since the pose is held from the touch, it
+// rings so through a bounce that lifts it clear.
 //
 // Pure computation on the calling thread; deterministic.
 
@@ -96,7 +102,8 @@ struct BoxDrop {
     double speed = 0;            // downward speed of the centre at first touch, m/s (ignored when dropHeight > 0)
     double dropHeight = 0;       // free fall before the first touch, m
     double restitution = -1;     // < 0: what the contact law gives; 0..1: a Flores damping term on every cap
-    double edgeRadius = 0.003;   // radius of curvature of the corners and edges: each cap's Hertz radius, m
+    double edgeRadius = 0;       // radius of curvature of the corners and edges: each cap's Hertz radius, m;
+                                 // 0 = 3 mm or a quarter of the smallest dimension, whichever is less
     double edgeSpacing = 0.02;   // between caps along an edge, m (corners always); 0 = corners only
     int maxImpacts = 20;         // contacts simulated; a contact ends after 0.2 ms with no cap pushing
     double maxContactTime = 0.3; // s of touching in all, past which the body is taken to have settled
@@ -121,7 +128,8 @@ std::array<double, 4> boxOrientationDeg(double rx, double ry, double rz);
 //                pushing): approachSpeed / reboundSpeed are the centre's
 //                vertical speed (down at touch, up at separation, 0 if it
 //                still falls); restitution is sqrt(rigid kinetic energy after /
-//                before), rotation included; peakForce is the total floor
+//                before), rotation included (above 1 when gravity does work
+//                through a long rocking contact); peakForce is the total floor
 //                force; maxIndent, contactRadius (sqrt(R d)) and meanPressure
 //                are the most indented cap's; modalEnergy is the modes' energy
 //                at separation and plasticWork the rest of the energy lost

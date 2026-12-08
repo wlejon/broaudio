@@ -118,6 +118,13 @@ private:
     std::vector<Vec3> d_;
 };
 
+// The caps' radius: edgeRadius, or by default 3 mm or a quarter of the
+// smallest dimension, whichever is less (so a pane's edge stays inside it).
+inline double capRadius(const BoxDrop& s) {
+    if (s.edgeRadius > 0) return s.edgeRadius;
+    return std::min(0.003, 0.25 * std::min({s.size[0], s.size[1], s.size[2]}));
+}
+
 using Quat = std::array<double, 4>;  // w, x, y, z
 
 // Rotation matrix (row major) of a unit quaternion.

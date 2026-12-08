@@ -71,8 +71,9 @@ bool simulateBoxDrop(const BoxDrop& spec, const BoxModal& modal, const BoxRadiat
     if (!(v0 > 0 && v0 < 1000)) return fail("give a positive speed or dropHeight");
     const Vec3 half = modal.half;
     const double minHalf = std::min({half[0], half[1], half[2]});
-    if (!(spec.edgeRadius > 0 && spec.edgeRadius <= minHalf)) {
-        return fail("edgeRadius must be positive and at most half the smallest dimension");
+    const double capR = capRadius(spec);
+    if (!(spec.edgeRadius >= 0 && capR <= minHalf)) {
+        return fail("edgeRadius must be >= 0 (0 = automatic) and at most half the smallest dimension");
     }
     if (!(spec.edgeSpacing >= 0)) return fail("edgeSpacing must be >= 0");
     if (!(spec.observerDistance > 0)) return fail("observerDistance must be positive");
@@ -122,7 +123,7 @@ bool simulateBoxDrop(const BoxDrop& spec, const BoxModal& modal, const BoxRadiat
             }
         }
     }
-    for (Cap& c : caps) c.law.init(es, spec.edgeRadius, py);
+    for (Cap& c : caps) c.law.init(es, capR, py);
     const size_t ncap = caps.size();
 
     // Modes and their shapes at the caps.
@@ -198,7 +199,7 @@ bool simulateBoxDrop(const BoxDrop& spec, const BoxModal& modal, const BoxRadiat
         const Vec3 rxn{r[1], -r[0], 0.0};  // r x z
         const Vec3 b = mulMT(r0, rxn);
         mEff = 1.0 / (1.0 / m + b[0] * b[0] / inertia[0] + b[1] * b[1] / inertia[1] + b[2] * b[2] / inertia[2]);
-        const double R = spec.edgeRadius;
+        const double R = capR;
         const CapLaw& law = caps[0].law;
         pr.hertzDuration = 2.868 * std::pow(mEff * mEff / (R * es * es * v0), 0.2);
         const double dmaxH = std::pow(15.0 * mEff * v0 * v0 / (16.0 * es * std::sqrt(R)), 0.4);
@@ -351,7 +352,14 @@ bool simulateBoxDrop(const BoxDrop& spec, const BoxModal& modal, const BoxRadiat
         // Settled: not enough energy left to lift the centre 1/8 mm above its lowest resting height
         // or to bounce it 5 cm/s.
         const double avail = rigidEnergy(y) + m * kGravity * (y[2] - minHalf);
-        if (impacts >= spec.maxImpacts || avail < 0.5 * m * 0.05 * 0.05) done = true;
+        if (avail < 0.5 * m * 0.05 * 0.05) {
+            done = true;
+        } else if (impacts >= spec.maxImpacts) {
+            done = true;
+            out.notes.push_back(fmt("stopped at maxImpacts (%.0f) with %.3g J of motion left: later contacts are "
+                                    "not simulated",
+                                    static_cast<double>(impacts), avail));
+        }
     };
 
     for (size_t i = 0; i < total; ++i) {
@@ -493,7 +501,7 @@ bool simulateBoxDrop(const BoxDrop& spec, const BoxModal& modal, const BoxRadiat
                     if (fTotal > cur.peakForce) cur.peakForce = fTotal;
                     if (deepest > cur.maxIndent) {
                         cur.maxIndent = deepest;
-                        cur.contactRadius = std::sqrt(spec.edgeRadius * deepest);
+                        cur.contactRadius = std::sqrt(capR * deepest);
                         capPeak = deepestForce;
                     }
                     if (tNow - lastForce > kHoldTime) {

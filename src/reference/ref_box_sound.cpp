@@ -293,7 +293,16 @@ bool boxDrop(const BoxDrop& spec, ImpactReference& out, std::string* error) {
     if (!out.contacts.empty() && out.contacts[0].yielded) {
         notes.push_back(fmt("the first contact is plastic (Hertz at a %.3g mm cap passes the %.3g MPa limit): "
                             "longer and softer than elastic",
-                            spec.edgeRadius * 1e3, std::max(spec.body.yieldPa, spec.floor.yieldPa) / 1e6));
+                            capRadius(spec) * 1e3, std::max(spec.body.yieldPa, spec.floor.yieldPa) / 1e6));
+    }
+    {
+        double deepest = 0;
+        for (const Contact& c : out.contacts) deepest = std::max(deepest, c.maxIndent);
+        if (deepest > 0.3 * capRadius(spec)) {
+            notes.push_back(fmt("a cap indents %.3g mm, past 30%% of its %.3g mm radius: the cap law is beyond its "
+                                "range there (the edge crushes rather than indents), so contact times are rough",
+                                deepest * 1e3, capRadius(spec) * 1e3));
+        }
     }
     if (pr.contactToModePeriod > 1.0) {
         notes.push_back(fmt("the first contact lasts %.2g periods of the lowest mode (%.0f Hz): the modes are "
@@ -313,7 +322,7 @@ bool boxDrop(const BoxDrop& spec, ImpactReference& out, std::string* error) {
         }
         notes.push_back(fmt("contact through %.0f caps of radius %.3g mm at the corners and along the edges; no "
                             "friction; a face lying flat bears on its rim",
-                            static_cast<double>(caps), spec.edgeRadius * 1e3));
+                            static_cast<double>(caps), capRadius(spec) * 1e3));
     }
     notes.push_back("radiation: compact monopole + dipole below ka 0.5, baffled Rayleigh over the faces that face "
                     "the observer above ka 2; narrow faces over-radiate in the Rayleigh term");

@@ -209,7 +209,14 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   random physics as labels plus features (an onset-aligned grid of critical-band energies over 16
   log-spaced frames, and the absolute level): a clip read against the bank gets its nearest drops'
   physics with spreads and a misfit, and each label gets an identifiability score (how much drops
-  that sound alike agree on it). `broaudio_reference_bank` generates, scores and reads banks.
+  that sound alike agree on it). `include/broaudio/reference/chain.h` hears a drop the way a
+  recording of a game's mix would: distance and air, early reflections and a reverb tail, pan, head
+  shadow or HRTF mixed to mono, EQ, other impacts and noise, a limiter or clip, 44.1/48 kHz and
+  16-bit, drawn at random; a heard bank holds drops through such chains.
+  `broaudio_reference_bank` generates (clean and heard), scores and reads banks and renders a drop
+  through a chain. `include/broaudio/reference/reader.h` (JS `bro.ear.readImpact`) is a small
+  network trained on clean and heard banks that reads a clip's features as a drop's physics with
+  80% intervals and a misfit percentile.
   `include/broaudio/reference/box.h` (JS `shape: 'box'`) is the drop reference for rectangular solids
   (blocks, beams, slabs, panes) landing flat, on an edge or on a corner: free-free modes by 27-node
   finite elements (one octant, eight parity classes, shift-invert block Lanczos), a 6-DOF body

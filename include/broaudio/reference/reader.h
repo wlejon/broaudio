@@ -11,8 +11,11 @@
 // impacts and noise, a limiter or clip, 44.1/48 kHz, 16-bit), rendered as
 // audio before their features were taken; on top of both, the grid perturbed
 // in feature space (level offsets, spectral tilt, a noise floor, onset
-// jitter). So a drop recorded from a game's mix reads as a drop, and a
-// designed sound unlike any such drop reads with a high misfit.
+// jitter). So a drop recorded from a game's mix reads as a drop. Noise
+// bursts and white or pink noise read with a high misfit; steady tones,
+// brown noise and sweeps often do not (a low, lightly damped mode heard in a
+// reverberant room is nearly a steady tone), so a middling misfit does not
+// make a clip a drop.
 //
 // The network is a multilayer perceptron: ReLU hidden layers, a linear output
 // layer with two values per label (the mean and the log-variance, both in the

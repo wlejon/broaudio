@@ -212,6 +212,27 @@ CochleagramImage cochleagram(const std::vector<const Clip*>& clips, const std::v
     }
     if (list.empty()) return img;
 
+    // Cut each clip to start just before its first event, when asked.
+    std::vector<Clip> cut;
+    if (std::isfinite(opts.fromOnset)) {
+        cut.reserve(list.size());
+        for (const Clip* c : list) {
+            const Transcript t = transcribe(*c);
+            Clip k;
+            k.sampleRate = c->sampleRate;
+            k.channels = c->channels;
+            const int ch = std::max(1, c->channels);
+            size_t from = 0;
+            if (!t.events.empty()) {
+                const double start = std::max(0.0, t.events.front().onsetTime - std::max(0.0, opts.fromOnset));
+                from = std::min(c->samples.size() / ch, static_cast<size_t>(start * c->sampleRate)) * ch;
+            }
+            k.samples.assign(c->samples.begin() + static_cast<std::ptrdiff_t>(from), c->samples.end());
+            cut.push_back(std::move(k));
+        }
+        for (size_t i = 0; i < list.size(); ++i) list[i] = &cut[i];
+    }
+
     const int pw = std::clamp(opts.width, 32, 8192);
     const int ph = std::clamp(opts.height, 24, 4096);
     const int eh = std::clamp(opts.envelopeHeight, 0, 2048);

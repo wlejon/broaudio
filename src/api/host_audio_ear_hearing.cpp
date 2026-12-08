@@ -220,6 +220,7 @@ Value cochleagramFn(Value, std::span<const Value> a) {
         if (num(opts.get(), "height", d)) o.height = static_cast<int>(d);
         if (num(opts.get(), "envelopeHeight", d)) o.envelopeHeight = static_cast<int>(d);
         if (num(opts.get(), "logStart", d)) o.logStart = d;
+        if (num(opts.get(), "fromOnset", d)) o.fromOnset = d;
         if (num(opts.get(), "maxSpecific", d)) o.maxSpecific = d;
         if (num(opts.get(), "maxLoudness", d)) o.maxLoudness = d;
         if (num(opts.get(), "fontScale", d)) o.fontScale = static_cast<int>(d);

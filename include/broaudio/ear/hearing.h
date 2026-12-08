@@ -177,6 +177,11 @@ struct CochleagramOptions {
     bool stacked = true;      // clips one above another (false: side by side)
     TimeScale timeScale = TimeScale::Linear;
     double logStart = 0.005;  // a Log axis's left edge, s
+    // NaN: each clip's time runs from its start. A number: each clip is cut to
+    // start this many seconds before its first event's onset (transcribe()), so
+    // clips whose hits land at different times line up, and a Log axis reads
+    // time since the hit.
+    double fromOnset = NAN;
     // Top of the colour scale, sone/Bark; NaN = the largest N'(z, t) of all
     // clips. Linear in sone/Bark from 0 (silence) up.
     double maxSpecific = NAN;

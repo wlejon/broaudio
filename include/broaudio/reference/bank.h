@@ -19,9 +19,15 @@
 // -80; and the clip's absolute level (energy in dB re 1 Pa^2 s), which only
 // means something when the clip's scale does (pascals at a known distance).
 //
+// A heard bank holds the same drops heard through random listening chains
+// (chain.h: distance, room, head, EQ, other sounds, a limiter): features of
+// what a recording of a game's mix would have, whose level is in no known
+// scale.
+//
 // Pure computation on the calling thread except generate(), which runs a
 // pool of threads; deterministic for a given seed.
 
+#include <broaudio/reference/chain.h>
 #include <broaudio/reference/impact.h>
 
 #include <cstdint>
@@ -80,19 +86,33 @@ struct Bank {
     // Each entry's nearest-neighbour distance within the bank, sorted, from a
     // subsample: what a typical fit looks like (filled by query() on demand).
     std::vector<double> selfNearest;
+    bool heard = false;  // features heard through listening chains (chain.h); the level is in no known scale
+};
+
+// Listening chains for generate(): each kept drop is also heard through
+// `variants` chains drawn from `prior`.
+struct HeardOptions {
+    int variants = 0;
+    ChainPrior prior;
 };
 
 // Draws `count` drops from `prior` (seeded per index from `seed`), simulates
 // them on `threads` threads, and keeps those that ran. `progress`, if given,
-// is called with the number done, from the worker threads.
+// is called with the number done, from the worker threads. With `heard`
+// (variants > 0) and `heardBank`, the kept drops heard through chains go to
+// `heardBank` (flagged heard): drop by drop in the clean bank's order, each
+// drop's variants together; chain j of drop i is drawChain(prior, seed,
+// i x variants + j).
 Bank generate(const BankPrior& prior, int count, uint64_t seed, int threads,
-              const std::function<void(int)>& progress = {});
+              const std::function<void(int)>& progress = {}, const HeardOptions* heard = nullptr,
+              Bank* heardBank = nullptr);
 
 // One drop: the spec drawn for index `i`, false when it is skipped.
 bool drawDrop(const BankPrior& prior, uint64_t seed, int i, SphereDrop& spec, float labels[kLabelCount]);
 
-// A binary file: a text header (magic, label names, feature cell count, row
-// count), then float32 rows of labels, level and grid.
+// A binary file: a text header (magic, label names, feature cell count, an
+// optional "heard 1" line for a heard bank, row count), then float32 rows of
+// labels, level and grid.
 bool saveBank(const Bank& bank, const std::string& path, std::string* error = nullptr);
 bool loadBank(const std::string& path, Bank& bank, std::string* error = nullptr);
 

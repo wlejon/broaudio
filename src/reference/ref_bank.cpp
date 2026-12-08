@@ -164,9 +164,13 @@ bool drawDrop(const BankPrior& p, uint64_t seed, int i, SphereDrop& d, float lab
     return true;
 }
 
-Bank generate(const BankPrior& prior, int count, uint64_t seed, int threads, const std::function<void(int)>& progress) {
+Bank generate(const BankPrior& prior, int count, uint64_t seed, int threads, const std::function<void(int)>& progress,
+              const HeardOptions* heard, Bank* heardBank) {
     std::vector<BankEntry> slots(static_cast<size_t>(std::max(count, 0)));
     std::vector<char> ok(slots.size(), 0);
+    const int variants = heard && heardBank ? std::max(heard->variants, 0) : 0;
+    std::vector<BankEntry> heardSlots(slots.size() * static_cast<size_t>(variants));
+    std::vector<char> heardOk(heardSlots.size(), 0);
     std::atomic<int> next{0}, done{0};
     auto work = [&] {
         for (int i; (i = next++) < count;) {
@@ -181,6 +185,15 @@ Bank generate(const BankPrior& prior, int count, uint64_t seed, int threads, con
                 e.labels[kModalShare] = static_cast<float>(1.0 - r.rigidEnergyShare);
                 e.features = impactFeatures(r.pressure.data(), r.pressure.size(), r.sampleRate);
                 ok[static_cast<size_t>(i)] = e.features.ok ? 1 : 0;
+                for (int v = 0; v < variants && e.features.ok; ++v) {
+                    const int j = i * variants + v;
+                    const HeardChain chain = drawChain(heard->prior, seed, j);
+                    const std::vector<float> pcm = hear(chain, r.pressure.data(), r.pressure.size(), r.sampleRate);
+                    BankEntry& h = heardSlots[static_cast<size_t>(j)];
+                    std::copy(e.labels, e.labels + kLabelCount, h.labels);
+                    h.features = impactFeatures(pcm.data(), pcm.size(), chain.outputRate);
+                    heardOk[static_cast<size_t>(j)] = h.features.ok ? 1 : 0;
+                }
             }
             const int n = ++done;
             if (progress) progress(n);
@@ -194,6 +207,16 @@ Bank generate(const BankPrior& prior, int count, uint64_t seed, int threads, con
     for (size_t i = 0; i < slots.size(); ++i) {
         if (ok[i]) bank.entries.push_back(std::move(slots[i]));
     }
+    if (variants > 0) {
+        *heardBank = Bank{};
+        heardBank->heard = true;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            for (int v = 0; v < variants && ok[i]; ++v) {
+                const size_t j = i * static_cast<size_t>(variants) + static_cast<size_t>(v);
+                if (heardOk[j]) heardBank->entries.push_back(std::move(heardSlots[j]));
+            }
+        }
+    }
     return bank;
 }
 
@@ -205,8 +228,8 @@ bool saveBank(const Bank& bank, const std::string& path, std::string* error) {
     }
     std::fprintf(f, "%s\nlabels", kMagic);
     for (int l = 0; l < kLabelCount; ++l) std::fprintf(f, " %s", kLabelNames[l]);
-    std::fprintf(f, "\ncells %d bands %d frames %d\nrows %zu\n", kFeatureCells, kFeatureBands, kFeatureFrames,
-                 bank.entries.size());
+    std::fprintf(f, "\ncells %d bands %d frames %d\n%srows %zu\n", kFeatureCells, kFeatureBands, kFeatureFrames,
+                 bank.heard ? "heard 1\n" : "", bank.entries.size());
     std::vector<float> row(kLabelCount + 1 + kFeatureCells);
     for (const BankEntry& e : bank.entries) {
         std::memcpy(row.data(), e.labels, sizeof e.labels);
@@ -232,14 +255,18 @@ bool loadBank(const std::string& path, Bank& bank, std::string* error) {
         return fail(path + " is not a reference bank");
     }
     std::fgets(line, sizeof line, f);  // label names: this build's order is the file's
-    int cells = 0, bands = 0, frames = 0;
+    int cells = 0, bands = 0, frames = 0, heard = 0;
     size_t rows = 0;
-    if (!std::fgets(line, sizeof line, f) || std::sscanf(line, "cells %d bands %d frames %d", &cells, &bands, &frames) != 3 ||
-        cells != kFeatureCells || !std::fgets(line, sizeof line, f) || std::sscanf(line, "rows %zu", &rows) != 1) {
+    bool good = std::fgets(line, sizeof line, f) &&
+                std::sscanf(line, "cells %d bands %d frames %d", &cells, &bands, &frames) == 3 && cells == kFeatureCells &&
+                std::fgets(line, sizeof line, f);
+    if (good && std::sscanf(line, "heard %d", &heard) == 1) good = std::fgets(line, sizeof line, f) != nullptr;
+    if (!good || std::sscanf(line, "rows %zu", &rows) != 1) {
         std::fclose(f);
         return fail(path + ": a different feature layout");
     }
     bank = Bank{};
+    bank.heard = heard != 0;
     bank.entries.resize(rows);
     std::vector<float> row(kLabelCount + 1 + kFeatureCells);
     for (BankEntry& e : bank.entries) {

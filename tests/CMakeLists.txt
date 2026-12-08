@@ -58,6 +58,7 @@ set(BROAUDIO_TESTS
     test_reference_impact
     test_reference_box
     test_reference_bank
+    test_reference_chain
     test_reference_reader
     test_ear_cues
     test_ear_check

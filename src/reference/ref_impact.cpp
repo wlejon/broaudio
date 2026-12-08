@@ -369,6 +369,10 @@ bool sphereDrop(const SphereDrop& spec, ImpactReference& out, std::string* error
                         if (windowOpen) windows.back().contactEnd = i;
                         ++impacts;
                         if (impacts >= spec.maxImpacts || cur.reboundSpeed < 0.05) done = true;
+                        // It leaves a dent dp deep. The next bounce lands on a fresh spot of the
+                        // floor: shift the datum by the dent so the sphere starts that flight just
+                        // touching it, and forget the dent's loading history.
+                        y[0] += law.dp;
                         law.reset();
                         if (done) break;
                     }

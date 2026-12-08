@@ -126,6 +126,35 @@ TEST(given_restitution_is_reproduced) {
     PASS();
 }
 
+TEST(plastic_bounces_follow_ballistics) {
+    // Stone onto concrete: every contact is plastic and leaves a dent. Each
+    // later contact comes one free flight (2 v / g) after the last, at the
+    // speed it left with, and none gains energy.
+    SphereDrop d;
+    namedMaterial("granite", d.sphere);
+    namedMaterial("concrete", d.floor);
+    d.radius = 0.1;
+    d.dropHeight = 1.0;
+    d.maxImpacts = 3;
+    d.duration = 1.5;
+    d.maxModeHz = 100;
+    ImpactReference r;
+    ASSERT_TRUE(sphereDrop(d, r));
+    ASSERT_EQ(r.contacts.size(), static_cast<size_t>(3));
+    for (size_t k = 0; k < r.contacts.size(); ++k) {
+        const Contact& c = r.contacts[k];
+        ASSERT_TRUE(c.yielded);
+        ASSERT_GT(c.restitution, 0.0);
+        ASSERT_LT(c.restitution, 1.0);
+        if (k == 0) continue;
+        const Contact& p = r.contacts[k - 1];
+        const double flight = 2.0 * p.reboundSpeed / 9.81;
+        ASSERT_NEAR(c.time - (p.time + p.duration), flight, 0.01 * flight);
+        ASSERT_NEAR(c.approachSpeed, p.reboundSpeed, 0.01 * p.reboundSpeed);
+    }
+    PASS();
+}
+
 TEST(compact_dipole_pressure) {
     // A soft rubber ball: a ~2 ms contact, so the sphere is acoustically small
     // and its pressure is the dipole's rho a^3 cos(theta) / (2 r) (a_dot / c + a / r)

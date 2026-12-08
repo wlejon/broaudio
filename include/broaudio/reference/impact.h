@@ -77,7 +77,8 @@ struct SphereDrop {
     double dropHeight = 0;       // fall of the lowest point before contact, m
     double restitution = -1;     // < 0: what the contact model gives; 0..1: a Flores damping term on top, for that
                                  // restitution, so a scene's tuned restitution can be reproduced
-    int maxImpacts = 1;          // bounces simulated (each later impact falls under gravity from the rebound)
+    int maxImpacts = 1;          // bounces simulated (each later impact falls under gravity from the rebound,
+                                 // onto a fresh spot of the floor: a dent left by one contact is not under the next)
     double observerDistance = 1.0;   // from the contact point, m
     double observerElevationDeg = 45.0;  // above the floor plane (90 = straight up)
     bool floorMirror = true;     // the floor reflects (image sphere); false = the sphere alone in free air

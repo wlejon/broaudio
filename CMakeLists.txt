@@ -219,6 +219,7 @@ add_library(broaudio STATIC
     src/reference/ref_box_drop.cpp
     src/reference/ref_box_sound.cpp
     src/reference/ref_bank.cpp
+    src/reference/ref_reader.cpp
 )
 
 # Loopback / process-audio capture: Windows uses WASAPI, macOS uses CoreAudio

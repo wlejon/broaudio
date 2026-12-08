@@ -58,6 +58,7 @@ set(BROAUDIO_TESTS
     test_reference_impact
     test_reference_box
     test_reference_bank
+    test_reference_reader
     test_ear_cues
     test_ear_check
     test_ear_loudness
@@ -306,9 +307,24 @@ if(TARGET broaudio_api)
         )
     endif()
 
+    # bro.ear.readImpact with the reader in data/.
+    add_executable(broaudio_test_api_ear_impact test_audio_api_ear_impact.cpp)
+    target_link_libraries(broaudio_test_api_ear_impact PRIVATE broaudio_api bronze_runtime_shared)
+    if(WIN32)
+        add_custom_command(TARGET broaudio_test_api_ear_impact POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:bronze_runtime_shared>
+                $<TARGET_FILE_DIR:broaudio_test_api_ear_impact>
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_LINKER_FILE:bronze_runtime_shared>
+                $<TARGET_FILE_DIR:broaudio_test_api_ear_impact>
+        )
+    endif()
+
     if(BRASS_HOST_BACKEND)
         foreach(plain_test broaudio_test_api_gc broaudio_test_api_live broaudio_test_api_contract
-                           broaudio_test_api_synth broaudio_test_api_ear_fit broaudio_test_api_offline)
+                           broaudio_test_api_synth broaudio_test_api_ear_fit broaudio_test_api_ear_impact
+                           broaudio_test_api_offline)
             add_test(NAME ${plain_test} COMMAND ${plain_test})
             if(WIN32)
                 set_tests_properties(${plain_test} PROPERTIES

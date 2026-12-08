@@ -26,6 +26,7 @@ set(BROAUDIO_API_SOURCES
     host_audio_ear_fit.cpp
     host_audio_ear_fit_job.cpp
     host_audio_ear_reference.cpp
+    host_audio_ear_impact.cpp
     host_audio_ear_hearing.cpp
     host_audio_synth_graph.cpp
     host_audio_verified_dsp.cpp
@@ -48,6 +49,10 @@ target_link_libraries(broaudio_api PUBLIC
 )
 
 target_compile_features(broaudio_api PUBLIC cxx_std_20)
+
+# bro.ear.readImpact's default reader: the one in this tree's data/.
+set_source_files_properties(host_audio_ear_impact.cpp PROPERTIES COMPILE_DEFINITIONS
+    BROAUDIO_IMPACT_READER_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/../../data/impact_reader.bin")
 
 if(MSVC)
     target_compile_options(broaudio_api PRIVATE /MP /permissive- /utf-8)

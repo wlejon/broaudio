@@ -29,6 +29,9 @@ void registerEarFit(ObjectBuilder& ear);
 // bro.ear.reference and bro.ear.check (host_audio_ear_reference.cpp).
 void registerEarReference(ObjectBuilder& ear);
 
+// bro.ear.readImpact (host_audio_ear_impact.cpp).
+void registerEarImpact(ObjectBuilder& ear);
+
 // bro.ear.loudness and bro.ear.cochleagram (host_audio_ear_hearing.cpp).
 void registerEarHearing(ObjectBuilder& ear);
 

@@ -507,6 +507,7 @@ void installEar() {
     earObj.def("spectrogram", 2, spectrogramFn);
     registerEarFit(earObj);
     registerEarReference(earObj);
+    registerEarImpact(earObj);
     registerEarHearing(earObj);
     broObj.set("ear", earObj.get());
     ev::setGlobalValue("bro", broObj.get());

@@ -2,10 +2,12 @@
 // (include/broaudio/reference/impact.h) and the event-against-event
 // comparison (include/broaudio/ear/check.h) for scripts.
 //
-// reference(spec) simulates a solid sphere dropped onto a floor and returns
-// the pressure at an observer as a clip every bro.ear function takes, with
-// its parts (the rigid stop and the modes), the contact force, each contact
-// and mode, the closed-form predictions and notes on what was assumed.
+// reference(spec) simulates a solid sphere (or, with shape 'box', a
+// rectangular solid: include/broaudio/reference/box.h) dropped onto a floor
+// and returns the pressure at an observer as a clip every bro.ear function
+// takes, with its parts (the rigid stop and the modes), the contact force,
+// each contact and mode, the closed-form predictions and notes on what was
+// assumed.
 // check(clip, reference, opts?) takes a clip or a reference() result as the
 // reference.
 
@@ -14,6 +16,7 @@
 
 #include <broaudio/ear/check.h>
 #include <broaudio/ear/cues.h>
+#include <broaudio/reference/box.h>
 #include <broaudio/reference/impact.h>
 
 #include <cmath>
@@ -84,13 +87,115 @@ Value materialValue(const ref::Material& m) {
     return o.get();
 }
 
+// spec[name] as exactly n finite numbers; false (no throw) when absent, a
+// TypeError when malformed.
+bool numArray(Value obj, std::string_view name, size_t n, double* out, const char* who, bool& threw) {
+    threw = false;
+    Value v = ev::getProperty(obj, name);
+    if (ev::isUndefined(v)) return false;
+    ev::Persistent root(v);
+    if (!ev::isObject(root.get()) ||
+        static_cast<size_t>(ev::toDouble(ev::getProperty(root.get(), "length"))) != n) {
+        threw = true;
+        ev::throwTypeError(std::string(who) + ": spec." + std::string(name) + " must be an array of " +
+                           std::to_string(n) + " numbers");
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        Value e = ev::getElement(root.get(), static_cast<uint32_t>(i));
+        const double d = ev::isNumber(e) ? ev::toDouble(e) : NAN;
+        if (!std::isfinite(d)) {
+            threw = true;
+            ev::throwTypeError(std::string(who) + ": spec." + std::string(name) + " must hold finite numbers");
+            return false;
+        }
+        out[i] = d;
+    }
+    return true;
+}
+
+Value resultValue(const ref::ImpactReference& r, const ref::Material& body, const ref::Material& floor,
+                  const char* shape);
+
+// The box form of reference(spec): shape 'box' and size [lx, ly, lz].
+Value referenceBox(Value specV, const char* who) {
+    ev::Persistent spec(specV);
+    for (const char* sphereOnly : {"radius"}) {
+        if (!ev::isUndefined(ev::getProperty(spec.get(), sphereOnly))) {
+            return ev::throwTypeError(std::string(who) + ": spec." + sphereOnly + " is for spheres; a box takes size");
+        }
+    }
+    ref::BoxDrop d;
+    {
+        Value mv = ev::getProperty(spec.get(), "material");
+        if (ev::isUndefined(mv)) return ev::throwTypeError(std::string(who) + ": spec.material is required");
+        if (!readMaterial(mv, who, "material", d.body)) return ev::undefined();
+        Value fv = ev::getProperty(spec.get(), "floor");
+        if (ev::isUndefined(fv)) ref::namedMaterial("concrete", d.floor);
+        else if (!readMaterial(fv, who, "floor", d.floor)) return ev::undefined();
+    }
+    bool threw = false;
+    if (!numArray(spec.get(), "size", 3, d.size.data(), who, threw)) {
+        if (threw) return ev::undefined();
+        return ev::throwTypeError(std::string(who) + ": spec.size [lx, ly, lz] (m) is required for a box");
+    }
+    const bool hasQuat = numArray(spec.get(), "orientation", 4, d.orientation.data(), who, threw);
+    if (threw) return ev::undefined();
+    double deg[3];
+    if (numArray(spec.get(), "rotationDeg", 3, deg, who, threw)) {
+        if (hasQuat) return ev::throwTypeError(std::string(who) + ": give orientation or rotationDeg, not both");
+        d.orientation = ref::boxOrientationDeg(deg[0], deg[1], deg[2]);
+    }
+    if (threw) return ev::undefined();
+    numArray(spec.get(), "angularVelocity", 3, d.angularVelocity.data(), who, threw);
+    if (threw) return ev::undefined();
+    double v;
+    num(spec.get(), "mass", d.mass);
+    num(spec.get(), "speed", d.speed);
+    num(spec.get(), "dropHeight", d.dropHeight);
+    num(spec.get(), "restitution", d.restitution);
+    num(spec.get(), "edgeRadius", d.edgeRadius);
+    num(spec.get(), "edgeSpacing", d.edgeSpacing);
+    num(spec.get(), "maxContactTime", d.maxContactTime);
+    if (num(spec.get(), "maxImpacts", v)) d.maxImpacts = static_cast<int>(std::clamp(v, 1.0, 1000.0));
+    if (num(spec.get(), "maxModes", v)) d.maxModes = static_cast<int>(std::clamp(v, 0.0, 100000.0));
+    num(spec.get(), "duration", d.duration);
+    if (num(spec.get(), "sampleRate", v)) d.sampleRate = static_cast<int>(std::lround(v));
+    num(spec.get(), "maxModeHz", d.maxModeHz);
+    {
+        Value ov = ev::getProperty(spec.get(), "observer");
+        if (ev::isObject(ov)) {
+            ev::Persistent o(ov);
+            num(o.get(), "distance", d.observerDistance);
+            num(o.get(), "elevationDeg", d.observerElevationDeg);
+            num(o.get(), "azimuthDeg", d.observerAzimuthDeg);
+        }
+        Value mv = ev::getProperty(spec.get(), "floorMirror");
+        if (ev::isBool(mv)) d.floorMirror = ev::toBool(mv);
+    }
+    ref::ImpactReference r;
+    std::string err;
+    if (!ref::boxDrop(d, r, &err)) return ev::throwRangeError(std::string(who) + ": " + err);
+    ev::Persistent res(resultValue(r, d.body, d.floor, "box"));
+    ev::Persistent size(hostArrayOf(3, [&](size_t i) { return ev::fromDouble(d.size[i]); }));
+    ev::setProperty(res.get(), "size", size.get());
+    return res.get();
+}
+
 Value referenceFn(Value, std::span<const Value> a) {
     const char* who = "bro.ear.reference";
     if (a.empty() || !ev::isObject(a[0])) return ev::throwTypeError(std::string(who) + "(spec): a spec object is required");
     ev::Persistent spec(a[0]);
     Value shapeV = ev::getProperty(spec.get(), "shape");
+    if (ev::isString(shapeV) && ev::toUtf8(shapeV) == "box") return referenceBox(spec.get(), who);
     if (!ev::isUndefined(shapeV) && !(ev::isString(shapeV) && ev::toUtf8(shapeV) == "sphere")) {
-        return ev::throwTypeError(std::string(who) + ": shape must be 'sphere'");
+        return ev::throwTypeError(std::string(who) + ": shape must be 'sphere' or 'box'");
+    }
+    for (const char* boxOnly : {"size", "orientation", "rotationDeg", "angularVelocity", "edgeRadius", "edgeSpacing",
+                                "maxContactTime"}) {
+        if (!ev::isUndefined(ev::getProperty(spec.get(), boxOnly))) {
+            return ev::throwTypeError(std::string(who) + ": spec." + boxOnly + " is for shape 'box'");
+        }
     }
     ref::SphereDrop d;
     {
@@ -126,7 +231,11 @@ Value referenceFn(Value, std::span<const Value> a) {
     ref::ImpactReference r;
     std::string err;
     if (!ref::sphereDrop(d, r, &err)) return ev::throwRangeError(std::string(who) + ": " + err);
+    return resultValue(r, d.sphere, d.floor, "sphere");
+}
 
+Value resultValue(const ref::ImpactReference& r, const ref::Material& body, const ref::Material& floor,
+                  const char* shape) {
     auto clipOf = [&](const std::vector<float>& s, int rate) {
         ear::Clip c;
         c.samples = s;
@@ -134,6 +243,7 @@ Value referenceFn(Value, std::span<const Value> a) {
         return earClipValue(c);
     };
     ObjectBuilder out;
+    out.set("shape", std::string(shape));
     {
         ev::Persistent p(clipOf(r.pressure, r.sampleRate));
         out.set("pressure", p.get());
@@ -151,9 +261,9 @@ Value referenceFn(Value, std::span<const Value> a) {
     out.set("massUsed", r.massUsed);
     out.set("speedUsed", r.speedUsed);
     {
-        ev::Persistent m(materialValue(d.sphere));
+        ev::Persistent m(materialValue(body));
         out.set("material", m.get());
-        ev::Persistent f(materialValue(d.floor));
+        ev::Persistent f(materialValue(floor));
         out.set("floor", f.get());
     }
     {

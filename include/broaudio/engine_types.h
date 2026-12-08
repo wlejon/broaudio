@@ -54,6 +54,8 @@ struct AudioDeviceConfig {
     std::string inputDevice;
     // PipeWire media.role of the output stream; empty = none.
     std::string outputRole;
+    // Null backend: simulated output latency in seconds (> 0 overrides period/sampleRate).
+    double simulatedLatencySeconds = 0.0;
 };
 
 // Options for createStreamFromFile. Frame counts are at the ENGINE sample
@@ -81,6 +83,82 @@ struct StreamStats {
     // for live PCM streams). positionSeconds is getPlaybackPositionSeconds.
     double durationSeconds = 0.0;
     double positionSeconds = 0.0;
+};
+
+// Master brickwall limiter activity telemetry (read from main thread, written lock-free on audio thread).
+struct LimiterStats {
+    uint64_t totalFrames = 0;
+    uint64_t activeFrames = 0;       // frames where gain reduction was active (< 0.999)
+    float    peakReductionDb = 0.0f; // deepest gain reduction observed (negative or 0 dB)
+    float    lastReductionDb = 0.0f; // most recent frame's gain reduction (negative or 0 dB)
+    double   activeRatio() const {
+        return totalFrames > 0 ? static_cast<double>(activeFrames) / static_cast<double>(totalFrames) : 0.0;
+    }
+};
+
+// Torn-free playout clock correlation snapshot published by the audio thread.
+struct PlayoutClockSnapshot {
+    uint64_t samplePos = 0;
+    int      sampleRate = 44100;
+    double   steadyTimeMs = 0.0;       // steady_clock milliseconds when samplePos was produced
+    double   totalLatencySeconds = 0.0; // device + limiter lookahead + user offset
+    bool     realtime = false;         // true when driven by an AudioStream callback
+};
+
+// Internal engine-owned structs kept out of engine.h to stay concise.
+struct EngineMicTap {
+    MicTapId           id          = kInvalidMicTapId;
+    MicTapConfig       cfg{};
+    MicTapCallback     callback;
+    StreamResampler*   resampler   = nullptr;
+    int                effectiveRate = 0;
+    Agc                agc{};
+    std::vector<float> chunkBuf;
+    std::vector<float> scratch;
+    std::atomic<std::uint64_t> framesDelivered{0};
+    std::atomic<std::uint64_t> samplesDelivered{0};
+    std::atomic<int>           rollingPeakX10000{0};
+
+    EngineMicTap() = default;
+    ~EngineMicTap();
+    EngineMicTap(const EngineMicTap&) = delete;
+    EngineMicTap& operator=(const EngineMicTap&) = delete;
+};
+
+struct EngineRecordTap {
+    int channels = 1;
+    uint64_t frames = 0;
+    std::vector<float> ring;
+};
+
+struct EngineScheduledEvent {
+    enum class Type : uint8_t { NoteOn, NoteOff };
+    Type type;
+    int voiceId;
+    double when;
+};
+
+struct EngineClipPlayOptions {
+    float  gain = 1.0f;
+    bool   loop = false;
+    float  rate = 1.0f;           // clamped like setPlaybackRate
+    double when = 0.0;            // engine seconds; <= now plays immediately
+    double offsetFrames = 0.0;    // start position; clamped to [0, clip length]
+    int    loopStartFrame = 0;    // loop window (see ClipPlayback::loopStart)
+    int    loopEndFrame = 0;
+    double durationFrames = -1.0; // content to play before ending; < 0 = no limit
+};
+
+struct EngineSynthPlayOptions {
+    SynthTrigger trigger;
+    float gain = 1.0f;
+    double when = 0.0;            // engine seconds; <= now plays immediately
+    float pan = 0.0f;
+    int busId = 0;
+    bool spatial = false;         // set before the first block: spatialized at `position`
+    float position[3] = {0.0f, 0.0f, 0.0f};
+    SynthLoopOptions loop;
+    bool persistent = false;      // stays alive across idle gaps for sample-timed excitations
 };
 
 } // namespace broaudio

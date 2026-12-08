@@ -15,7 +15,7 @@ bool chainSource(const VoiceChainParams& p, float* ch0, int n, bool compiled)
     if (from > 0) std::memset(ch0, 0, sizeof(float) * static_cast<size_t>(from));
     if (to < n) std::memset(ch0 + to, 0, sizeof(float) * static_cast<size_t>(n - to));
     if (!p.source || to == from) return true;
-    return p.source->render(ch0 + from, to - from, compiled);
+    return p.source->renderAt(ch0 + from, to - from, p.sourceBlockStart, compiled);
 }
 
 void chainAir(VoiceChainState& s, const float* poleTarget, const float* mixTarget,
@@ -169,6 +169,43 @@ void chainTaps(VoiceChainState& s, const float* L, const float* R,
     }
 }
 
+void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n)
+{
+    if (p.reflectionCount <= 0 || !p.delayBuf || !p.bus || n <= 0) return;
+    const PropagationDelayBuffer& buf = *p.delayBuf;
+    if (buf.capacity < 8) return;
+    const float* L0 = buf.data.data();
+    const int mask = buf.mask;
+    const float maxD = std::max(2.0f, static_cast<float>(buf.capacity - 4));
+    const float pg = s.gain.value;
+    const int count = std::min(p.reflectionCount, kMaxEarlyReflections);
+    const int baseW = s.writePos - n;
+
+    for (int t = 0; t < count; ++t) {
+        const EarlyReflectionTap& tap = p.reflections[t];
+        if (tap.gainL == 0.0f && tap.gainR == 0.0f) continue;
+        const float d = std::clamp(tap.delayFrames, 2.0f, maxD);
+        const float lp = std::clamp(tap.lpCoeff, 0.0f, 0.995f);
+        const float oneMinusLp = 1.0f - lp;
+        const float gL = tap.gainL * pg;
+        const float gR = tap.gainR * pg;
+        float z = s.reflectionZ[t];
+        for (int i = 0; i < n; ++i) {
+            const float rp = static_cast<float>(baseW + i) - d;
+            const float fl = std::floor(rp);
+            const float frac = rp - fl;
+            const int i0 = static_cast<int>(fl);
+            const float x0 = L0[i0 & mask];
+            const float x1 = L0[(i0 + 1) & mask];
+            const float x = x0 + frac * (x1 - x0);
+            z = oneMinusLp * x + lp * z;
+            p.bus[2 * i] += z * gL;
+            p.bus[2 * i + 1] += z * gR;
+        }
+        s.reflectionZ[t] = z;
+    }
+}
+
 void runVoiceChain(const VoiceChainParams& p, VoiceChainState& s,
                    float* const* ch, float* L, float* R, int n)
 {
@@ -184,6 +221,8 @@ void runVoiceChain(const VoiceChainParams& p, VoiceChainState& s,
     if (p.stages & kStageHead)
         chainHead(s, p.head, L, R, n);
     chainTaps(s, L, R, p.bus, (p.stages & kStageSend) ? p.send : nullptr, n);
+    if (p.reflectionCount > 0 && p.delayBuf)
+        chainReflections(p, s, n);
 }
 
 } // namespace broaudio

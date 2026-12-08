@@ -7,6 +7,7 @@
 
 #include "synth_plan.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -40,6 +41,10 @@ struct SynthLayerRun {
 };
 
 struct SynthVoiceData {
+    static constexpr int kExciteChunk = 1024;
+    static constexpr uint32_t kExciteRingCap = 256;   // power of two
+    static constexpr uint32_t kExciteRingMask = kExciteRingCap - 1;
+
     int fs = 48000;
     std::vector<float> values;
     std::vector<SynthLayerRun> layers;
@@ -50,11 +55,30 @@ struct SynthVoiceData {
     // Never ends: no duration, no end of the envelopes, no silence floor
     // (a loop's source).
     bool endless = false;
+    // Persistent excitation-driven voice: stays alive across silence gaps
+    // and sleeps (skipping layer DSP) once output decays below floor.
+    bool persistent = false;
+    std::atomic<bool> idleSilent{false};
+    int quietBlocks = 0;
     int ampPending = 0;
     bool ampDone = false;
     int64_t ampDoneAt = -1;
     float winPeak = 0.0f;
     int winFill = 0;
+
+    // Lock-free SPSC excitation queue (control thread -> audio thread).
+    SynthExcitation exciteRing[kExciteRingCap];
+    std::atomic<uint32_t> exciteHead{0};
+    std::atomic<uint32_t> exciteTail{0};
+    float continuousLevel[kSynthExciteChannels] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // Audio-thread scratch buffers for per-sample excitation channels.
+    float exScratch[kSynthExciteChannels][kExciteChunk] = {};
+
+    // Seq-locked hot-reconfigure staging for per-layer float constants (k[]).
+    std::atomic<uint32_t> reconfigSeq{0};
+    uint32_t reconfigAppliedSeq = 0;
+    std::vector<std::vector<float>> reconfigLayerK;
+    std::vector<float> reconfigStagingK;
 
     // Resolve the trigger's values (snapped to whole cycles over
     // `snapFrames` when > 0) and build every layer's state.
@@ -63,6 +87,14 @@ struct SynthVoiceData {
     void resolve(const SynthGraphData& g, int sampleRate, const SynthTrigger& t, int64_t snapFrames);
     // The next n frames into out (overwriting), as SynthVoice::render.
     bool render(float* out, int n, bool compiled);
+    // Render with absolute engine sample timestamp for frame 0.
+    bool renderAt(float* out, int n, uint64_t blockStartSample, bool compiled);
+    // Queue a sample-timed excitation (lock-free SPSC).
+    bool pushExcitation(const SynthExcitation& ev) noexcept;
+    // Recompute per-layer k[] from `t` on control thread and publish lock-free.
+    void publishReconfigure(const SynthGraphData& g, const SynthTrigger& t);
+    // Apply staged reconfigure on audio thread if ready.
+    void pollReconfigure();
     // An endless voice's next n frames layer by layer: layer l into outs[l]
     // (overwriting). mixSynthLayers of them is bit for bit what render()
     // gives for the same frames.
@@ -80,7 +112,8 @@ struct SynthVoiceData {
     void enter(SynthLayerRun& lr, SynthEnvRun& e, int s, int64_t lt);
     void release(SynthLayerRun& lr, SynthEnvRun& e, int64_t lt);
     void advance(SynthLayerRun& lr, SynthEnvRun& e, int64_t lt);
-    bool runLayer(SynthLayerRun& lr, float* out, int n, bool compiled);
+    bool runLayer(SynthLayerRun& lr, float* out, int n, bool compiled,
+                  const float* const* exPtrs = nullptr, int64_t chunkPos = -1);
     void snap(const SynthGraphData& g, int64_t loopFrames);
 };
 

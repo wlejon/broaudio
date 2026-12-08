@@ -77,6 +77,7 @@ struct PNode {
     ResDef res;
     CombDef comb;
     ImpDef imp;
+    ExciteDef excite;
     int count = 0;
 };
 
@@ -216,7 +217,7 @@ void Parser::node(PNode& n, const json& obj)
     if (!obj.is_object()) fail(n.path, "a node must be an object, not " + typeName(obj));
     if (!obj.contains("type") || !obj["type"].is_string())
         fail(n.path + ".type", "required: 'osc', 'fm', 'noise', 'filter', 'env', 'sweep', 'shaper', "
-                               "'resonator', 'comb', 'impulses', 'mul' or 'mix'");
+                               "'resonator', 'comb', 'impulses', 'excite', 'mul' or 'mix'");
     const std::string type = obj["type"].get<std::string>();
     auto gain = [&]() { return slot(obj, n, "gain", 1.0f, kAny); };
     if (type == "osc") {
@@ -301,6 +302,33 @@ void Parser::node(PNode& n, const json& obj)
         n.slots = {slot(obj, n, "rate", 10.0f, {0.0f, 24000.0f}), gain()};
         n.kParams = {field(obj, n, "jitter", 0.0f, {0.0f, 1.0f}), field(obj, n, "ampJitter", 0.0f, {0.0f, 1.0f})};
         n.imp.length = field(obj, n, "length", 0.005f, {1e-4f, 10.0f});
+    } else if (type == "excite") {
+        allowOnly(obj, n.path, "excite", {"channel", "attack", "decay", "gain"});
+        n.kind = SynthKind::Excite;
+        uint8_t ch = 0;
+        if (obj.contains("channel")) {
+            const json& cv = obj["channel"];
+            if (cv.is_string()) {
+                const std::string s = cv.get<std::string>();
+                if (s == "impact") ch = 0;
+                else if (s == "slide") ch = 1;
+                else if (s == "roll") ch = 2;
+                else if (s == "fracture") ch = 3;
+                else fail(n.path + ".channel", "unknown channel '" + s + "' (impact, slide, roll, fracture or 0..3)");
+            } else if (cv.is_number_integer()) {
+                const int64_t iv = cv.get<int64_t>();
+                if (iv < 0 || iv >= kSynthExciteChannels)
+                    fail(n.path + ".channel", std::to_string(iv) + " is out of range [0, 3]", true);
+                ch = static_cast<uint8_t>(iv);
+            } else {
+                fail(n.path + ".channel", "must be 'impact', 'slide', 'roll', 'fracture' or integer 0..3");
+            }
+        }
+        n.variant = ch;
+        n.slots = {gain()};
+        n.excite.channel = ch;
+        n.excite.attack = field(obj, n, "attack", 0.0f, {0.0f, 10.0f});
+        n.excite.decay = field(obj, n, "decay", 0.0f, {0.0f, 60.0f});
     } else if (type == "mul") {
         allowOnly(obj, n.path, "mul", {"a", "b", "gain"});
         n.kind = SynthKind::Mul;
@@ -517,6 +545,11 @@ void Parser::layer(LayerData& L, const std::string& id, const json& nodes, const
             ImpDef d = n.imp;
             d.node = ni;
             L.impulses.push_back(d);
+        } else if (n.kind == SynthKind::Excite) {
+            ExciteDef d = n.excite;
+            d.node = ni;
+            L.excites.push_back(d);
+            d_.hasExcite = true;
         }
     }
     L.shape = internSynthShape(std::move(plan));
@@ -573,6 +606,7 @@ void layoutSynthPlan(LayerPlan& plan)
 {
     int k = 2, ki = 0, bufs = 0, words = 0;
     plan.wordIsInt.clear();
+    plan.exciteMask = 0;
     auto word = [&](bool isInt) {
         plan.wordIsInt.push_back(isInt ? 1 : 0);
         return words++;
@@ -630,6 +664,13 @@ void layoutSynthPlan(LayerPlan& plan)
             k += 4;
             word(true);
             for (int i = 0; i < 5; ++i) word(false);
+            break;
+        case SynthKind::Excite:
+            n.kBase = k;
+            k += 2;   // decayMul, attackCoeff
+            word(false);   // r
+            word(false);   // e
+            plan.exciteMask |= static_cast<uint8_t>(1u << (n.variant & 3u));
             break;
         }
         n.sCount = words - n.sBase;

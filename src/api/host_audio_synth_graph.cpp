@@ -191,10 +191,31 @@ HostSynthGraph* thisGraph(Value self, const char* what) {
     return h;
 }
 
+uint8_t parseExciteChannelValue(Value v, const char* who) {
+    if (ev::isUndefined(v) || ev::isNull(v)) return 0;
+    if (ev::isString(v)) {
+        const std::string s = ev::toUtf8(v);
+        if (s == "impact") return 0;
+        if (s == "slide") return 1;
+        if (s == "roll") return 2;
+        if (s == "fracture") return 3;
+        throwSynth(std::string(who) + ": unknown channel '" + s + "'", false);
+    }
+    if (ev::isNumber(v)) {
+        const int c = static_cast<int>(ev::toDouble(v));
+        if (c < 0 || c >= kSynthExciteChannels)
+            throwSynth(std::string(who) + ": channel out of range [0, 3]", true);
+        return static_cast<uint8_t>(c);
+    }
+    throwSynth(std::string(who) + ": channel must be 'impact'|'slide'|'roll'|'fracture' or 0..3", false);
+}
+
 Value renderFn(Value self, std::span<const Value> a) {
     HostSynthGraph* h = thisGraph(self, "render");
     const std::shared_ptr<const SynthGraph> g = h->graph;
-    Opts o = readOpts(a, 0, "render", {"sampleRate", "seed", "params", "jitter", "maxDuration", "compiled", "loop"});
+    Opts o = readOpts(a, 0, "render",
+                      {"sampleRate", "seed", "params", "jitter", "maxDuration", "compiled", "loop",
+                       "persistent", "excitations"});
     SynthRenderOptions ro;
     Engine* eng = existingAudioEngine();
     ro.sampleRate = eng && eng->sampleRate() > 0 ? eng->sampleRate() : 48000;
@@ -202,8 +223,36 @@ Value renderFn(Value self, std::span<const Value> a) {
     if (o.number("sampleRate", d, 8000.0, 384000.0)) ro.sampleRate = static_cast<int>(d);
     if (o.number("maxDuration", d, 0.0, 600.0)) ro.maxSeconds = d;
     o.boolean("compiled", ro.compiled);
+    o.boolean("persistent", ro.persistent);
     readTrigger(o, *g, ro.trigger);
     readLoop(o, ro.loop);
+    if (o.has("excitations")) {
+        ev::Persistent arr(ev::getProperty(o.obj.get(), "excitations"));
+        if (!ev::isObject(arr.get()) || !ev::isNumber(ev::getProperty(arr.get(), "length")))
+            throwSynth("render: excitations must be an array", false);
+        const uint32_t len = saturateU32(ev::toDouble(ev::getProperty(arr.get(), "length")));
+        ro.excitations.reserve(len);
+        for (uint32_t i = 0; i < len; ++i) {
+            ev::Persistent item(ev::getElement(arr.get(), i));
+            if (!ev::isObject(item.get())) throwSynth("render: excitation must be an object", false);
+            SynthOfflineExcitation ex;
+            Value vt = ev::getProperty(item.get(), "time");
+            if (ev::isNumber(vt)) ex.time = std::max(0.0, ev::toDouble(vt));
+            ex.channel = parseExciteChannelValue(ev::getProperty(item.get(), "channel"), "render.excitations");
+            Value va = ev::getProperty(item.get(), "amplitude");
+            if (ev::isNumber(va)) ex.amplitude = static_cast<float>(ev::toDouble(va));
+            Value vc = ev::getProperty(item.get(), "continuous");
+            if (ev::isBool(vc) && ev::toBool(vc)) ex.mode = SynthExciteMode::Continuous;
+            Value vm = ev::getProperty(item.get(), "mode");
+            if (ev::isString(vm)) {
+                const std::string ms = ev::toUtf8(vm);
+                if (ms == "continuous") ex.mode = SynthExciteMode::Continuous;
+                else if (ms == "seed") ex.mode = SynthExciteMode::Seed;
+                else ex.mode = SynthExciteMode::Impulse;
+            }
+            ro.excitations.push_back(ex);
+        }
+    }
 
     const std::vector<float> samples = renderSynth(g, ro);
     ev::Persistent buf(makeAudioBufferValue(1, static_cast<int>(samples.size()), ro.sampleRate));
@@ -306,7 +355,7 @@ Value playSynthFn(Value, std::span<const Value> a) {
     HostSynthGraph* host = nullptr;
     const std::shared_ptr<const SynthGraph> g = graphArg(graphV.get(), &host);
     Opts o = readOpts(a, 1, "playSynth",
-                      {"seed", "params", "jitter", "gain", "when", "pan", "bus", "position", "loop"});
+                      {"seed", "params", "jitter", "gain", "when", "pan", "bus", "position", "loop", "persistent"});
     Engine::SynthPlayOptions po;
     if (!o.seed(po.trigger.seed)) {
         po.trigger.seed = host ? host->nextSeed.fetch_add(1, std::memory_order_relaxed)
@@ -314,6 +363,7 @@ Value playSynthFn(Value, std::span<const Value> a) {
     }
     readTrigger(o, *g, po.trigger);
     readLoop(o, po.loop);
+    o.boolean("persistent", po.persistent);
     double d = 0;
     if (o.number("gain", d, 0.0, 1000.0)) po.gain = static_cast<float>(d);
     if (o.number("when", d, 0.0, 1e9)) po.when = d;
@@ -437,6 +487,68 @@ void registerAudioContextSynthGraph(ObjectBuilder& b) {
         Engine* e = existingAudioEngine();
         if (e && !a.empty()) e->releaseSynth(i32At(a, 0));
         return ev::undefined();
+    });
+    b.def("exciteSynth", 2, [](Value, std::span<const Value> a) {
+        Engine* e = existingAudioEngine();
+        if (!e || a.size() < 2) return ev::fromBool(false);
+        const int id = i32At(a, 0);
+        SynthExcitation evData;
+        if (ev::isObject(a[1])) {
+            ev::Persistent obj(a[1]);
+            evData.channel = parseExciteChannelValue(ev::getProperty(obj.get(), "channel"), "exciteSynth");
+            Value va = ev::getProperty(obj.get(), "amplitude");
+            if (ev::isNumber(va)) evData.amplitude = static_cast<float>(ev::toDouble(va));
+            Value vw = ev::getProperty(obj.get(), "when");
+            if (ev::isNumber(vw) && ev::toDouble(vw) > 0.0) {
+                evData.engineSample = static_cast<uint64_t>(std::llround(ev::toDouble(vw) * e->sampleRate()));
+            }
+            Value vs = ev::getProperty(obj.get(), "sample");
+            if (ev::isNumber(vs) && ev::toDouble(vs) > 0.0) {
+                evData.engineSample = static_cast<uint64_t>(ev::toDouble(vs));
+            }
+            Value vc = ev::getProperty(obj.get(), "continuous");
+            if (ev::isBool(vc) && ev::toBool(vc)) evData.mode = SynthExciteMode::Continuous;
+            Value vm = ev::getProperty(obj.get(), "mode");
+            if (ev::isString(vm)) {
+                const std::string ms = ev::toUtf8(vm);
+                if (ms == "continuous") evData.mode = SynthExciteMode::Continuous;
+                else if (ms == "seed") evData.mode = SynthExciteMode::Seed;
+            }
+        } else if (ev::isNumber(a[1])) {
+            evData.amplitude = static_cast<float>(ev::toDouble(a[1]));
+        }
+        return ev::fromBool(e->exciteSynth(id, evData));
+    });
+    b.def("seedSynthEnergy", 3, [](Value, std::span<const Value> a) {
+        Engine* e = existingAudioEngine();
+        if (!e || a.size() < 3) return ev::fromBool(false);
+        const int id = i32At(a, 0);
+        const uint8_t ch = parseExciteChannelValue(a[1], "seedSynthEnergy");
+        const float energy = static_cast<float>(ev::toDouble(a[2]));
+        return ev::fromBool(e->seedSynthEnergy(id, ch, energy));
+    });
+    b.def("reconfigureSynth", 3, [](Value, std::span<const Value> a) {
+        Engine* e = existingAudioEngine();
+        if (!e || a.size() < 3) return ev::fromBool(false);
+        const int id = i32At(a, 0);
+        HostSynthGraph* host = nullptr;
+        const auto g = graphArg(a[1], &host);
+        SynthTrigger trig;
+        trig.jitter = false;
+        const std::string json = jsonOf(a[2], "reconfigureSynth: params");
+        trig.overrides = g->overridesFromJson(json);
+        return ev::fromBool(e->reconfigureSynth(id, trig));
+    });
+    b.def("getSynthShapeStats", 0, [](Value, std::span<const Value>) {
+        const auto stats = synthShapeCosts();
+        return hostArrayOf(stats.size(), [&](size_t i) {
+            ObjectBuilder o;
+            o.set("shape", stats[i].key);
+            o.set("nsPer128Frames", stats[i].nsPer128Frames);
+            o.set("blocks", static_cast<double>(stats[i].blocks));
+            o.set("compiled", stats[i].compiled);
+            return o.get();
+        });
     });
 }
 

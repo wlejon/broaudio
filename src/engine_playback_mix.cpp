@@ -160,6 +160,18 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
                 P.delayTarget = std::min(metres / c, maxDelaySec) * static_cast<float>(sampleRate_);
                 P.delayMax = maxDelaySamples;
                 P.delaySmooth = delaySmooth;
+                // Lock-free seqlock snapshot of per-playback early reflection taps.
+                const uint32_t rSeq1 = pb.reflectionSeq.load(std::memory_order_acquire);
+                if ((rSeq1 & 1u) == 0u) {
+                    const int rCount = std::clamp(pb.reflectionCount, 0, kMaxEarlyReflections);
+                    EarlyReflectionTap tmp[kMaxEarlyReflections];
+                    for (int ri = 0; ri < rCount; ++ri) tmp[ri] = pb.reflections[ri];
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (pb.reflectionSeq.load(std::memory_order_relaxed) == rSeq1 && rCount > 0) {
+                        P.reflectionCount = rCount;
+                        for (int ri = 0; ri < rCount; ++ri) P.reflections[ri] = tmp[ri];
+                    }
+                }
             } else {
                 // Rate-based Doppler only when the delay line is not producing it.
                 const float dop = computeDopplerRatio(listener_, pb.spatial, dopplerFactor, cUnits);
@@ -226,6 +238,7 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
                 P.source = pb.synth.get();
                 P.sourceFrom = from;
                 P.sourceTo = to;
+                P.sourceBlockStart = blockStart + static_cast<uint64_t>(from);
             } else {
                 std::memset(srcL, 0, static_cast<size_t>(numFrames) * sizeof(float));
             }

@@ -123,6 +123,43 @@ void registerAudioContextPlayback(ObjectBuilder& b) {
         return ev::undefined();
     });
 
+    b.def("setPlaybackEarlyReflections", 2, [](Value, std::span<const Value> a) {
+        auto* e = getAudioEngine();
+        if (!e || a.empty()) return ev::undefined();
+        const int id = i32At(a, 0);
+        if (a.size() < 2 || !ev::isObject(a[1])) {
+            e->setPlaybackEarlyReflections(id, nullptr, 0);
+            return ev::undefined();
+        }
+        ev::Persistent arr(a[1]);
+        const int n = std::clamp(static_cast<int>(ev::toDouble(ev::getProperty(arr.get(), "length"))),
+                                 0, kMaxEarlyReflections);
+        EarlyReflectionTap taps[kMaxEarlyReflections];
+        const float sr = static_cast<float>(e->sampleRate());
+        int outN = 0;
+        for (int i = 0; i < n; ++i) {
+            ev::Persistent item(ev::getElement(arr.get(), static_cast<uint32_t>(i)));
+            if (!ev::isObject(item.get())) continue;
+            EarlyReflectionTap tap;
+            Value vFrames = ev::getProperty(item.get(), "delayFrames");
+            Value vSec = ev::getProperty(item.get(), "delaySeconds");
+            if (ev::isNumber(vFrames)) tap.delayFrames = static_cast<float>(ev::toDouble(vFrames));
+            else if (ev::isNumber(vSec)) tap.delayFrames = static_cast<float>(ev::toDouble(vSec)) * sr;
+            Value vL = ev::getProperty(item.get(), "gainL");
+            Value vR = ev::getProperty(item.get(), "gainR");
+            Value vG = ev::getProperty(item.get(), "gain");
+            if (ev::isNumber(vL)) tap.gainL = static_cast<float>(ev::toDouble(vL));
+            else if (ev::isNumber(vG)) tap.gainL = static_cast<float>(ev::toDouble(vG));
+            if (ev::isNumber(vR)) tap.gainR = static_cast<float>(ev::toDouble(vR));
+            else if (ev::isNumber(vG)) tap.gainR = static_cast<float>(ev::toDouble(vG));
+            Value vLp = ev::getProperty(item.get(), "lpCoeff");
+            if (ev::isNumber(vLp)) tap.lpCoeff = static_cast<float>(ev::toDouble(vLp));
+            taps[outN++] = tap;
+        }
+        e->setPlaybackEarlyReflections(id, taps, outN);
+        return ev::undefined();
+    });
+
     b.def("getPlaybackDopplerRatio", 1, [](Value, std::span<const Value> a) {
         auto* e = getAudioEngine();
         return ev::fromDouble(e && !a.empty() ? e->getPlaybackDopplerRatio(i32At(a, 0)) : 1.0);

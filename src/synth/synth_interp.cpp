@@ -37,6 +37,8 @@ struct InterpCx {
     const float* kp;
     const int32_t* kip;
     float* const* bufs;
+    const float* exPtr[kSynthExciteChannels];
+    int sampleIdx = 0;
     float fw[kSynthMaxWords];
     uint32_t iw[kSynthMaxWords];
     float pre_[kSynthMaxNodes][kSynthMaxPrep];
@@ -47,6 +49,7 @@ struct InterpCx {
     uint32_t& i(int w) { return iw[w]; }
     float& pre(int j, int q) { return pre_[j][q]; }
     float* buf(int b) const { return bufs[b]; }
+    float ex(int c) const { return exPtr[c][sampleIdx]; }
 };
 
 } // namespace
@@ -58,6 +61,7 @@ void runLayerInterpreted(const LayerPlan& plan, const SynthKernelArgs& a, uint32
     cx.kp = a.k;
     cx.kip = a.ki;
     cx.bufs = a.bufs;
+    for (int c = 0; c < kSynthExciteChannels; ++c) cx.exPtr[c] = a.ex[c];
     for (int w = 0; w < plan.words; ++w) {
         if (plan.wordIsInt[w]) cx.iw[w] = words[w];
         else std::memcpy(&cx.fw[w], &words[w], sizeof(float));
@@ -67,6 +71,7 @@ void runLayerInterpreted(const LayerPlan& plan, const SynthKernelArgs& a, uint32
     const float gain = a.k[LayerPlan::kGain];
     float* out = a.out;
     for (int i = 0; i < n; ++i) {
+        cx.sampleIdx = i;
         const float y = synthdsp::layerFrame<InterpOps>(plan, cx);
         out[i] = out[i] + y * gain;
     }

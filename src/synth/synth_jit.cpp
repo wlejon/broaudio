@@ -10,6 +10,7 @@
 // register, accumulates out[i] + y * gain, and stores the words back.
 
 #include "synth_dsp.h"
+#include "synth_batch_jit.h"
 
 #include <cstddef>
 #include <mutex>
@@ -96,6 +97,25 @@ bool compileSynthKernelSync(const SynthShape& shape)
         r.kernels.push_back(std::move(keep));
     }
     shape.entry.store(entry, std::memory_order_release);
+    if (shape.plan.bufCount == 0 && shape.plan.kiCount == 0 &&
+        !shape.batchEntry.load(std::memory_order_acquire) &&
+        !shape.batchFailed.load(std::memory_order_relaxed)) {
+        std::shared_ptr<void> batchKeep;
+        void* bEntry = nullptr;
+        try {
+            bEntry = buildSynthBatchKernel(shape.plan, batchKeep);
+        } catch (...) {
+            bEntry = nullptr;
+        }
+        if (bEntry) {
+            Registry& r = registry();
+            std::lock_guard<std::mutex> rl(r.mutex);
+            r.kernels.push_back(std::move(batchKeep));
+            shape.batchEntry.store(bEntry, std::memory_order_release);
+        } else {
+            shape.batchFailed.store(true, std::memory_order_relaxed);
+        }
+    }
     return true;
 }
 
@@ -115,6 +135,23 @@ void compilePendingSynthKernels()
     }
     for (const SynthShape* s : todo) compileSynthKernelSync(*s);
     g_handledGen.store(gen, std::memory_order_relaxed);
+}
+
+std::vector<SynthShapeCost> synthShapeCosts()
+{
+    Registry& r = registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    std::vector<SynthShapeCost> out;
+    out.reserve(r.shapes.size());
+    for (const auto& [key, s] : r.shapes) {
+        SynthShapeCost c;
+        c.key = key;
+        c.nsPer128Frames = static_cast<double>(s->nsPer128Ema.load(std::memory_order_relaxed));
+        c.blocks = s->blockCount.load(std::memory_order_relaxed);
+        c.compiled = s->entry.load(std::memory_order_acquire) != nullptr;
+        out.push_back(std::move(c));
+    }
+    return out;
 }
 
 // --- Emitter ----------------------------------------------------------------
@@ -188,6 +225,8 @@ struct JitCx {
     std::vector<JF> kv;
     std::vector<JI> kiv;
     std::vector<Value*> bufv;
+    Value* exv[kSynthExciteChannels] = {};
+    Value* curIdx = nullptr;
     std::vector<JF> fw;
     std::vector<JI> iw;
     std::vector<JF> prev;
@@ -198,6 +237,7 @@ struct JitCx {
     JI& i(int w) { return iw[w]; }
     JF& pre(int j, int q) { return prev[static_cast<size_t>(j) * kSynthMaxPrep + q]; }
     Value* buf(int b) const { return bufv[b]; }
+    JF ex(int c) const { return {B().build_load_indexed(Type::f32(), exv[c], curIdx, 4)}; }
 };
 
 constexpr int32_t off(size_t o) { return static_cast<int32_t>(o); }
@@ -221,6 +261,11 @@ void emitLayer(Builder& b, const LayerPlan& plan, Value* A, Value* W, Value* N)
         for (int i = 0; i < plan.bufCount; ++i)
             cx.bufv[i] = b.build_load(Type::ptr(), bp, off(i * sizeof(float*)));
     }
+    for (int c = 0; c < kSynthExciteChannels; ++c) {
+        if (plan.exciteMask & (1u << c)) {
+            cx.exv[c] = b.build_load(Type::ptr(), A, off(offsetof(SynthKernelArgs, ex) + c * sizeof(const float*)));
+        }
+    }
     cx.fw.resize(plan.words);
     cx.iw.resize(plan.words);
     cx.prev.resize(plan.nodes.size() * kSynthMaxPrep);
@@ -233,6 +278,7 @@ void emitLayer(Builder& b, const LayerPlan& plan, Value* A, Value* W, Value* N)
         init.push_back(b.build_load(plan.wordIsInt[w] ? Type::i32() : Type::f32(), W, 4 * w));
 
     auto body = [&](Value* idx, const std::vector<Value*>& in) -> std::vector<Value*> {
+        cx.curIdx = idx;
         for (int w = 0; w < plan.words; ++w) {
             if (plan.wordIsInt[w]) cx.iw[w] = {in[w]};
             else cx.fw[w] = {in[w]};
@@ -280,7 +326,7 @@ void* buildSynthKernel(const LayerPlan& plan, std::shared_ptr<void>& keepAlive)
     opts.enable_fp_reassociation = false;
     opts.enable_unroll = false;
 
-    brass::cache::KeyBuilder kb("broaudio.synth/1");
+    brass::cache::KeyBuilder kb("broaudio.synth/2");
     kb.add("plan_key", plan.key);
     detail::hash_kernel_options(kb, opts);
 

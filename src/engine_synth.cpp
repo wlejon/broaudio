@@ -19,7 +19,7 @@ int Engine::playSynth(std::shared_ptr<const SynthGraph> graph, const SynthPlayOp
     // already published (the samples do not depend on it).
     auto voice = opts.loop.enabled()
                      ? std::make_shared<SynthVoice>(graph, sampleRate_, opts.trigger, opts.loop, true)
-                     : std::make_shared<SynthVoice>(graph, sampleRate_, opts.trigger);
+                     : std::make_shared<SynthVoice>(graph, sampleRate_, opts.trigger, opts.persistent);
 
     uint64_t startSample = 0;
     const double s = opts.when * static_cast<double>(sampleRate_);
@@ -55,6 +55,33 @@ void Engine::releaseSynth(int instanceId)
     if (ClipPlayback* pb = findPlayback(instanceId)) {
         if (pb->synth) pb->synth->release();
     }
+}
+
+bool Engine::exciteSynth(int instanceId, const SynthExcitation& ev)
+{
+    if (ClipPlayback* pb = findPlayback(instanceId)) {
+        if (pb->synth) return pb->synth->pushExcitation(ev);
+    }
+    return false;
+}
+
+bool Engine::seedSynthEnergy(int instanceId, uint8_t channel, float energy)
+{
+    if (ClipPlayback* pb = findPlayback(instanceId)) {
+        if (pb->synth) return pb->synth->seedEnergy(channel, energy);
+    }
+    return false;
+}
+
+bool Engine::reconfigureSynth(int instanceId, const SynthTrigger& trigger)
+{
+    if (ClipPlayback* pb = findPlayback(instanceId)) {
+        if (pb->synth) {
+            pb->synth->reconfigure(trigger);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace broaudio

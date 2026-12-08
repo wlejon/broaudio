@@ -112,4 +112,22 @@ void Engine::setPlaybackSpatialPropagationDelay(int instanceId, bool enabled)
     pb->propagationDelay.store(enabled, std::memory_order_release);
 }
 
+void Engine::setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTap* taps, int count)
+{
+    std::lock_guard<std::mutex> lock(mediaWriteMutex_);
+    ClipPlayback* pb = findPlayback(instanceId);
+    if (!pb) return;
+    const int clamped = (taps && count > 0) ? std::min(count, kMaxEarlyReflections) : 0;
+    if (clamped > 0) {
+        AudioClip* clip = findClip(pb->clipId);
+        ensureDelayBuffer(*pb, clip ? clip->channels : 1);
+        pb->propagationDelay.store(true, std::memory_order_release);
+    }
+    const uint32_t s = pb->reflectionSeq.load(std::memory_order_relaxed);
+    pb->reflectionSeq.store(s + 1u, std::memory_order_release);
+    pb->reflectionCount = clamped;
+    for (int i = 0; i < clamped; ++i) pb->reflections[i] = taps[i];
+    pb->reflectionSeq.store(s + 2u, std::memory_order_release);
+}
+
 } // namespace broaudio

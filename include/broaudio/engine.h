@@ -37,6 +37,18 @@ public:
     // treat that as a lower bound (the Web Audio outputLatency contract is
     // the same "estimate" language). 0.0 in headless mode (no device).
     double outputLatencySeconds() const;
+    // Internal master limiter lookahead delay (seconds; 0 when limiter disabled).
+    double limiterLookaheadSeconds() const;
+    int limiterLookaheadFrames() const;
+    // User-configured AV-sync output latency offset (e.g., virtual audio cables / Bluetooth).
+    void setOutputLatencyOffsetSeconds(double seconds);
+    double outputLatencyOffsetSeconds() const {
+        return outputLatencyOffsetSec_.load(std::memory_order_relaxed);
+    }
+    // End-to-end playout latency: device + limiter lookahead + user offset.
+    double totalPlayoutLatencySeconds() const;
+    // Torn-free correlation between samplesGenerated_ and steady_clock ms.
+    PlayoutClockSnapshot playoutClockSnapshot() const;
     // The same for the mic stream; 0.0 when the mic is not capturing.
     double inputLatencySeconds() const;
 
@@ -280,6 +292,8 @@ public:
     void setLimiterEnabled(bool enabled);
     void setLimiterThreshold(float thresholdDb);
     void setLimiterRelease(float releaseMs);
+    LimiterStats limiterStats() const;
+    void resetLimiterStats();
 
     // --- Filters (master bus shortcuts) ---
 
@@ -406,47 +420,22 @@ public:
     // join on the audio thread without main-thread setTimeout jitter or drift.
     int playClipAt(int clipId, double when, float gain = 1.0f, bool loop = false);
 
-    // Everything a Web Audio AudioBufferSourceNode.start(when, offset,
-    // duration) needs, applied before the playback is published so the first
-    // mixed frame already honours it (no seek racing the audio thread).
-    // Frame values are clip frames. Returns the playback id, or -1 for an
-    // unknown clip or a streaming clip.
-    struct ClipPlayOptions {
-        float  gain = 1.0f;
-        bool   loop = false;
-        float  rate = 1.0f;           // clamped like setPlaybackRate
-        double when = 0.0;            // engine seconds; <= now plays immediately
-        double offsetFrames = 0.0;    // start position; clamped to [0, clip length]
-        int    loopStartFrame = 0;    // loop window (see ClipPlayback::loopStart)
-        int    loopEndFrame = 0;
-        double durationFrames = -1.0; // content to play before ending; < 0 = no limit
-    };
+    using ClipPlayOptions = EngineClipPlayOptions;
     int playClip(int clipId, const ClipPlayOptions& opts);
 
-    // A playback whose source is a synthesis graph (synth/synth_graph.h)
-    // instead of a clip: mono, one trigger (seed, overrides) per call, and
-    // every setPlayback* control applies as for a clip (gain, pan, bus,
-    // send, spatial, stop). Doppler comes only from propagation delay; rate,
-    // region, loop and seek do not apply. The voice is built (its memory
-    // allocated) here; it finishes by itself (synth/synth_graph.h). With
-    // `loop` enabled the voice is a looping one: its loop and release tail
-    // are rendered here, on the calling thread, and it plays the loop until
-    // releaseSynth (then its release) or a stop. Returns the playback id, or
-    // -1 without a graph.
-    struct SynthPlayOptions {
-        SynthTrigger trigger;
-        float gain = 1.0f;
-        double when = 0.0;            // engine seconds; <= now plays immediately
-        float pan = 0.0f;
-        int busId = 0;
-        bool spatial = false;         // set before the first block: spatialized at `position`
-        float position[3] = {0.0f, 0.0f, 0.0f};
-        SynthLoopOptions loop;
-    };
+    using SynthPlayOptions = EngineSynthPlayOptions;
     int playSynth(std::shared_ptr<const SynthGraph> graph, const SynthPlayOptions& opts);
     // Note-off: the voice's holding envelopes move on to their release (a
     // looping voice crossfades into its release tail).
     void releaseSynth(int instanceId);
+    // Queue a sample-timed excitation onto a live synth playback (lock-free).
+    bool exciteSynth(int instanceId, const SynthExcitation& ev);
+    // Inject mid-ring excitation energy onto a persistent synth playback.
+    bool seedSynthEnergy(int instanceId, uint8_t channel, float energy);
+    // Hot-update per-layer parameters on a persistent synth playback without resetting state.
+    bool reconfigureSynth(int instanceId, const SynthTrigger& trigger);
+    // Per-shape measured CPU cost across all interned synth layer shapes.
+    std::vector<SynthShapeCost> synthShapeStats() const { return synthShapeCosts(); }
 
     // Move a playback's loop window while it plays (Web Audio lets loopStart /
     // loopEnd change mid-playback). Frames relative to the region start; an
@@ -682,6 +671,7 @@ public:
     void setSpatialMaxPropagationDelay(float seconds);
     float spatialMaxPropagationDelay() const { return maxPropagationDelay_.load(std::memory_order_relaxed); }
     void setPlaybackSpatialPropagationDelay(int instanceId, bool enabled);
+    void setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTap* taps, int count);
 
     // Compiled voice chains (spatial/voice_jit.h). Each playback's per-voice
     // chain runs through a brass kernel shared by every voice of its shape
@@ -892,6 +882,11 @@ private:
     int sampleRate_ = 44100;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> micCapturing_{false};
+    std::atomic<double> outputLatencyOffsetSec_{0.0};
+    // Seq-lock playout clock snapshot published after each rendered chunk.
+    mutable std::atomic<uint32_t> clockSeq_{0};
+    PlayoutClockSnapshot clockSnap_{};
+    void publishPlayoutClock(bool realtime) noexcept;
 
     AnalysisBuffer outputBuffer_{16384};
     AnalysisBuffer micBuffer_{16384};
@@ -899,29 +894,7 @@ private:
     // SPSC publication; no lock is required between the recording callback
     // (writer) and the analysis readers on the main thread.
 
-    // Multi-consumer mic-tap registry. Each tap owns its own StreamResampler
-    // (when resampling) + Agc + chunk-buffer state. The audio thread loads a
-    // wait-free snapshot of the list and dispatches to each tap in order.
-    struct MicTap {
-        MicTapId         id          = kInvalidMicTapId;
-        MicTapConfig     cfg{};
-        MicTapCallback   callback;
-        StreamResampler* resampler   = nullptr;   // owned; nullptr when targetRate==0 or matches engine rate
-        int              effectiveRate = 0;       // rate samples arrive at the callback
-        Agc              agc{};
-        std::vector<float> chunkBuf;              // accumulator when cfg.chunkFrames > 0
-        std::vector<float> scratch;               // resample / per-call temp
-        // Stats — audio-thread writer, main-thread reader; relaxed is fine
-        // because the read is purely diagnostic.
-        std::atomic<std::uint64_t> framesDelivered{0};
-        std::atomic<std::uint64_t> samplesDelivered{0};
-        std::atomic<int>           rollingPeakX10000{0};
-
-        MicTap() = default;
-        ~MicTap();
-        MicTap(const MicTap&) = delete;
-        MicTap& operator=(const MicTap&) = delete;
-    };
+    using MicTap = EngineMicTap;
     using MicTapList = std::vector<std::shared_ptr<MicTap>>;
     AtomicSharedPtr<const MicTapList> micTaps_{rcu_, std::make_shared<const MicTapList>()};
     // Single-writer-per-slot — callers must serialise addMicTap / removeMicTap
@@ -952,11 +925,7 @@ private:
     std::atomic<float> micMonitorGain_{0.5f};
     std::atomic<int> micBusId_{-1};  // -1 = direct-to-output (legacy), >= 0 = route through bus
 
-    struct RecordTap {
-        int channels = 1;
-        uint64_t frames = 0;
-        std::vector<float> ring;
-    };
+    using RecordTap = EngineRecordTap;
     void tapRecord(const float* stereo, int numFrames);
     AtomicSharedPtr<RecordTap> recordTap_{rcu_};
     std::atomic<uint64_t> recordWritePos_{0};
@@ -966,12 +935,7 @@ private:
     int recordOutputChannels_ = 1;
 
     // Sample-accurate scheduled events (main thread writes, audio thread reads)
-    struct ScheduledEvent {
-        enum class Type : uint8_t { NoteOn, NoteOff };
-        Type type;
-        int voiceId;
-        double when; // engine time in seconds
-    };
+    using ScheduledEvent = EngineScheduledEvent;
     static constexpr int EVENT_RING_SIZE = 4096;
     ScheduledEvent eventRing_[EVENT_RING_SIZE];
     alignas(64) std::atomic<uint32_t> eventWrite_{0};

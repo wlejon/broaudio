@@ -13,6 +13,7 @@
 #include "synth_voice_data.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -74,6 +75,65 @@ inline float wordF(const uint32_t* w, int i)
 }
 
 inline void setWordF(uint32_t* w, int i, float f) { std::memcpy(&w[i], &f, sizeof f); }
+
+// Static zero buffer used for unused Excite channels so kernels never branch on null.
+alignas(64) const float kZeroExcite[SynthVoiceData::kExciteChunk] = {};
+
+void computeLayerConstants(const LayerData& L, const std::vector<float>& vals, int sampleRate,
+                           std::vector<float>& outK)
+{
+    const LayerPlan& plan = L.shape->plan;
+    const double fs = static_cast<double>(sampleRate > 0 ? sampleRate : 48000);
+    outK.assign(plan.kCount, 0.0f);
+    outK[LayerPlan::kInvFs] = static_cast<float>(1.0 / fs);
+    outK[LayerPlan::kGain] = L.gain >= 0 ? vals[L.gain] : 1.0f;
+    for (const auto& [kIdx, param] : L.feeds) outK[kIdx] = vals[param];
+
+    for (const ResDef& r : L.res) {
+        const NodePlan& nd = plan.nodes[r.node];
+        for (size_t m = 0; m < r.modes.size(); ++m) {
+            const ModeDef& md = r.modes[m];
+            const double f = static_cast<double>(vals[r.freq]) * vals[md.ratio];
+            double b = 0, a1 = 0, a2 = 0;
+            if (f > 0.0 && f < 0.49 * fs) {
+                const double w = 2.0 * 3.14159265358979323846 * f / fs;
+                const double decaySec = std::max(1e-4, static_cast<double>(vals[md.decay]));
+                const double rr = std::exp(-6.907755278982137 / (decaySec * fs));
+                b = vals[md.gain] * std::sin(w);
+                a1 = 2.0 * rr * std::cos(w);
+                a2 = -rr * rr;
+            }
+            const int c = nd.kBase + 3 * static_cast<int>(m);
+            outK[c] = static_cast<float>(b);
+            outK[c + 1] = static_cast<float>(a1);
+            outK[c + 2] = static_cast<float>(a2);
+        }
+    }
+    for (const CombDef& c : L.combs) {
+        const NodePlan& nd = plan.nodes[c.node];
+        const double combFreq = std::max(1.0, static_cast<double>(vals[c.freq]));
+        const double D = std::clamp(fs / combFreq, 2.0, 262144.0);
+        const int di = static_cast<int>(std::floor(D));
+        outK[nd.kBase] = static_cast<float>(D - di);
+        outK[nd.kBase + 1] = vals[c.feedback];
+        outK[nd.kBase + 2] = 1.0f - vals[c.damp];
+    }
+    for (const ImpDef& d : L.impulses) {
+        const NodePlan& nd = plan.nodes[d.node];
+        const double len = std::max(1.0, static_cast<double>(vals[d.length]) * fs);
+        outK[nd.kBase + 2] = static_cast<float>(1.0 / len);
+        outK[nd.kBase + 3] = static_cast<float>(std::exp(-6.907755278982137 / len));
+    }
+    for (const ExciteDef& ex : L.excites) {
+        const NodePlan& nd = plan.nodes[ex.node];
+        const double decSec = static_cast<double>(vals[ex.decay]);
+        const double attSec = static_cast<double>(vals[ex.attack]);
+        const double decayMul = decSec > 1e-6 ? std::exp(-6.907755278982137 / (decSec * fs)) : 0.0;
+        const double attackCoeff = attSec > 1e-6 ? (1.0 - std::exp(-6.907755278982137 / (attSec * fs))) : 1.0;
+        outK[nd.kBase] = static_cast<float>(decayMul);
+        outK[nd.kBase + 1] = static_cast<float>(attackCoeff);
+    }
+}
 
 } // namespace
 
@@ -173,12 +233,14 @@ void SynthVoiceData::advance(SynthLayerRun& lr, SynthEnvRun& e, int64_t lt)
     }
 }
 
-bool SynthVoiceData::runLayer(SynthLayerRun& lr, float* out, int n, bool compiled)
+bool SynthVoiceData::runLayer(SynthLayerRun& lr, float* out, int n, bool compiled,
+                              const float* const* exPtrs, int64_t chunkPos)
 {
+    const int64_t basePos = chunkPos >= 0 ? chunkPos : pos;
     int p = 0;
     if (!lr.started) {
-        if (lr.offset >= pos + n) return true;
-        p = static_cast<int>(std::max<int64_t>(0, lr.offset - pos));
+        if (lr.offset >= basePos + n) return true;
+        p = static_cast<int>(std::max<int64_t>(0, lr.offset - basePos));
         lr.started = true;
     }
     bool allCompiled = true;
@@ -189,7 +251,7 @@ bool SynthVoiceData::runLayer(SynthLayerRun& lr, float* out, int n, bool compile
     a.bufs = lr.bufs.data();
     while (p < n) {
         const int64_t lt = lr.time;
-        int64_t sub = n - p;
+        int64_t sub = std::min<int64_t>(n - p, kExciteChunk);
         for (SynthEnvRun& e : lr.envs) {
             advance(lr, e, lt);
             if (!e.done && !e.holding) sub = std::min(sub, e.remaining);
@@ -197,7 +259,13 @@ bool SynthVoiceData::runLayer(SynthLayerRun& lr, float* out, int n, bool compile
         }
         const int m = static_cast<int>(sub);
         a.out = out + p;
+        for (int c = 0; c < kSynthExciteChannels; ++c) {
+            a.ex[c] = (exPtrs && exPtrs[c]) ? (exPtrs[c] + p) : kZeroExcite;
+        }
         SynthKernelFn fn = compiled ? lr.shape->kernel() : nullptr;
+        const uint64_t bc = lr.shape->blockCount.fetch_add(1, std::memory_order_relaxed);
+        const bool measure = (bc & 15u) == 0 && m >= 16;
+        const auto t0 = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (fn) {
             fn(&a, lr.words.data(), m);
         } else {
@@ -206,6 +274,11 @@ bool SynthVoiceData::runLayer(SynthLayerRun& lr, float* out, int n, bool compile
                 allCompiled = false;
             }
             runLayerInterpreted(plan, a, lr.words.data(), m);
+        }
+        if (measure) {
+            const auto ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            lr.shape->recordBlockNs(ns, m);
         }
         for (SynthEnvRun& e : lr.envs)
             if (!e.done && !e.holding) e.remaining -= m;
@@ -387,31 +460,9 @@ void SynthVoiceData::init(const SynthGraphData& g, int sampleRate, const SynthTr
         lr.k.assign(plan.kCount, 0.0f);
         lr.ki.assign(std::max(1, plan.kiCount), 0);
         lr.words.assign(std::max(1, plan.words), 0u);
-        lr.k[LayerPlan::kInvFs] = static_cast<float>(1.0 / fs);
-        lr.k[LayerPlan::kGain] = L.gain >= 0 ? v.values[L.gain] : 1.0f;
+        computeLayerConstants(L, v.values, v.fs, lr.k);
         lr.offset = L.offset >= 0 ? v.frames(L.offset) : 0;
-        for (const auto& [kIdx, param] : L.feeds) lr.k[kIdx] = v.values[param];
 
-        for (const ResDef& r : L.res) {
-            const NodePlan& nd = plan.nodes[r.node];
-            for (size_t m = 0; m < r.modes.size(); ++m) {
-                const ModeDef& md = r.modes[m];
-                const double f = static_cast<double>(v.values[r.freq]) * v.values[md.ratio];
-                double b = 0, a1 = 0, a2 = 0;
-                if (f > 0.0 && f < 0.49 * fs) {
-                    const double w = 2.0 * 3.14159265358979323846 * f / fs;
-                    const double decaySec = std::max(1e-4, static_cast<double>(v.values[md.decay]));
-                    const double rr = std::exp(-6.907755278982137 / (decaySec * fs));
-                    b = v.values[md.gain] * std::sin(w);   // an impulse rings at amplitude `gain`
-                    a1 = 2.0 * rr * std::cos(w);
-                    a2 = -rr * rr;
-                }
-                const int c = nd.kBase + 3 * static_cast<int>(m);
-                lr.k[c] = static_cast<float>(b);
-                lr.k[c + 1] = static_cast<float>(a1);
-                lr.k[c + 2] = static_cast<float>(a2);
-            }
-        }
         lr.bufMem.resize(plan.bufCount);
         lr.bufs.assign(std::max(1, plan.bufCount), nullptr);
         for (const CombDef& c : L.combs) {
@@ -425,16 +476,10 @@ void SynthVoiceData::init(const SynthGraphData& g, int sampleRate, const SynthTr
             lr.bufs[nd.buf] = lr.bufMem[nd.buf].data();
             lr.ki[nd.kiBase] = di;
             lr.ki[nd.kiBase + 1] = cap - 1;
-            lr.k[nd.kBase] = static_cast<float>(D - di);
-            lr.k[nd.kBase + 1] = v.values[c.feedback];
-            lr.k[nd.kBase + 2] = 1.0f - v.values[c.damp];
         }
         for (size_t q = 0; q < L.impulses.size(); ++q) {
             const ImpDef& d = L.impulses[q];
             const NodePlan& nd = plan.nodes[d.node];
-            const double len = std::max(1.0, static_cast<double>(v.values[d.length]) * fs);   // frames
-            lr.k[nd.kBase + 2] = static_cast<float>(1.0 / len);
-            lr.k[nd.kBase + 3] = static_cast<float>(std::exp(-6.907755278982137 / len));
             const uint32_t s = mix32(t.seed ^ mix32(0xA511E9B3u + static_cast<uint32_t>(li) * 977u +
                                                     static_cast<uint32_t>(q) * 131u));
             lr.words[nd.sBase] = s | 1u;
@@ -487,22 +532,224 @@ void SynthVoiceData::releaseAll()
 
 std::unique_ptr<SynthVoiceData> SynthVoiceData::clone() const
 {
-    auto c = std::make_unique<SynthVoiceData>(*this);
+    auto c = std::make_unique<SynthVoiceData>();
+    c->fs = fs;
+    c->values = values;
+    c->layers = layers;
+    c->pos = pos;
+    c->end = end;
+    c->duration = duration;
+    c->done = done;
+    c->endless = endless;
+    c->persistent = persistent;
+    c->ampPending = ampPending;
+    c->ampDone = ampDone;
+    c->ampDoneAt = ampDoneAt;
+    c->winPeak = winPeak;
+    c->winFill = winFill;
+    for (int i = 0; i < kSynthExciteChannels; ++i) c->continuousLevel[i] = continuousLevel[i];
     for (SynthLayerRun& lr : c->layers)
         for (size_t b = 0; b < lr.bufMem.size(); ++b)
             if (!lr.bufMem[b].empty()) lr.bufs[b] = lr.bufMem[b].data();
     return c;
 }
 
+bool SynthVoiceData::pushExcitation(const SynthExcitation& ev) noexcept
+{
+    const uint32_t h = exciteHead.load(std::memory_order_relaxed);
+    const uint32_t next = (h + 1u) & kExciteRingMask;
+    if (next == exciteTail.load(std::memory_order_acquire)) return false;
+    exciteRing[h] = ev;
+    exciteHead.store(next, std::memory_order_release);
+    return true;
+}
+
+void SynthVoiceData::publishReconfigure(const SynthGraphData& g, const SynthTrigger& t)
+{
+    SynthVoiceData tmp;
+    tmp.resolve(g, fs, t, 0);
+    // Begin odd seq (writer active).
+    const uint32_t s = reconfigSeq.load(std::memory_order_relaxed);
+    reconfigSeq.store(s + 1u, std::memory_order_release);
+    if (reconfigLayerK.size() != g.layers.size()) reconfigLayerK.resize(g.layers.size());
+    for (size_t li = 0; li < g.layers.size(); ++li) {
+        computeLayerConstants(g.layers[li], tmp.values, fs, reconfigLayerK[li]);
+    }
+    // End even seq (publish).
+    reconfigSeq.store(s + 2u, std::memory_order_release);
+}
+
+void SynthVoiceData::pollReconfigure()
+{
+    const uint32_t s1 = reconfigSeq.load(std::memory_order_acquire);
+    if (s1 == reconfigAppliedSeq || (s1 & 1u) != 0) return;
+    if (reconfigLayerK.size() != layers.size()) return;
+    // Copy into scratch first, then validate seq didn't change mid-read.
+    for (size_t li = 0; li < layers.size(); ++li) {
+        if (reconfigLayerK[li].size() != layers[li].k.size()) return;
+    }
+    bool ok = true;
+    for (size_t li = 0; li < layers.size(); ++li) {
+        const size_t sz = layers[li].k.size();
+        if (reconfigStagingK.size() < sz) reconfigStagingK.resize(sz);
+        std::memcpy(reconfigStagingK.data(), reconfigLayerK[li].data(), sz * sizeof(float));
+        if (reconfigSeq.load(std::memory_order_acquire) != s1) { ok = false; break; }
+        // Preserve active Env segment (m, c) constants; update everything else.
+        for (const SynthEnvRun& e : layers[li].envs) {
+            reconfigStagingK[e.kBase] = layers[li].k[e.kBase];
+            reconfigStagingK[e.kBase + 1] = layers[li].k[e.kBase + 1];
+        }
+        std::memcpy(layers[li].k.data(), reconfigStagingK.data(), sz * sizeof(float));
+    }
+    if (ok) {
+        reconfigAppliedSeq = s1;
+        idleSilent.store(false, std::memory_order_relaxed);
+        quietBlocks = 0;
+    }
+}
+
 bool SynthVoiceData::render(float* out, int n, bool compiled)
+{
+    return renderAt(out, n, static_cast<uint64_t>(pos), compiled);
+}
+
+bool SynthVoiceData::renderAt(float* out, int n, uint64_t blockStartSample, bool compiled)
 {
     if (n <= 0) return true;
     std::fill(out, out + n, 0.0f);
     SynthVoiceData& v = *this;
     if (v.done) return true;
+    v.pollReconfigure();
+
+    // Check if persistent voice is idle-sleeping and nothing wakes it in this block.
+    bool anyContinuous = false;
+    for (int c = 0; c < kSynthExciteChannels; ++c) {
+        if (std::fabs(v.continuousLevel[c]) > 1e-6f) { anyContinuous = true; break; }
+    }
+    const uint32_t qHead = v.exciteHead.load(std::memory_order_acquire);
+    uint32_t qTail = v.exciteTail.load(std::memory_order_relaxed);
+    bool hasDueEvent = false;
+    if (qTail != qHead) {
+        const uint64_t blockEnd = blockStartSample + static_cast<uint64_t>(n);
+        uint32_t scan = qTail;
+        while (scan != qHead) {
+            const SynthExcitation& ev = v.exciteRing[scan];
+            if (ev.engineSample == 0 || ev.engineSample < blockEnd) {
+                hasDueEvent = true;
+                break;
+            }
+            scan = (scan + 1u) & kExciteRingMask;
+        }
+    }
+    if (v.persistent && v.idleSilent.load(std::memory_order_relaxed) && !anyContinuous && !hasDueEvent) {
+        v.pos += n;
+        return true;
+    }
+
     FpModeGuard fpMode;
     bool allCompiled = true;
-    for (SynthLayerRun& lr : v.layers) allCompiled = v.runLayer(lr, out, n, compiled) && allCompiled;
+    int offset = 0;
+    while (offset < n) {
+        const int chunk = std::min(n - offset, kExciteChunk);
+        const uint64_t cStart = blockStartSample + static_cast<uint64_t>(offset);
+        const uint64_t cEnd = cStart + static_cast<uint64_t>(chunk);
+
+        // Prefill excitation scratch channels with current continuous levels.
+        bool chActive[kSynthExciteChannels] = {};
+        for (int c = 0; c < kSynthExciteChannels; ++c) {
+            const float lvl = v.continuousLevel[c];
+            if (lvl != 0.0f) {
+                std::fill(v.exScratch[c], v.exScratch[c] + chunk, lvl);
+                chActive[c] = true;
+            }
+        }
+
+        // Drain due SPSC excitation events into this chunk.
+        const uint32_t head = v.exciteHead.load(std::memory_order_acquire);
+        uint32_t tail = v.exciteTail.load(std::memory_order_relaxed);
+        // Events may arrive slightly out of timestamp order if multiple sources excite;
+        // consume contiguous prefix that is due in [0, cEnd), leaving future events queued.
+        while (tail != head) {
+            const SynthExcitation& ev = v.exciteRing[tail];
+            if (ev.engineSample >= cEnd) break;
+            tail = (tail + 1u) & kExciteRingMask;
+            const uint8_t ch = ev.channel < kSynthExciteChannels ? ev.channel : 0;
+            const int localIdx = ev.engineSample > cStart
+                                     ? static_cast<int>(ev.engineSample - cStart)
+                                     : 0;
+            if (ev.mode == SynthExciteMode::Impulse) {
+                if (!chActive[ch]) {
+                    std::fill(v.exScratch[ch], v.exScratch[ch] + chunk, v.continuousLevel[ch]);
+                    chActive[ch] = true;
+                }
+                v.exScratch[ch][localIdx] += ev.amplitude;
+                if (std::fabs(ev.amplitude) > 1e-6f) {
+                    v.idleSilent.store(false, std::memory_order_relaxed);
+                    v.quietBlocks = 0;
+                }
+            } else if (ev.mode == SynthExciteMode::Continuous) {
+                if (!chActive[ch]) {
+                    std::fill(v.exScratch[ch], v.exScratch[ch] + chunk, v.continuousLevel[ch]);
+                    chActive[ch] = true;
+                }
+                v.continuousLevel[ch] = ev.amplitude;
+                std::fill(v.exScratch[ch] + localIdx, v.exScratch[ch] + chunk, ev.amplitude);
+                if (std::fabs(ev.amplitude) > 1e-6f) {
+                    v.idleSilent.store(false, std::memory_order_relaxed);
+                    v.quietBlocks = 0;
+                }
+            } else if (ev.mode == SynthExciteMode::Seed) {
+                if (std::fabs(ev.amplitude) > 1e-6f) {
+                    for (SynthLayerRun& lr : v.layers) {
+                        if (!lr.L) continue;
+                        const LayerPlan& plan = lr.shape->plan;
+                        for (const ExciteDef& ex : lr.L->excites) {
+                            if (ex.channel == ch) {
+                                const NodePlan& nd = plan.nodes[ex.node];
+                                setWordF(lr.words.data(), nd.sBase, wordF(lr.words.data(), nd.sBase) + ev.amplitude);
+                                setWordF(lr.words.data(), nd.sBase + 1,
+                                         wordF(lr.words.data(), nd.sBase + 1) + ev.amplitude);
+                            }
+                        }
+                    }
+                    if (!chActive[ch]) {
+                        std::fill(v.exScratch[ch], v.exScratch[ch] + chunk, v.continuousLevel[ch]);
+                        chActive[ch] = true;
+                    }
+                    v.exScratch[ch][localIdx] += ev.amplitude;
+                    v.idleSilent.store(false, std::memory_order_relaxed);
+                    v.quietBlocks = 0;
+                }
+            }
+        }
+        v.exciteTail.store(tail, std::memory_order_release);
+
+        const float* exPtrs[kSynthExciteChannels];
+        for (int c = 0; c < kSynthExciteChannels; ++c) {
+            exPtrs[c] = chActive[c] ? v.exScratch[c] : kZeroExcite;
+        }
+        for (SynthLayerRun& lr : v.layers) {
+            allCompiled = v.runLayer(lr, out + offset, chunk, compiled, exPtrs, v.pos + offset) && allCompiled;
+        }
+        offset += chunk;
+    }
+
+    if (v.persistent) {
+        float peak = 0.0f;
+        for (int i = 0; i < n; ++i) peak = std::max(peak, std::fabs(out[i]));
+        bool contNow = false;
+        for (int c = 0; c < kSynthExciteChannels; ++c) {
+            if (std::fabs(v.continuousLevel[c]) > 1e-6f) { contNow = true; break; }
+        }
+        if (peak < kTailFloor && !contNow) {
+            if (++v.quietBlocks >= 4) v.idleSilent.store(true, std::memory_order_relaxed);
+        } else {
+            v.quietBlocks = 0;
+            v.idleSilent.store(false, std::memory_order_relaxed);
+        }
+        v.pos += n;
+        return allCompiled;
+    }
     if (v.endless) {
         v.pos += n;
         return allCompiled;
@@ -542,9 +789,12 @@ bool SynthVoiceData::render(float* out, int n, bool compiled)
 
 // --- SynthVoice ---------------------------------------------------------------
 
-SynthVoice::SynthVoice(std::shared_ptr<const SynthGraph> graph, int sampleRate, const SynthTrigger& t)
+SynthVoice::SynthVoice(std::shared_ptr<const SynthGraph> graph, int sampleRate, const SynthTrigger& t,
+                       bool persistent)
     : graph_(std::move(graph)), d_(std::make_unique<SynthVoiceData>())
 {
+    d_->persistent = persistent;
+    if (persistent && graph_->data().hasExcite) d_->idleSilent.store(true, std::memory_order_relaxed);
     d_->init(graph_->data(), sampleRate, t, 0);
 }
 
@@ -568,13 +818,41 @@ SynthVoice::~SynthVoice() = default;
 
 bool SynthVoice::render(float* out, int n, bool compiled)
 {
+    return renderAt(out, n, static_cast<uint64_t>(position()), compiled);
+}
+
+bool SynthVoice::renderAt(float* out, int n, uint64_t blockStartSample, bool compiled)
+{
     if (loop_) return renderLoop(out, n);
     if (n > 0 && !d_->done && releaseRequested_.exchange(false, std::memory_order_relaxed)) {
         FpModeGuard fpMode;
         d_->releaseAll();
     }
-    return d_->render(out, n, compiled);
+    return d_->renderAt(out, n, blockStartSample, compiled);
 }
+
+bool SynthVoice::pushExcitation(const SynthExcitation& ev) noexcept
+{
+    return d_ && d_->pushExcitation(ev);
+}
+
+bool SynthVoice::seedEnergy(uint8_t channel, float energy) noexcept
+{
+    SynthExcitation ev;
+    ev.engineSample = 0;
+    ev.channel = channel;
+    ev.mode = SynthExciteMode::Seed;
+    ev.amplitude = energy;
+    return pushExcitation(ev);
+}
+
+void SynthVoice::reconfigure(const SynthTrigger& trigger)
+{
+    if (d_ && graph_) d_->publishReconfigure(graph_->data(), trigger);
+}
+
+bool SynthVoice::persistent() const noexcept { return d_ && d_->persistent; }
+bool SynthVoice::idleSleeping() const noexcept { return d_ && d_->idleSilent.load(std::memory_order_relaxed); }
 
 bool SynthVoice::renderLoop(float* out, int n)
 {
@@ -633,89 +911,6 @@ const std::vector<float>& SynthVoice::releaseTail() const noexcept
 {
     static const std::vector<float> kEmpty;
     return loop_ ? loop_->tail : kEmpty;
-}
-
-// --- SynthGraph ---------------------------------------------------------------
-
-SynthGraph::SynthGraph(std::unique_ptr<SynthGraphData> d) : data_(std::move(d)) {}
-SynthGraph::~SynthGraph() = default;
-
-std::shared_ptr<const SynthGraph> SynthGraph::fromJson(std::string_view json)
-{
-    return std::shared_ptr<const SynthGraph>(new SynthGraph(parseSynthGraph(json)));
-}
-
-const std::vector<SynthParamInfo>& SynthGraph::params() const noexcept { return data_->params; }
-
-int SynthGraph::paramIndex(std::string_view name) const noexcept
-{
-    auto it = data_->paramIndex.find(std::string(name));
-    return it == data_->paramIndex.end() ? -1 : it->second;
-}
-
-std::vector<float> SynthGraph::values(const SynthTrigger& trigger, int sampleRate, const SynthLoopOptions& loop) const
-{
-    SynthVoiceData d;
-    const int fs = sampleRate > 0 ? sampleRate : 48000;
-    d.resolve(*data_, fs, trigger, loop.enabled() && loop.snap ? synthLoopFrames(loop, fs) : 0);
-    return std::move(d.values);
-}
-
-int SynthGraph::layerCount() const noexcept { return static_cast<int>(data_->layers.size()); }
-
-std::string SynthGraph::layerId(int layer) const
-{
-    return layer >= 0 && layer < layerCount() ? data_->layers[layer].id : std::string();
-}
-
-std::string SynthGraph::layerShapeKey(int layer) const
-{
-    return layer >= 0 && layer < layerCount() ? data_->layers[layer].shape->plan.key : std::string();
-}
-
-bool SynthGraph::compiled() const noexcept
-{
-    for (const LayerData& L : data_->layers)
-        if (!L.shape->kernel()) return false;
-    return true;
-}
-
-bool SynthGraph::precompile() const
-{
-    bool all = true;
-    for (const LayerData& L : data_->layers) all = compileSynthKernelSync(*L.shape) && all;
-    return all;
-}
-
-void SynthGraph::requestKernels() const
-{
-    for (const LayerData& L : data_->layers) requestSynthKernel(*L.shape);
-}
-
-// --- Offline --------------------------------------------------------------------
-
-std::vector<float> renderSynth(const std::shared_ptr<const SynthGraph>& graph, const SynthRenderOptions& o)
-{
-    std::vector<float> out;
-    if (!graph) return out;
-    const bool compiled = o.compiled && graph->precompile();
-    if (o.loop.enabled()) {
-        SynthVoice voice(graph, o.sampleRate, o.trigger, o.loop, compiled);
-        return voice.loopSamples();
-    }
-    SynthVoice voice(graph, o.sampleRate, o.trigger);
-    const int64_t maxFrames =
-        std::max<int64_t>(0, static_cast<int64_t>(std::llround(std::max(0.0, o.maxSeconds) * o.sampleRate)));
-    const int block = std::clamp(o.blockSize, 1, 1 << 16);
-    std::vector<float> tmp(block);
-    while (!voice.finished() && static_cast<int64_t>(out.size()) < maxFrames) {
-        const int n = static_cast<int>(std::min<int64_t>(block, maxFrames - static_cast<int64_t>(out.size())));
-        voice.render(tmp.data(), n, compiled);
-        out.insert(out.end(), tmp.begin(), tmp.begin() + n);
-    }
-    if (voice.finished() && voice.endSample() >= 0 && static_cast<int64_t>(out.size()) > voice.endSample())
-        out.resize(static_cast<size_t>(voice.endSample()));
-    return out;
 }
 
 } // namespace broaudio

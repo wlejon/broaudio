@@ -58,9 +58,12 @@ set(BROAUDIO_TESTS
     test_param_ramps
     test_partitioned_convolver
     test_spatial_chain_cost
+    test_playout_clock
     test_voice_jit
     test_voice_jit_cost
     test_synth_graph
+    test_synth_excite
+    test_synth_batch_jit
     test_synth_impulses
     test_synth_loop
     test_synth_engine

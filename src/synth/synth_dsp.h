@@ -370,6 +370,16 @@ typename O::F stepNode(const NodePlan& nd, int j, Cx& cx, const typename O::F* s
         }
         break;
     }
+    case SynthKind::Excite: {
+        F u = cx.ex(nd.variant);
+        F r = cx.f(s) * cx.k(nd.kBase) + u;
+        F e = cx.f(s + 1);
+        e = e + cx.k(nd.kBase + 1) * (r - e);
+        cx.f(s) = r;
+        cx.f(s + 1) = e;
+        y = e;
+        break;
+    }
     case SynthKind::Mul:
         y = slot<O>(nd.slots[0], cx, sig) * slot<O>(nd.slots[1], cx, sig);
         break;

@@ -64,6 +64,38 @@ struct SynthGraphData;   // src/synth/synth_plan.h
 struct SynthVoiceData;   // src/synth/synth_voice_data.h
 struct SynthLoopData;
 
+constexpr int kSynthExciteChannels = 4;   // 0=impact, 1=slide, 2=roll, 3=fracture
+
+enum class SynthExciteMode : uint8_t {
+    Impulse = 0,     // sample-timed Dirac impulse added to channel buffer
+    Continuous = 1,  // holds channel excitation level from engineSample onward
+    Seed = 2,        // injects mid-ring energy directly into excite state
+};
+
+// One sample-timed excitation queued lock-free onto a live SynthVoice.
+struct SynthExcitation {
+    uint64_t engineSample = 0;   // 0 or <= blockStart applies at sample 0 of next block
+    uint8_t channel = 0;         // 0..kSynthExciteChannels-1
+    SynthExciteMode mode = SynthExciteMode::Impulse;
+    float amplitude = 0.0f;
+};
+
+// One time-stamped excitation for offline renderSynth().
+struct SynthOfflineExcitation {
+    double time = 0.0;           // seconds from start of render
+    uint8_t channel = 0;
+    SynthExciteMode mode = SynthExciteMode::Impulse;
+    float amplitude = 0.0f;
+};
+
+// Measured CPU cost per interned layer shape (updated sparsely on the audio thread).
+struct SynthShapeCost {
+    std::string key;
+    double nsPer128Frames = 0.0;
+    uint64_t blocks = 0;
+    bool compiled = false;
+};
+
 // What makes one trigger of a graph: the seed of its jitter and noise, and
 // overrides of declared parameter values (applied before jitter).
 struct SynthTrigger {
@@ -170,7 +202,8 @@ private:
 // lock).
 class SynthVoice {
 public:
-    SynthVoice(std::shared_ptr<const SynthGraph> graph, int sampleRate, const SynthTrigger& trigger);
+    SynthVoice(std::shared_ptr<const SynthGraph> graph, int sampleRate, const SynthTrigger& trigger,
+               bool persistent = false);
     // A looping voice (`loop.enabled()`; otherwise the voice above). The loop
     // and its release tail are rendered here, on the calling thread, through
     // the published kernels when `compiled` (the samples are the same
@@ -188,6 +221,20 @@ public:
     // everything. Returns true when every layer that ran, ran compiled.
     // Once finished() the output is silence.
     bool render(float* out, int n, bool compiled);
+    // Same as render(), tagging frame 0 with absolute engine sample `blockStartSample`
+    // so queued SynthExcitation events fire at exact sample offsets within the block.
+    bool renderAt(float* out, int n, uint64_t blockStartSample, bool compiled);
+
+    // Queue a sample-timed excitation onto this voice (lock-free SPSC, control thread -> audio thread).
+    bool pushExcitation(const SynthExcitation& ev) noexcept;
+    // Inject mid-ring excitation energy onto `channel` (used when promoting a virtualized emitter).
+    bool seedEnergy(uint8_t channel, float energy) noexcept;
+    // Recompute per-layer float coefficients (k[]) on the calling thread and publish lock-free
+    // for the audio thread to pick up on the next block without resetting resonator/filter state.
+    void reconfigure(const SynthTrigger& trigger);
+
+    bool persistent() const noexcept;
+    bool idleSleeping() const noexcept;
 
     // Finished: the amplitude envelopes are done and the output has decayed
     // below -100 dBFS over a 256-sample window, or the graph's duration is
@@ -212,6 +259,12 @@ public:
     const std::vector<float>& releaseTail() const noexcept;
 
 private:
+    friend int renderSynthVoiceBatch(SynthVoice* const* voices,
+                                     float* const* outs,
+                                     bool* handled,
+                                     int count,
+                                     uint64_t blockStartSample,
+                                     int n);
     bool renderLoop(float* out, int n);
 
     std::shared_ptr<const SynthGraph> graph_;
@@ -227,7 +280,15 @@ struct SynthRenderOptions {
     bool compiled = true;       // compile the kernels (blocking, first time) and use them
     int blockSize = 1024;       // any size gives the same samples
     SynthLoopOptions loop;      // enabled: the result is one period of the loop
+    bool persistent = false;    // keep rendering until maxSeconds (for excitation-driven graphs)
+    std::vector<SynthOfflineExcitation> excitations;
 };
+
+// Snapshot of per-shape measured CPU cost across all interned SynthShapes.
+std::vector<SynthShapeCost> synthShapeCosts();
+
+// Total voice-blocks executed via the 8-wide SIMD SynthGraph batcher.
+uint64_t batchedSynthVoiceBlocks() noexcept;
 
 // Renders one trigger of `graph` offline: mono samples up to the voice's end
 // (or maxSeconds), or with `loop` one period of the loop. Deterministic, and

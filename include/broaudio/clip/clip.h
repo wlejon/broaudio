@@ -150,6 +150,11 @@ struct ClipPlayback {
     // once per block. Freed with the playback, which the RCU list outlives.
     std::atomic<PropagationDelayBuffer*> delayBuffer{nullptr};
 
+    // Seq-locked early reflection taps (control thread writes, audio thread reads).
+    std::atomic<uint32_t> reflectionSeq{0};
+    int reflectionCount = 0;
+    EarlyReflectionTap reflections[kMaxEarlyReflections] = {};
+
     // The per-voice chain's audio-thread state (air, delay, gain/pan ramps,
     // head filter) — see spatial/spatial_chain.h.
     VoiceChainState chain;

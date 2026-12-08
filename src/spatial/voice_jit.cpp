@@ -7,6 +7,7 @@
 #include "broaudio/synth/oscillator.h"
 #include "voice_jit_builder.h"
 #include "../synth/synth_plan.h"
+#include "../synth/synth_batch_jit.h"
 
 #include <algorithm>
 #include <bit>
@@ -216,6 +217,8 @@ void runVoiceChainJit(VoiceJitFn fn, const VoiceChainParams& p, VoiceChainState&
     a.headCoeffR = p.head.coeffR;
 
     fn(&a, &s, n);
+    if (p.reflectionCount > 0 && p.delayBuf)
+        chainReflections(p, s, n);
 }
 
 int runVoiceBatch(VoiceJitCache& cache, const VoiceJitJob* jobs, int count,
@@ -223,9 +226,38 @@ int runVoiceBatch(VoiceJitCache& cache, const VoiceJitJob* jobs, int count,
 {
     if (n <= 0 || count <= 0) return 0;
     count = std::min(count, kAirLanes);
-    // Synthesis sources first: every later stage reads their block.
+    // Synthesis sources first: batch 2..8 matching persistent voices through
+    // the 8-wide SIMD SynthShape kernel before falling back to scalar chainSource.
     bool sourceCompiled[kAirLanes];
+    bool batchHandled[kAirLanes] = {};
+    {
+        SynthVoice* bVoices[kAirLanes] = {};
+        float* bOuts[kAirLanes] = {};
+        bool bDone[kAirLanes] = {};
+        int bMap[kAirLanes] = {};
+        int nBatch = 0;
+        for (int j = 0; j < count; ++j) {
+            const VoiceChainParams& p = *jobs[j].p;
+            if ((p.stages & kStageSource) && p.source && p.sourceFrom == 0 && p.sourceTo == n) {
+                bVoices[nBatch] = p.source;
+                bOuts[nBatch] = jobs[j].ch[0];
+                bMap[nBatch] = j;
+                ++nBatch;
+            }
+        }
+        if (nBatch >= 2) {
+            renderSynthVoiceBatch(bVoices, bOuts, bDone, nBatch,
+                                  jobs[bMap[0]].p->sourceBlockStart, n);
+            for (int k = 0; k < nBatch; ++k) {
+                if (bDone[k]) {
+                    batchHandled[bMap[k]] = true;
+                    sourceCompiled[bMap[k]] = true;
+                }
+            }
+        }
+    }
     for (int j = 0; j < count; ++j) {
+        if (batchHandled[j]) continue;
         const VoiceChainParams& p = *jobs[j].p;
         sourceCompiled[j] = !(p.stages & kStageSource) || chainSource(p, jobs[j].ch[0], n, true);
     }

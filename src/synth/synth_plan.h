@@ -37,7 +37,7 @@ class Function;
 namespace broaudio {
 
 enum class SynthKind : uint8_t {
-    Osc, Fm, Noise, Filter, Env, Shaper, Resonator, Comb, Mul, Mix, Impulses,
+    Osc, Fm, Noise, Filter, Env, Shaper, Resonator, Comb, Mul, Mix, Impulses, Excite,
 };
 
 enum class OscWave : uint8_t { Sine, Saw, Square, Triangle };
@@ -101,6 +101,7 @@ struct LayerPlan {
     int bufCount = 0;
     int words = 0;
     std::vector<uint8_t> wordIsInt;
+    uint8_t exciteMask = 0;       // bit c set when any Excite node reads channel c
     std::string key;
 
     static constexpr int kInvFs = 0;
@@ -114,20 +115,37 @@ struct SynthKernelArgs {
     const float* k = nullptr;
     const int32_t* ki = nullptr;
     float* const* bufs = nullptr;
+    const float* ex[kSynthExciteChannels] = {nullptr, nullptr, nullptr, nullptr};
 };
 
+struct SynthBatchArgs;
 using SynthKernelFn = void (*)(const SynthKernelArgs* args, uint32_t* words, int32_t n);
+using SynthBatchKernelFn = void (*)(const SynthBatchArgs* args, uint32_t* words, int32_t n);
 
 // One interned layer shape: the plan and, once compiled, its kernel. Lives
 // for the process (the registry is never freed), shared by every graph.
 struct SynthShape {
     LayerPlan plan;
     mutable std::atomic<void*> entry{nullptr};
+    mutable std::atomic<void*> batchEntry{nullptr};
     mutable std::atomic<bool> wanted{false};
     mutable std::atomic<bool> failed{false};
+    mutable std::atomic<bool> batchFailed{false};
+    mutable std::atomic<uint64_t> nsPer128Ema{0};
+    mutable std::atomic<uint64_t> blockCount{0};
 
     SynthKernelFn kernel() const noexcept {
         return reinterpret_cast<SynthKernelFn>(entry.load(std::memory_order_acquire));
+    }
+    SynthBatchKernelFn batchKernel() const noexcept {
+        return reinterpret_cast<SynthBatchKernelFn>(batchEntry.load(std::memory_order_acquire));
+    }
+    void recordBlockNs(uint64_t ns, int frames) const noexcept {
+        if (frames <= 0) return;
+        const uint64_t norm = (ns * 128ull) / static_cast<uint64_t>(frames);
+        const uint64_t prev = nsPer128Ema.load(std::memory_order_relaxed);
+        const uint64_t next = prev == 0 ? norm : (prev * 7ull + norm) / 8ull;
+        nsPer128Ema.store(next, std::memory_order_relaxed);
     }
 };
 
@@ -184,6 +202,13 @@ struct ImpDef {
     int length = -1;     // param: grain length (seconds)
 };
 
+struct ExciteDef {
+    int node = 0;
+    int attack = -1;     // param: smoothing attack time (seconds; 0 = instant)
+    int decay = -1;      // param: decay time to -60 dB (seconds; 0 = raw sample)
+    uint8_t channel = 0; // 0..kSynthExciteChannels-1
+};
+
 struct LayerData {
     std::string id;
     const SynthShape* shape = nullptr;
@@ -193,6 +218,7 @@ struct LayerData {
     std::vector<ResDef> res;
     std::vector<CombDef> combs;
     std::vector<ImpDef> impulses;
+    std::vector<ExciteDef> excites;
     std::vector<int> rngWords;                // noise generators' rng state words
 };
 
@@ -202,6 +228,7 @@ struct SynthGraphData {
     std::vector<LayerData> layers;
     int duration = -1;                        // param, or -1
     int ampEnvs = 0;
+    bool hasExcite = false;
 };
 
 // Parse + validate + plan (synth_parse.cpp). Throws SynthGraphError.

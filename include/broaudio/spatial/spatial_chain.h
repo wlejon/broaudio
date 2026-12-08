@@ -49,6 +49,16 @@ struct PropagationDelayBuffer {
     float* channel(int c) { return data.data() + static_cast<size_t>(c) * capacity; }
 };
 
+// One image-source early reflection tap reading from PropagationDelayBuffer.
+constexpr int kMaxEarlyReflections = 4;
+
+struct EarlyReflectionTap {
+    float delayFrames = 0.0f; // total propagation delay in samples (>= direct delay)
+    float gainL = 0.0f;       // left ear gain (includes 1/d_refl, wall absorption, pan)
+    float gainR = 0.0f;       // right ear gain
+    float lpCoeff = 0.0f;     // 1-pole lowpass pole [0..0.995] (wall HF absorption)
+};
+
 // Per-block parameters. Targets are block-end values; the stages interpolate
 // or smooth toward them per sample.
 struct VoiceChainParams {
@@ -60,6 +70,7 @@ struct VoiceChainParams {
     SynthVoice* source = nullptr;
     int sourceFrom = 0;
     int sourceTo = 0;
+    uint64_t sourceBlockStart = 0;
 
     // Air: section pole and mix targets (AirFilterTable::lookup).
     float airPole[kAirSections] = {};
@@ -81,6 +92,9 @@ struct VoiceChainParams {
 
     float* bus = nullptr;               // interleaved stereo accumulation target
     float* send = nullptr;              // interleaved stereo send target, or null
+
+    int reflectionCount = 0;
+    EarlyReflectionTap reflections[kMaxEarlyReflections] = {};
 };
 
 // Audio-thread state of one voice's chain.
@@ -107,6 +121,7 @@ struct VoiceChainState {
     bool panValid = false;
 
     SpatialFilter head;
+    float reflectionZ[kMaxEarlyReflections] = {};
 };
 
 // --- Stages. `ch` are the planar source channels (1 or 2), processed in place.
@@ -133,6 +148,9 @@ void chainHead(VoiceChainState& s, const HeadParams& hp, float* L, float* R, int
 // bus += L/R; send += L/R * send amount (per-sample ramp) when send != null.
 void chainTaps(VoiceChainState& s, const float* L, const float* R,
                float* bus, float* send, int n);
+
+// Early reflection taps reading from PropagationDelayBuffer into `p.bus`.
+void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n);
 
 // Whole chain for one block. `ch` holds the source block (modified); L/R are
 // n-frame scratch buffers.

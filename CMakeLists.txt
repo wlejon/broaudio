@@ -144,9 +144,11 @@ add_library(broaudio STATIC
     src/synth/voice_allocator.cpp
     src/synth/synth_parse.cpp
     src/synth/synth_voice.cpp
+    src/synth/synth_graph.cpp
     src/synth/synth_loop.cpp
     src/synth/synth_interp.cpp
     src/synth/synth_jit.cpp
+    src/synth/synth_batch_jit.cpp
     src/synth_verify.cpp
     src/verified_dsp_compiler.cpp
     src/verified_dsp_kernel.cpp
@@ -169,6 +171,7 @@ add_library(broaudio STATIC
     src/codec/aac_decoder.cpp
     src/codec/mp4_aac.cpp
     src/engine.cpp
+    src/engine_generate.cpp
     src/engine_buses.cpp
     src/engine_bus_params.cpp
     src/engine_voices.cpp
@@ -304,6 +307,23 @@ if(BROAUDIO_PIPEWIRE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 target_compile_definitions(broaudio PRIVATE BROAUDIO_HAS_PIPEWIRE=$<BOOL:${BROAUDIO_HAS_PIPEWIRE}>)
+
+set(BROAUDIO_HAS_WASAPI OFF)
+set(BROAUDIO_HAS_COREAUDIO OFF)
+if(WIN32)
+    set(BROAUDIO_HAS_WASAPI ON)
+    target_sources(broaudio PRIVATE src/device/backend_wasapi.cpp)
+    target_link_libraries(broaudio PUBLIC avrt)
+    message(STATUS "broaudio: WASAPI device backend enabled")
+elseif(APPLE)
+    set(BROAUDIO_HAS_COREAUDIO ON)
+    target_sources(broaudio PRIVATE src/device/backend_coreaudio.cpp)
+    target_link_libraries(broaudio PUBLIC "-framework AudioToolbox" "-framework CoreAudio")
+    message(STATUS "broaudio: CoreAudio device backend enabled")
+endif()
+target_compile_definitions(broaudio PRIVATE
+    BROAUDIO_HAS_WASAPI=$<BOOL:${BROAUDIO_HAS_WASAPI}>
+    BROAUDIO_HAS_COREAUDIO=$<BOOL:${BROAUDIO_HAS_COREAUDIO}>)
 
 target_link_libraries(broaudio PUBLIC bromath::bromath)
 

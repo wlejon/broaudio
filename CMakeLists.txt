@@ -212,6 +212,9 @@ add_library(broaudio STATIC
     src/reference/ref_special.cpp
     src/reference/ref_sphere_modes.cpp
     src/reference/ref_impact.cpp
+    src/reference/ref_fe_hex.cpp
+    src/reference/ref_fe_eigen.cpp
+    src/reference/ref_box_modes.cpp
     src/reference/ref_bank.cpp
 )
 

@@ -56,6 +56,7 @@ set(BROAUDIO_TESTS
     test_ear_fit
     test_ear_transcript
     test_reference_impact
+    test_reference_box
     test_reference_bank
     test_ear_cues
     test_ear_check

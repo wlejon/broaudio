@@ -180,7 +180,13 @@ void test_engine_live_batching_and_throughput()
     std::printf("128 persistent physical voices x 1.0s @ 48kHz (8-wide AVX2): %.2f ms (%.1f%% of 1 core)\n",
                 ms, ms / 10.0);
     // 128 voices must comfortably stay well under 1 core real-time (1000 ms).
+#if defined(BROAUDIO_COVERAGE_BUILD) || defined(__COVERAGE__)
+    // Instrumented at -O0, the packing around the kernel is several times
+    // slower: real time itself is the bound.
+    CHECK(ms < 1000.0);
+#else
     CHECK(ms < 400.0);
+#endif
 
     // Also verify Engine::mixPlaybacks routes concurrent persistent SynthVoices through batcher.
     broaudio::Engine eng;

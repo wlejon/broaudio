@@ -4,6 +4,7 @@
 
 #include "synth_batch_jit.h"
 #include "synth_dsp.h"
+#include "synth_fp_mode.h"
 #include "synth_voice_data.h"
 #include "broaudio/synth/synth_graph.h"
 
@@ -286,6 +287,7 @@ int renderSynthVoiceBatch(SynthVoice* const* voices,
                           int n)
 {
     if (n <= 0 || count < 2) return 0;
+    FpModeGuard fpMode;
     count = std::min(count, kSynthBatchLanes);
 
     // Group candidate persistent single-layer excitation/branchless voices by SynthShape.

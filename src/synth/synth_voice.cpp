@@ -10,6 +10,7 @@
 // produces do not depend on how its renders are sized: an offline render and
 // the engine's voice agree bit for bit.
 
+#include "synth_fp_mode.h"
 #include "synth_voice_data.h"
 
 #include <algorithm>
@@ -18,11 +19,6 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
-#include <xmmintrin.h>
-#define BROAUDIO_SYNTH_SSE 1
-#endif
-
 namespace broaudio {
 
 namespace {
@@ -30,25 +26,6 @@ namespace {
 constexpr int64_t kInf = INT64_MAX / 4;
 constexpr int kTailWindow = 256;
 constexpr float kTailFloor = 1e-5f;   // -100 dBFS
-
-// Flush-to-zero + denormals-are-zero for the render, whatever the calling
-// thread's mode: the interpreter, the kernels and every thread that renders
-// (audio thread, offline workers) then agree on the decaying tails.
-struct FpModeGuard {
-#if BROAUDIO_SYNTH_SSE
-    unsigned saved;
-    FpModeGuard() : saved(_mm_getcsr()) { _mm_setcsr(saved | 0x8040u); }
-    ~FpModeGuard() { _mm_setcsr(saved); }
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    uint64_t saved;
-    FpModeGuard() {
-        __asm__ __volatile__("mrs %0, fpcr" : "=r"(saved));
-        uint64_t v = saved | (1ull << 24);
-        __asm__ __volatile__("msr fpcr, %0" : : "r"(v));
-    }
-    ~FpModeGuard() { __asm__ __volatile__("msr fpcr, %0" : : "r"(saved)); }
-#endif
-};
 
 inline uint32_t mix32(uint32_t x)
 {

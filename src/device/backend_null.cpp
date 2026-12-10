@@ -17,6 +17,7 @@ namespace broaudio::detail {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr std::chrono::milliseconds kMaxCatchUp{100};
 
 class NullStream final : public AudioStream {
 public:
@@ -78,10 +79,12 @@ private:
             fn_(user_, buf_.data(), period_);
             callbacks_.fetch_add(1, std::memory_order_relaxed);
             next += period;
-            // A stalled host (debugger, overloaded box) does not get a burst
-            // of catch-up callbacks: the clock restarts from now.
+            // A busy host wakes this thread late; the callbacks it owes run
+            // back to back, so the stream keeps the steady clock's time. Only
+            // a host stopped for longer (debugger, sleep) loses that time:
+            // the clock restarts from now, with no burst.
             const auto now = Clock::now();
-            if (next < now - period * 4) next = now;
+            if (next < now - std::max<Clock::duration>(period * 4, kMaxCatchUp)) next = now;
             std::this_thread::sleep_until(next);
         }
     }

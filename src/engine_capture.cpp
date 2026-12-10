@@ -445,8 +445,12 @@ void Engine::startMonitorTap(double maxSeconds)
         auto fresh = std::make_shared<EngineMonitorTap>();
         fresh->capacityFrames = frames;
         fresh->ring.assign(static_cast<size_t>(frames) * 2, 0.0f);
+        // A mark per block, down to blocks of 32 frames.
+        fresh->marks.resize(static_cast<size_t>(frames / 32) + 16);
         std::lock_guard<std::mutex> lock(mediaWriteMutex_);
         monitorTap_.store(std::move(fresh));
+    } else {
+        tap->markCount = 0;
     }
     const uint64_t nowSample = samplesGenerated_.load(std::memory_order_acquire);
     monitorStartSample_.store(nowSample, std::memory_order_relaxed);
@@ -477,7 +481,38 @@ void Engine::tapMonitor(const float* stereo, int numFrames, uint64_t blockStart)
         ring[at]     = stereo[(skip + i) * 2];
         ring[at + 1] = stereo[(skip + i) * 2 + 1];
     }
+    tap->marks[static_cast<size_t>(tap->markCount++ % tap->marks.size())] = {blockEnd, steadyClockMs()};
     monitorEndSample_.store(blockEnd, std::memory_order_release);
+}
+
+std::vector<MonitorSpan> fitMonitorSpans(const std::vector<MonitorBlockMark>& marks,
+                                         uint64_t startSample, int sampleRate)
+{
+    // Time the device lost in one go, beyond what reading a block late explains.
+    constexpr double kLostMs = 10.0;
+    std::vector<MonitorSpan> spans;
+    if (marks.empty() || sampleRate <= 0) return spans;
+    const double msPerSample = 1000.0 / static_cast<double>(sampleRate);
+    // A mark's reading of when sample 0 would have left, had no time been lost.
+    auto origin = [&](const MonitorBlockMark& m) {
+        return m.steadyMs - static_cast<double>(m.endSample) * msPerSample;
+    };
+
+    // Backwards: lateness comes off again by a later mark, lost time never does.
+    double at = origin(marks.back());
+    for (size_t i = marks.size() - 1; i-- > 0;) {
+        const double o = origin(marks[i]);
+        if (o < at - kLostMs) {
+            const uint64_t from = marks[i].endSample;
+            spans.push_back({from, at + static_cast<double>(from) * msPerSample});
+            at = o;
+        } else {
+            at = std::min(at, o);
+        }
+    }
+    spans.push_back({startSample, at + static_cast<double>(startSample) * msPerSample});
+    std::reverse(spans.begin(), spans.end());
+    return spans;
 }
 
 bool Engine::stopMonitorTap(MonitorCapture& out)
@@ -507,6 +542,16 @@ bool Engine::stopMonitorTap(MonitorCapture& out)
         const size_t from = static_cast<size_t>((startSample + i) % tap->capacityFrames) * 2;
         out.stereo[static_cast<size_t>(i) * 2]     = tap->ring[from];
         out.stereo[static_cast<size_t>(i) * 2 + 1] = tap->ring[from + 1];
+    }
+    if (out.clock.realtime) {
+        const uint64_t have = std::min<uint64_t>(tap->markCount, tap->marks.size());
+        std::vector<MonitorBlockMark> marks;
+        marks.reserve(static_cast<size_t>(have));
+        for (uint64_t i = tap->markCount - have; i < tap->markCount; ++i) {
+            const MonitorBlockMark& m = tap->marks[static_cast<size_t>(i % tap->marks.size())];
+            if (m.endSample > startSample && m.endSample <= endSample) marks.push_back(m);
+        }
+        out.spans = fitMonitorSpans(marks, startSample, out.sampleRate);
     }
     return true;
 }

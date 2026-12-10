@@ -110,6 +110,26 @@ struct PlayoutClockSnapshot {
     bool     realtime = false;         // true when driven by an AudioStream callback
 };
 
+// When the device callback that ended at `endSample` finished (steadyClockMs()).
+struct MonitorBlockMark {
+    uint64_t endSample = 0;
+    double   steadyMs = 0.0;
+};
+
+// A stretch of samples the device took without losing time: sample
+// `startSample + i` left for the device at `startMs + i / sampleRate`.
+struct MonitorSpan {
+    uint64_t startSample = 0;
+    double   startMs = 0.0;
+};
+
+// The spans behind a run of block marks, oldest first. A callback only ever
+// runs late, so the earliest readings give a span's clock and the late ones
+// (a busy host, and the burst that catches up) are ignored; a device that
+// restarts its clock after a stall starts a new span.
+std::vector<MonitorSpan> fitMonitorSpans(const std::vector<MonitorBlockMark>& marks,
+                                         uint64_t startSample, int sampleRate);
+
 // Post-limiter playout monitor capture (independent of startRecording()).
 // Because samples are captured post-limiter right before output to the device,
 // each sample S hits the listener's ear after `deviceLatencySeconds` (device +
@@ -120,11 +140,18 @@ struct MonitorCapture {
     int      sampleRate = 44100;
     double   deviceLatencySeconds = 0.0;
     PlayoutClockSnapshot clock{};
+    std::vector<MonitorSpan> spans;    // realtime captures: the device's clock over the capture
 
     size_t numFrames() const noexcept { return stereo.size() / 2; }
 
     double sampleToEarMs(double sampleIndex, bool steppedHeadless = false) const noexcept {
         const double sr = sampleRate > 0 ? static_cast<double>(sampleRate) : 44100.0;
+        if (!spans.empty() && !steppedHeadless) {
+            size_t k = spans.size() - 1;
+            while (k > 0 && sampleIndex < static_cast<double>(spans[k].startSample)) --k;
+            return spans[k].startMs +
+                   ((sampleIndex - static_cast<double>(spans[k].startSample)) / sr + deviceLatencySeconds) * 1000.0;
+        }
         if (clock.realtime && !steppedHeadless) {
             return clock.steadyTimeMs +
                    ((sampleIndex - static_cast<double>(clock.samplePos)) / sr + deviceLatencySeconds) * 1000.0;
@@ -136,6 +163,8 @@ struct MonitorCapture {
 struct EngineMonitorTap {
     uint64_t capacityFrames = 0;
     std::vector<float> ring;           // capacityFrames * 2 floats
+    std::vector<MonitorBlockMark> marks; // ring of the latest blocks' marks
+    uint64_t markCount = 0;            // marks written since the tap started
 };
 
 // Internal engine-owned structs kept out of engine.h to stay concise.

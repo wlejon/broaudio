@@ -28,6 +28,7 @@ set(BROAUDIO_API_SOURCES
     host_audio_ear_reference.cpp
     host_audio_ear_impact.cpp
     host_audio_ear_hearing.cpp
+    host_audio_ear_spatial.cpp
     host_audio_synth_graph.cpp
     host_audio_verified_dsp.cpp
     native_mic.cpp

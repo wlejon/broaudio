@@ -166,6 +166,43 @@ void registerAudioContextPlayback(ObjectBuilder& b) {
         return ev::fromDouble(e && !a.empty() ? e->getPlaybackDopplerRatio(i32At(a, 0)) : 1.0);
     });
 
+    // spatialSources(): lock-free snapshot of all active spatialized playbacks
+    // (position, velocity, gain, occlusion, HRTF state) for world acoustics & critics.
+    b.def("spatialSources", 0, [](Value, std::span<const Value>) -> Value {
+        auto* e = getAudioEngine();
+        if (!e) return hostArrayOf(0, [](size_t) { return ev::undefined(); });
+        const auto list = e->activeSpatialPlaybacks();
+        return hostArrayOf(list.size(), [&](size_t i) {
+            const auto& pb = list[i];
+            ObjectBuilder o;
+            o.set("id", static_cast<double>(pb.instanceId));
+            o.set("clipId", static_cast<double>(pb.clipId));
+            o.set("playing", pb.playing);
+            o.set("looping", pb.looping);
+            o.set("isSynth", pb.isSynth);
+            {
+                ev::Persistent p(hostArrayOf(3, [&](size_t k) {
+                    return ev::fromDouble(static_cast<double>(pb.pos[k]));
+                }));
+                o.set("position", p.get());
+            }
+            {
+                ev::Persistent v(hostArrayOf(3, [&](size_t k) {
+                    return ev::fromDouble(static_cast<double>(pb.vel[k]));
+                }));
+                o.set("velocity", v.get());
+            }
+            o.set("gain", static_cast<double>(pb.gain));
+            o.set("occlusion", static_cast<double>(pb.occlusion));
+            o.set("refDistance", static_cast<double>(pb.refDistance));
+            o.set("maxDistance", static_cast<double>(pb.maxDistance));
+            o.set("rolloff", static_cast<double>(pb.rolloff));
+            o.set("dopplerRatio", static_cast<double>(pb.dopplerRatio));
+            o.set("hrtf", pb.hrtf);
+            return o.get();
+        });
+    });
+
     b.def("setPlaybackBus", 2, [](Value, std::span<const Value> a) {
         auto* e = getAudioEngine();
         if (e && a.size() >= 2) e->setPlaybackBus(i32At(a, 0), i32At(a, 1));

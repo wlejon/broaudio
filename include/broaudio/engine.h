@@ -692,6 +692,10 @@ public:
     bool spatialHrtfEnabled() const { return spatialHrtf_.load(std::memory_order_relaxed); }
     void setPlaybackSpatialHrtf(int instanceId, int mode);
 
+    // Lock-free snapshot of all active spatialized clip/stream/synth playbacks
+    // (used by world acoustics occlusion bridging and 4D audio-visual critics).
+    std::vector<SpatialPlaybackInfo> activeSpatialPlaybacks() const;
+
     // Compiled voice chains (spatial/voice_jit.h). Each playback's per-voice
     // chain runs through a brass kernel shared by every voice of its shape
     // once that kernel is compiled (off the audio thread, requested the first

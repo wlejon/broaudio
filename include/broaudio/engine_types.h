@@ -223,4 +223,22 @@ struct EngineSynthPlayOptions {
     bool persistent = false;      // stays alive across idle gaps for sample-timed excitations
 };
 
+// Snapshot of an active spatialized playback (read lock-free from RCU list).
+struct SpatialPlaybackInfo {
+    int   instanceId = -1;
+    int   clipId = 0;
+    bool  playing = false;
+    bool  looping = false;
+    bool  isSynth = false;
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    float vel[3] = {0.0f, 0.0f, 0.0f};
+    float gain = 1.0f;
+    float occlusion = 0.0f;
+    float refDistance = 1.0f;
+    float maxDistance = 100.0f;
+    float rolloff = 1.0f;
+    float dopplerRatio = 1.0f;
+    bool  hrtf = false;
+};
+
 } // namespace broaudio

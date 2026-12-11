@@ -751,4 +751,38 @@ bool Engine::exportRecordingToWav(const char* path)
     return saveWav(path, recordOutput_.data(), numFrames, ch, sampleRate_);
 }
 
+std::vector<SpatialPlaybackInfo> Engine::activeSpatialPlaybacks() const
+{
+    std::vector<SpatialPlaybackInfo> out;
+    auto currentPlaybacks = playbacks_.load();
+    if (!currentPlaybacks) return out;
+    const bool globalHrtf = spatialHrtf_.load(std::memory_order_relaxed);
+    out.reserve(currentPlaybacks->size());
+    for (const auto& pb : *currentPlaybacks) {
+        if (!pb) continue;
+        if (!pb->active.load(std::memory_order_relaxed)) continue;
+        if (!pb->spatial.spatialEnabled.load(std::memory_order_relaxed)) continue;
+        SpatialPlaybackInfo info;
+        info.instanceId = pb->id;
+        info.clipId = pb->clipId;
+        info.playing = pb->playing.load(std::memory_order_relaxed);
+        info.looping = pb->looping.load(std::memory_order_relaxed);
+        info.isSynth = (pb->synth != nullptr);
+        const auto pos = pb->spatial.position();
+        const auto vel = pb->spatial.velocity();
+        info.pos[0] = pos.x; info.pos[1] = pos.y; info.pos[2] = pos.z;
+        info.vel[0] = vel.x; info.vel[1] = vel.y; info.vel[2] = vel.z;
+        info.gain = pb->gain.load(std::memory_order_relaxed);
+        info.occlusion = pb->spatial.occlusion.load(std::memory_order_relaxed);
+        info.refDistance = pb->spatial.refDistance.load(std::memory_order_relaxed);
+        info.maxDistance = pb->spatial.maxDistance.load(std::memory_order_relaxed);
+        info.rolloff = pb->spatial.rolloff.load(std::memory_order_relaxed);
+        info.dopplerRatio = pb->spatial.lastDopplerRatio.load(std::memory_order_relaxed);
+        const int8_t ov = pb->hrtfOverride.load(std::memory_order_relaxed);
+        info.hrtf = (ov < 0) ? globalHrtf : (ov != 0);
+        out.push_back(info);
+    }
+    return out;
+}
+
 } // namespace broaudio

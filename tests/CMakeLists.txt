@@ -63,6 +63,7 @@ set(BROAUDIO_TESTS
     test_ear_cues
     test_ear_check
     test_ear_loudness
+    test_ear_spatial
     test_air_absorption
     test_propagation_delay
     test_param_ramps

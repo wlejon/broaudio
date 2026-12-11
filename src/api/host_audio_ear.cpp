@@ -509,6 +509,7 @@ void installEar() {
     registerEarReference(earObj);
     registerEarImpact(earObj);
     registerEarHearing(earObj);
+    registerEarSpatial(earObj);
     broObj.set("ear", earObj.get());
     ev::setGlobalValue("bro", broObj.get());
 }

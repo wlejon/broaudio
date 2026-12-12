@@ -387,6 +387,8 @@ public:
     // Drives the full pipeline (voices, clips, bus effects, mix, limiter)
     // and updates metering, analysis buffers, and recording.
     // Use in headless mode (after initHeadless()) to pump the audio engine.
+    // A no-op while an output device stream is open: its callback drives the
+    // pipeline, and a second driver would race it.
     void renderBlock(int numFrames);
 
     // Process mono samples through a bus's effect chain offline (non-realtime).

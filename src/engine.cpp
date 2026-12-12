@@ -338,6 +338,8 @@ bool Engine::initHeadless()
 void Engine::renderBlock(int numFrames)
 {
     if (!initialized_ || numFrames <= 0) return;
+    // The device's callback is the one driver of a live graph.
+    if (outStream_) return;
 
     // Master pause suspends the offline clock too — the host keeps calling
     // renderBlock on its own cadence, but nothing renders or advances, same

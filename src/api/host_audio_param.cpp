@@ -1,4 +1,5 @@
 #include "host_audio_internal.h"
+#include "embed/embed_bind.h"
 #include <algorithm>
 #include <cmath>
 
@@ -228,38 +229,19 @@ void HostAudioParam::cancelAndHoldAtTime(double cancelTime) {
     addSetValue(heldVal, cancelTime);
 }
 
+double HostAudioParamHandle::valueGet() const noexcept {
+    if (!param) return 0.0;
+    if (param->timeline.empty()) return static_cast<double>(param->value);
+    return static_cast<double>(param->evaluate(param->now()));
+}
+
+void HostAudioParamHandle::valueSet(double v) noexcept {
+    if (!param) return;
+    param->timeline.clear();
+    syncAudioParamValue(param.get(), static_cast<float>(v));
+}
+
 void decorateAudioParamProto(ObjectBuilder& b) {
-    b.accessor("value",
-               [](Value self_, std::span<const Value>) {
-                   ParamRef p = hostAudioParamRef(self_);
-                   if (!p) return ev::undefined();
-                   if (p->timeline.empty()) return ev::fromDouble(p->value);
-                   return ev::fromDouble(p->evaluate(p->now()));
-               },
-               [](Value self_, std::span<const Value> a) {
-                   ParamRef p = hostAudioParamRef(self_);
-                   if (!p) return ev::undefined();
-                   float v = static_cast<float>(numAt(a, 0));
-                   p->timeline.clear();
-                   syncAudioParamValue(p.get(), v);
-                   return ev::undefined();
-               });
-
-    b.accessor("defaultValue", [](Value self_, std::span<const Value>) {
-        ParamRef p = hostAudioParamRef(self_);
-        return ev::fromDouble(p ? p->defaultValue : 1.0);
-    }, nullptr);
-
-    b.accessor("minValue", [](Value self_, std::span<const Value>) {
-        ParamRef p = hostAudioParamRef(self_);
-        return ev::fromDouble(p ? p->minValue : -3.4e38f);
-    }, nullptr);
-
-    b.accessor("maxValue", [](Value self_, std::span<const Value>) {
-        ParamRef p = hostAudioParamRef(self_);
-        return ev::fromDouble(p ? p->maxValue : 3.4e38f);
-    }, nullptr);
-
     b.def("setValueAtTime", 2, [](Value self_, std::span<const Value> a) -> Value {
         ParamRef p = hostAudioParamRef(self_);
         if (p && !a.empty()) {
@@ -341,13 +323,17 @@ void decorateAudioParamProto(ObjectBuilder& b) {
         }
         return self_;
     });
+}
 
-    b.def("getValueAtTime", 1, [](Value self_, std::span<const Value> a) -> Value {
-        ParamRef p = hostAudioParamRef(self_);
-        if (!p) return ev::undefined();
-        double t = a.empty() ? 0.0 : numAt(a, 0);
-        return ev::fromDouble(p->evaluate(t));
-    });
+void installAudioParamClass() {
+    ev::bindClass<HostAudioParamHandle, &g_audioParamClass>(g_audioParamClass, "AudioParam", /*global=*/true)
+        .prop<&HostAudioParamHandle::valueGet, &HostAudioParamHandle::valueSet>("value")
+        .prop<&HostAudioParamHandle::defaultValueGet>("defaultValue")
+        .prop<&HostAudioParamHandle::minValueGet>("minValue")
+        .prop<&HostAudioParamHandle::maxValueGet>("maxValue")
+        .method<&HostAudioParamHandle::getValueAtTime>("getValueAtTime")
+        .decorate(decorateAudioParamProto)
+        .install();
 }
 
 ParamRef makeAudioParam(AudioParamTarget target, int targetId,

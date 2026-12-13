@@ -17,6 +17,7 @@
 #include <brass/mir/gpu_portability.hpp>
 #include <brass/mir/module.hpp>
 #include <brass/mir/types.hpp>
+#include <brass/target/host_cpu.hpp>
 #endif
 
 namespace broaudio {
@@ -288,6 +289,9 @@ Function* buildResampleMixMirImpl(MirResampleMode mode, Module& mod, bool isGpu)
         Type::f32(), // drive
         Type::f32(), // softClipMix
     });
+    fn->set_param_noalias(0);
+    fn->set_param_noalias(1);
+    fn->set_param_noalias(2);
 
     KernelBuilder kb(mod, fn);
     BasicBlock* entry = kb.builder().append_block("entry");
@@ -342,6 +346,8 @@ Function* buildStereoMixMirImpl(Module& mod, bool isGpu)
         Type::f32(), // drive
         Type::f32(), // softClipMix
     });
+    fn->set_param_noalias(0);
+    fn->set_param_noalias(1);
 
     KernelBuilder kb(mod, fn);
     BasicBlock* entry = kb.builder().append_block("entry");
@@ -379,9 +385,9 @@ KernelOptions makeCpuSimdKernelOptions()
     opts.enable_sroa = true;
     opts.enable_bce = true;
     opts.enable_smt_guard_elim = true;
-    opts.enable_superopt = true;
-    opts.enable_avx2 = true;
-    opts.enable_fma = true;
+    opts.enable_superopt = false;
+    opts.enable_avx2 = brass::host_has_avx2();
+    opts.enable_fma = brass::host_has_fma();
     opts.enable_fp_reassociation = true;
     opts.enable_vectorize = true;
     opts.enable_slp = true;
@@ -400,6 +406,8 @@ GpuTargetArtifacts compileGpuTargetsFromMir(
 {
     GpuTargetArtifacts out;
     brass::GpuOptOptions gopt;
+    gopt.opt_level = 2;
+    gopt.enable_fma = true;
     gopt.enable_gpu_superopt = true;
     gopt.enable_small_loop_unroll = true;
     gopt.enable_load_coalesce = true;

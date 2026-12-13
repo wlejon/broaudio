@@ -46,7 +46,7 @@ void lowerFmaToMulAdd(brass::Function& fn, brass::Module& mod)
 
 } // namespace
 
-brass::Function* buildBusKernelMir(const JitTopology& topology, brass::Module& mod)
+brass::Function* buildBusKernelMir(const JitTopology& topology, brass::Module& mod, bool lowerFma)
 {
     using namespace brass;
     using namespace brass::codegen;
@@ -59,6 +59,9 @@ brass::Function* buildBusKernelMir(const JitTopology& topology, brass::Module& m
         Type::ptr(), // params
         Type::ptr()  // state
     });
+    fn->set_param_noalias(0);
+    fn->set_param_noalias(2);
+    fn->set_param_noalias(3);
 
     AudioKernelBuilder b(mod, fn);
     BasicBlock* entry = b.builder().append_block("entry");
@@ -257,7 +260,7 @@ brass::Function* buildBusKernelMir(const JitTopology& topology, brass::Module& m
     }
 
     b.builder().build_ret_void();
-    lowerFmaToMulAdd(*fn, mod);
+    if (lowerFma) lowerFmaToMulAdd(*fn, mod);
     return fn;
 }
 
@@ -282,7 +285,7 @@ std::shared_ptr<brass::codegen::KernelFunction> buildBusKernel(const JitTopology
         "bus_jit_kernel",
         opts,
         [&](brass::Module& mod) {
-            buildBusKernelMir(topology, mod);
+            buildBusKernelMir(topology, mod, /*lowerFma=*/false);
             mod.set_allow_fp_reassociation(true);
         });
 

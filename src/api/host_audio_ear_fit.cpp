@@ -55,7 +55,7 @@ std::vector<std::string> keysOf(Value obj) {
     return out;
 }
 
-bool isArray(Value v) { return ev::isObject(v) && ev::toBool(callGlobalFn("Array", "isArray", v)); }
+bool isArray(Value v) { return ev::isArray(v); }
 bool isPlainObject(Value v) { return ev::isObject(v) && !ev::isFunction(v) && !ev::isTypedArray(v); }
 
 // A rooted options object with typed readers. A missing (undefined) field

@@ -5,6 +5,8 @@
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
 #include <xmmintrin.h>
 #define BROAUDIO_SYNTH_SSE 1
+#elif defined(_M_ARM64)
+#include <float.h>
 #endif
 
 namespace broaudio {
@@ -18,7 +20,18 @@ struct FpModeGuard {
     unsigned saved;
     FpModeGuard() : saved(_mm_getcsr()) { _mm_setcsr(saved | 0x8040u); }
     ~FpModeGuard() { _mm_setcsr(saved); }
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(_M_ARM64)
+    unsigned int saved = 0;
+    FpModeGuard() {
+        unsigned int cur = 0;
+        _controlfp_s(&saved, 0, 0);
+        _controlfp_s(&cur, _DN_FLUSH, _MCW_DN);
+    }
+    ~FpModeGuard() {
+        unsigned int cur = 0;
+        _controlfp_s(&cur, saved, _MCW_DN);
+    }
+#elif defined(__aarch64__)
     uint64_t saved;
     FpModeGuard() {
         __asm__ __volatile__("mrs %0, fpcr" : "=r"(saved));

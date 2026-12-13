@@ -22,6 +22,7 @@
 #include <brass/mir/module.hpp>
 #include <brass/mir/opcodes.hpp>
 #include <brass/mir/types.hpp>
+#include <brass/target/host_cpu.hpp>
 #endif
 
 namespace broaudio {
@@ -232,6 +233,7 @@ void* buildSynthBatchKernel(const LayerPlan& plan, std::shared_ptr<void>& keepAl
 {
     if (plan.bufCount > 0 || plan.kiCount > 0) return nullptr;
 #if BROAUDIO_HAS_JIT
+    if (!brass::host_has_avx2()) return nullptr;
     using namespace brass::codegen;
     KernelOptions opts = KernelOptions::audio_realtime();
     opts.enable_fma = false;
@@ -252,6 +254,8 @@ void* buildSynthBatchKernel(const LayerPlan& plan, std::shared_ptr<void>& keepAl
             mod.set_allow_fp_reassociation(false);
             Function* fn = mod.create_function("synth_batch_layer", Type::void_type(),
                                                {Type::ptr(), Type::ptr(), Type::i32()});
+            fn->set_param_noalias(0);
+            fn->set_param_noalias(1);
             AudioKernelBuilder akb(mod, fn);
             Builder& b = akb.builder();
             BasicBlock* entry = b.append_block("entry");

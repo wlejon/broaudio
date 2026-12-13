@@ -29,6 +29,7 @@ inline brass::cache::NativeModuleCache& audio_native_module_cache()
 
 inline void hash_kernel_options(brass::cache::KeyBuilder& kb, const brass::codegen::KernelOptions& opts)
 {
+    kb.add_brass_codegen();
     kb.add_u64("opt_level", static_cast<uint64_t>(opts.opt_level));
     kb.add_bool("enable_optimizations", opts.enable_optimizations);
     kb.add_bool("enable_sroa", opts.enable_sroa);
@@ -62,7 +63,8 @@ inline brass::codegen::KernelFunction compile_cached_audio_kernel(
 {
     using namespace brass::codegen;
 
-    const brass::cache::NativeOptions native_opts;
+    brass::cache::NativeOptions native_opts;
+    native_opts.key_by_codegen = true;
     std::string cache_err;
     std::shared_ptr<const brass::cache::NativeModule> native_mod =
         audio_native_module_cache().get_or_build_object(

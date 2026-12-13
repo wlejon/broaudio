@@ -802,7 +802,7 @@ void installAudioGlobals() {
 
     // 2. AudioNode & AudioParam
     g_audioNodeClass.install("AudioNode", 0, nullptr, decorateAudioNodeProto);
-    g_audioParamClass.install("AudioParam", 0, nullptr, decorateAudioParamProto);
+    installAudioParamClass();
 
     // 2b. AudioDestinationNode (`ctx.destination`; not constructible from JS)
     g_audioDestinationNodeClass.install("AudioDestinationNode", 0, nullptr,

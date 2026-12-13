@@ -199,6 +199,13 @@ using ParamRef = std::shared_ptr<HostAudioParam>;
 struct HostAudioParamHandle {
     uint32_t tag = kHostAudioParamTag;
     ParamRef param;
+
+    double valueGet() const noexcept;
+    void valueSet(double v) noexcept;
+    double defaultValueGet() const noexcept { return param ? static_cast<double>(param->defaultValue) : 1.0; }
+    double minValueGet() const noexcept { return param ? static_cast<double>(param->minValue) : static_cast<double>(-3.4e38f); }
+    double maxValueGet() const noexcept { return param ? static_cast<double>(param->maxValue) : static_cast<double>(3.4e38f); }
+    double getValueAtTime(double t) const noexcept { return param ? static_cast<double>(param->evaluate(t)) : 0.0; }
 };
 
 // ---------------------------------------------------------------------------
@@ -659,6 +666,7 @@ Value makeAudioParamValue(AudioParamTarget target, int targetId,
 // Core node creators & decorators (host_audio_nodes.cpp / host_audio_analyser.cpp)
 void decorateAudioNodeProto(ObjectBuilder& b);
 void decorateAudioParamProto(ObjectBuilder& b);
+void installAudioParamClass();
 void decorateOscillatorNodeProto(ObjectBuilder& b);
 void decoratePeriodicWaveProto(ObjectBuilder& b);
 void decorateBiquadFilterNodeProto(ObjectBuilder& b);

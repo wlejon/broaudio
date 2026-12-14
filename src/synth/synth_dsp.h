@@ -525,6 +525,12 @@ typename O::F stepNode(const NodePlan& nd, int j, Cx& cx, const typename O::F* s
     case SynthKind::Bank:
         y = bankStep<O>(nd, cx, slot<O>(nd.slots[0], cx, sig));
         break;
+    case SynthKind::Track: {
+        // The table's value, moved by its slope (synth_voice_table.cpp's glue).
+        y = cx.f(s);
+        cx.f(s) = y + cx.k(nd.kBase);
+        break;
+    }
     case SynthKind::Mul:
         y = slot<O>(nd.slots[0], cx, sig) * slot<O>(nd.slots[1], cx, sig);
         break;

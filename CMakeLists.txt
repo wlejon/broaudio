@@ -215,6 +215,8 @@ add_library(broaudio STATIC
     src/ear/ear_decompose.cpp
     src/ear/ear_decompose_split.cpp
     src/ear/ear_decompose_graph.cpp
+    src/ear/ear_decompose_motion.cpp
+    src/ear/ear_decompose_beats.cpp
     src/reference/ref_materials.cpp
     src/reference/ref_special.cpp
     src/reference/ref_sphere_modes.cpp

@@ -8,31 +8,39 @@
 
 namespace broaudio::synthdsp {
 
-// sum over h of level_h sin(2 pi h phase), every harmonic at or past half
-// the sample rate silent. sin(h x) by the recurrence s(h+1) = 2 cos(x) s(h)
-// - s(h-1), from one sine and one cosine (its error grows as h / sin(x):
-// under 1e-3 at 64 harmonics of 50 Hz).
+// sum over h of (a_h sin(2 pi h phase) + b_h cos(2 pi h phase)), every
+// harmonic at or past half the sample rate silent: harmonic h is
+// level_h sin(2 pi h phase + phi_h) with a_h = level_h cos(phi_h) and b_h =
+// level_h sin(phi_h) (the glue's columns: a_1..a_H, then b_1..b_H). sin(h x)
+// and cos(h x) by the recurrence s(h+1) = 2 cos(x) s(h) - s(h-1), from one
+// sine and one cosine (its error grows as h / sin(x): under 1e-3 at 64
+// harmonics of 50 Hz).
 template <class O, class Cx>
 typename O::F partialsStep(const NodePlan& nd, Cx& cx, typename O::F freq)
 {
     using F = typename O::F;
-    const int s = nd.sBase;
+    const int s = nd.sBase, H = nd.count;
     F inc = O::min(O::max(freq * cx.k(LayerPlan::kInvFs), O::c(0.0f)), O::c(0.5f));
     F ph = cx.f(s);
     F s1 = sin01<O>(ph);
-    F c2 = sin01<O>(ph + 0.25f);
-    c2 = c2 + c2;
-    F prev = O::c(0.0f);
-    F cur = s1;
+    F c1 = sin01<O>(ph + 0.25f);
+    F c2 = c1 + c1;
+    F sPrev = O::c(0.0f), sCur = s1;
+    F cPrev = O::c(1.0f), cCur = c1;
     F acc = O::c(0.0f);
-    for (int h = 1; h <= nd.count; ++h) {
+    for (int h = 1; h <= H; ++h) {
         F a = cx.f(s + h);
+        F b = cx.f(s + H + h);
         cx.f(s + h) = a + cx.k(nd.kBase + h - 1);
-        F term = O::sel(O::lt(inc * static_cast<float>(h), O::c(0.5f)), a * cur, O::c(0.0f));
+        cx.f(s + H + h) = b + cx.k(nd.kBase + H + h - 1);
+        F term = O::sel(O::lt(inc * static_cast<float>(h), O::c(0.5f)), a * sCur + b * cCur, O::c(0.0f));
         acc = acc + term;
-        F next = c2 * cur - prev;
-        prev = cur;
-        cur = next;
+        F sNext = c2 * sCur - sPrev;
+        sPrev = sCur;
+        sCur = sNext;
+        F cNext = c2 * cCur - cPrev;
+        cPrev = cCur;
+        cCur = cNext;
     }
     cx.f(s) = frac<O>(ph + inc);
     return acc;

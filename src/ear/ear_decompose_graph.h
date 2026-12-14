@@ -22,17 +22,18 @@ struct GraphResult {
 // averaged over 10 ms (the ear's temporal window).
 double heardShare(const Clip& a, const Clip& b);
 
-// A layer per part. The harmonic part plays a partials node on its pitch
-// contour whose table is the split's harmonic amplitudes every 10 ms; the
-// noise part, white noise through a bank of third-octave bands from 40 Hz
-// whose gains every 10 ms are solved (non-negative least squares on relative
-// error, over the bands' responses as the split's STFT reads them) against
-// the frame's noise bands, then corrected twice by the layer's render. Each
-// is times an impulse-gated flutter of the depth the render lacks, and each
-// layer's gain is set so its render's A-weighted energy matches the part's.
-// `shares[i]` is part i's share of each band (for its flutter), `upperHz`
-// the fastest flutter read.
-GraphResult buildGraph(const Clip& clip, const Split& target, const std::vector<DecompPart>& parts,
-                       const std::vector<std::vector<double>>& shares, double upperHz);
+// A layer per part. The harmonic part plays a partials node on a track of
+// the measured pitch whose table is the split's harmonic amplitudes and
+// phases (each frame's pulse at phase 0) every 10 ms; the noise part, white
+// noise through a bank of third-octave bands from 40 Hz whose gains every
+// 10 ms are solved (non-negative least squares on relative error, over the
+// bands' responses as the split's STFT reads them) against the frame's noise
+// bands, then corrected twice by the layer's render. `target` is the split
+// of the clip with `motion` divided out; the tables are expanded to the
+// motion's 2 ms steps with it multiplied back in (per octave group, where
+// each column sounds), renders are measured with it divided out again, and
+// each layer's gain is set so its render's A-weighted energy matches the
+// part's.
+GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& motion, const std::vector<DecompPart>& parts);
 
 } // namespace broaudio::ear::detail

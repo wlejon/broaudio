@@ -1,6 +1,7 @@
 // decompose()'s split of a clip into harmonic and noise energy
-// (ear_decompose_internal.h): a pitch track, a pitch-synchronous spectrum per
-// pitched frame, and the regular STFT's power divided by it.
+// (ear_decompose_internal.h): a pitch track, its pulses, a spectrum per
+// pitched frame synchronous with them, and the regular STFT's power divided
+// by it.
 
 #include "broaudio/dsp/fft.h"
 #include "ear_decompose_internal.h"
@@ -80,7 +81,7 @@ BandGrid sixthOctaveGrid(double topHz) {
     return g;
 }
 
-Split splitClip(const Clip& clip, std::vector<double> f0) {
+Split splitClip(const Clip& clip, std::vector<double> f0, std::vector<Beat> beats) {
     Split sp;
     const int rate = clip.sampleRate;
     sp.s = computeStft(clip, splitFftSize(rate), splitHop(rate));
@@ -108,6 +109,7 @@ Split splitClip(const Clip& clip, std::vector<double> f0) {
     sp.harmShape.assign(B, 0.0);
     sp.noiseShape.assign(B, 0.0);
     sp.harmAmp.assign(static_cast<size_t>(s.frames) * Split::kHarmCols, 0.0f);
+    sp.harmPhase.assign(static_cast<size_t>(s.frames) * Split::kHarmCols, 0.0f);
 
     const size_t n = clip.samples.size();
     std::vector<float> re, im, win;
@@ -181,7 +183,9 @@ Split splitClip(const Clip& clip, std::vector<double> f0) {
             sp.f0 = std::move(next);
         }
     }
-    const std::vector<double> phase = samplePhase(sp.f0, s.hop, n, rate);
+    sp.beats = beats.empty() ? readBeats(clip, sp.f0, s.hop) : std::move(beats);
+    sp.cycles = beatCycles(sp.beats, n, rate);
+    const std::vector<double>& phase = sp.cycles;
     std::vector<double> frac, eh, noiseBin(s.bins, 0.0);
     for (int f = 0; f < s.frames; ++f) {
         const float* p = s.frame(f);
@@ -221,8 +225,14 @@ Split splitClip(const Clip& clip, std::vector<double> f0) {
                     frameH += e;
                     // A sinusoid of amplitude A puts 1.5 A^2 in its five
                     // Hann-lobe bins.
-                    if (h <= Split::kHarmCols)
-                        sp.harmAmp[static_cast<size_t>(f) * Split::kHarmCols + h - 1] = static_cast<float>(std::sqrt(e / 1.5));
+                    if (h <= Split::kHarmCols) {
+                        const size_t at = static_cast<size_t>(f) * Split::kHarmCols + h - 1;
+                        sp.harmAmp[at] = static_cast<float>(std::sqrt(e / 1.5));
+                        // The window starts a whole number of periods before
+                        // the centre and is symmetric, so bin K h's angle is
+                        // the harmonic's phase there.
+                        sp.harmPhase[at] = static_cast<float>(std::atan2(im[K * h], re[K * h]));
+                    }
                 }
                 const double side = 0.5 * (P(K * h + K / 2 - 1) + P(K * h + K / 2 + 1));
                 const double mid = P(K * h + K / 2);

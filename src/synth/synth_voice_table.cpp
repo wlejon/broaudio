@@ -1,4 +1,4 @@
-// The table-driven nodes' glue (partials, bank): their runs set up per voice,
+// The table-driven nodes' glue (partials, bank, track): their runs set up per voice,
 // a bank's band coefficients, and the levels and slopes written at every
 // sub-block (synth_plan.h's TableDef, synth_dsp_table.h).
 
@@ -45,9 +45,8 @@ void initTableRuns(SynthLayerRun& lr)
         const NodePlan& nd = plan.nodes[d.node];
         SynthTableRun& t = lr.tables[q];
         t.def = &d;
-        const bool bank = nd.kind == SynthKind::Bank;
-        t.levelWord = nd.sBase + (bank ? 4 * nd.count : 1);
-        t.slopeK = nd.kBase + (bank ? 4 * nd.count : 0);
+        t.levelWord = nd.sBase + (nd.kind == SynthKind::Bank ? 4 * nd.count : nd.kind == SynthKind::Partials ? 1 : 0);
+        t.slopeK = nd.kBase + (nd.kind == SynthKind::Bank ? 4 * nd.count : 0);
         t.next = 0;
         t.written = SIZE_MAX;
     }

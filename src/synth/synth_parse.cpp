@@ -210,6 +210,7 @@ private:
     void node(PNode& n, const json& obj);
     void env(PNode& n, const json& obj);
     void table(PNode& n, const json& obj, bool bank);
+    void track(PNode& n, const json& obj);
     void layer(LayerData& L, const std::string& id, const json& nodes, const json& output,
                const std::string& path);
 };
@@ -328,6 +329,8 @@ void Parser::node(PNode& n, const json& obj)
                      field(obj, n, "b3", 160.0f, {10.0f, 1e5f}), field(obj, n, "b4", 250.0f, {10.0f, 1e5f})};
     } else if (type == "partials" || type == "bank") {
         table(n, obj, type == "bank");
+    } else if (type == "track") {
+        track(n, obj);
     } else if (type == "excite") {
         allowOnly(obj, n.path, "excite", {"channel", "attack", "decay", "gain"});
         n.kind = SynthKind::Excite;
@@ -396,8 +399,41 @@ void Parser::node(PNode& n, const json& obj)
         n.slots.push_back(gain());
     } else {
         fail(n.path + ".type", "unknown type '" + type + "' (osc, fm, noise, filter, env, sweep, shaper, "
-                                                         "resonator, comb, impulses, voice, partials, bank, excite, mul, mix)");
+                                                         "resonator, comb, impulses, voice, partials, bank, track, excite, mul, mix)");
     }
+}
+
+// A track node {frames: [{time, value}, ...]}: a signal through the values,
+// joined by straight lines, held either side.
+void Parser::track(PNode& n, const json& obj)
+{
+    allowOnly(obj, n.path, "track", {"frames", "gain"});
+    n.kind = SynthKind::Track;
+    n.slots = {slot(obj, n, "gain", 1.0f, kAny)};
+    TableDef& t = n.table;
+    t.columns = 1;
+    const std::string fp = n.path + ".frames";
+    if (!obj.contains("frames")) fail(fp, "required: [{time, value}, ...]");
+    const json& fs = obj["frames"];
+    if (!fs.is_array() || fs.empty() || fs.size() > static_cast<size_t>(kSynthMaxTableFrames))
+        fail(fp, "must be an array of 1 to " + std::to_string(kSynthMaxTableFrames) + " frames {time, value}");
+    for (size_t i = 0; i < fs.size(); ++i) {
+        const json& f = fs[i];
+        const std::string path = fp + "." + std::to_string(i);
+        if (!f.is_object()) fail(path, "a frame must be an object {time, value}");
+        for (auto it = f.begin(); it != f.end(); ++it)
+            if (it.key() != "time" && it.key() != "value")
+                fail(path, "unknown field '" + it.key() + "' (a frame has time, value)");
+        if (!f.contains("time") || !f["time"].is_number() || !(f["time"].get<double>() >= 0))
+            fail(path + ".time", "required: seconds from the layer's start, 0 or more");
+        const double time = f["time"].get<double>();
+        if (!t.times.empty() && !(time > t.times.back())) fail(path + ".time", "must be later than the frame before");
+        if (!f.contains("value") || !f["value"].is_number() || !(std::abs(f["value"].get<double>()) <= 1e6))
+            fail(path + ".value", "required: a number, -1e6 to 1e6");
+        t.times.push_back(time);
+        t.amps.push_back(static_cast<float>(f["value"].get<double>()));
+    }
+    n.count = 1;
 }
 
 // A partials node {freq, frames} or a bank node {input, bands, q, frames}:
@@ -438,32 +474,51 @@ void Parser::table(PNode& n, const json& obj, bool bank)
     if (!fs.is_array() || fs.empty() || fs.size() > static_cast<size_t>(kSynthMaxTableFrames))
         fail(fp, "must be an array of 1 to " + std::to_string(kSynthMaxTableFrames) + " frames {time, db}");
     const int most = bank ? t.columns : kSynthMaxPartials;
+    int count = t.columns;   // levels per frame
     for (size_t i = 0; i < fs.size(); ++i) {
         const json& f = fs[i];
         const std::string path = fp + "." + std::to_string(i);
         if (!f.is_object()) fail(path, "a frame must be an object {time, db}");
         for (auto it = f.begin(); it != f.end(); ++it)
-            if (it.key() != "time" && it.key() != "db")
-                fail(path, "unknown field '" + it.key() + "' (a frame has time, db)");
+            if (it.key() != "time" && it.key() != "db" && (bank || it.key() != "phase"))
+                fail(path, "unknown field '" + it.key() + "' (a frame has time, db" + (bank ? ")" : ", phase)"));
         if (!f.contains("time") || !f["time"].is_number() || !(f["time"].get<double>() >= 0))
             fail(path + ".time", "required: seconds from the layer's start, 0 or more");
         const double time = f["time"].get<double>();
         if (!t.times.empty() && !(time > t.times.back())) fail(path + ".time", "must be later than the frame before");
         if (!f.contains("db") || !f["db"].is_array()) fail(path + ".db", "required: an array of levels in dB");
         const json& db = f["db"];
-        if (i == 0 && !bank) t.columns = static_cast<int>(db.size());
-        if (db.empty() || static_cast<int>(db.size()) > most || static_cast<int>(db.size()) != t.columns)
-            fail(path + ".db", bank ? "must hold one level per band (" + std::to_string(t.columns) + ")"
+        if (i == 0 && !bank) count = static_cast<int>(db.size());
+        if (db.empty() || static_cast<int>(db.size()) > most || static_cast<int>(db.size()) != count)
+            fail(path + ".db", bank ? "must hold one level per band (" + std::to_string(count) + ")"
                                     : "must hold 1 to " + std::to_string(most) + " levels, as many as the first frame");
+        std::vector<double> amp(db.size()), phase(db.size(), 0.0);
         for (size_t c = 0; c < db.size(); ++c) {
             if (!db[c].is_number()) fail(path + ".db." + std::to_string(c), "must be a number of dB");
             const double v = db[c].get<double>();
             if (!(v <= 60)) fail(path + ".db." + std::to_string(c), "must be at most 60 dB");
-            t.amps.push_back(v <= -120 ? 0.0f : static_cast<float>(std::pow(10.0, v / 20)));
+            amp[c] = v <= -120 ? 0.0 : std::pow(10.0, v / 20);
+        }
+        if (f.contains("phase")) {
+            const json& ph = f["phase"];
+            if (!ph.is_array() || ph.size() != db.size())
+                fail(path + ".phase", "must hold one phase per level (radians)");
+            for (size_t c = 0; c < ph.size(); ++c) {
+                if (!ph[c].is_number()) fail(path + ".phase." + std::to_string(c), "must be a number of radians");
+                phase[c] = ph[c].get<double>();
+            }
+        }
+        if (bank) {
+            for (double a : amp) t.amps.push_back(static_cast<float>(a));
+        } else {
+            // Harmonic h's sine, then cosine coefficients (synth_dsp_table.h).
+            for (size_t c = 0; c < amp.size(); ++c) t.amps.push_back(static_cast<float>(amp[c] * std::cos(phase[c])));
+            for (size_t c = 0; c < amp.size(); ++c) t.amps.push_back(static_cast<float>(amp[c] * std::sin(phase[c])));
         }
         t.times.push_back(time);
     }
-    n.count = t.columns;
+    n.count = count;
+    t.columns = bank ? count : 2 * count;
 }
 
 void Parser::env(PNode& n, const json& obj)
@@ -644,7 +699,7 @@ void Parser::layer(LayerData& L, const std::string& id, const json& nodes, const
             d.node = ni;
             L.excites.push_back(d);
             d_.hasExcite = true;
-        } else if (n.kind == SynthKind::Partials || n.kind == SynthKind::Bank) {
+        } else if (n.kind == SynthKind::Partials || n.kind == SynthKind::Bank || n.kind == SynthKind::Track) {
             TableDef t = n.table;
             t.node = ni;
             L.tables.push_back(std::move(t));
@@ -774,9 +829,14 @@ void layoutSynthPlan(LayerPlan& plan)
             break;
         case SynthKind::Partials:
             n.kBase = k;
-            k += n.count;   // level slopes
-            word(false);    // phase
-            for (int i = 0; i < n.count; ++i) word(false);   // levels
+            k += 2 * n.count;   // sine and cosine level slopes
+            word(false);        // phase
+            for (int i = 0; i < 2 * n.count; ++i) word(false);   // sine levels, then cosine levels
+            break;
+        case SynthKind::Track:
+            n.kBase = k;
+            k += 1;          // slope
+            word(false);     // value
             break;
         case SynthKind::Bank:
             n.kBase = k;

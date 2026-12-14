@@ -257,7 +257,11 @@ Decomposition decompose(const Clip& clip, const DecomposeOptions& o) {
     d.sampleRate = clip.sampleRate;
     d.duration = clip.duration();
     if (clip.sampleRate <= 0 || clip.samples.size() < 64) { d.text = "silent"; return d; }
-    const Split sp = splitClip(clip);
+    // Split with the clip's fast motion divided out (a pulsed tone's
+    // harmonics would spread into noise), at the pitch the clip itself reads.
+    const Split first = splitClip(clip);
+    const Motion motion = readMotion(clip, first.f0, first.s.hop);
+    const Split sp = splitClip(steady(clip, motion), first.f0, first.beats);
     d.bandHz = sp.grid.centre;
     const int F = sp.s.frames, B = sp.bands();
     double hTot = 0, nTot = 0;
@@ -315,9 +319,7 @@ Decomposition decompose(const Clip& clip, const DecomposeOptions& o) {
     std::sort(d.parts.begin(), d.parts.end(), [](const auto& a, const auto& b) { return a.energyShare > b.energyShare; });
 
     if (o.resynthesize && !d.parts.empty()) {
-        std::vector<std::vector<double>> shares;
-        for (const DecompPart& p : d.parts) shares.push_back(p.kind == "harmonic" ? hShare : nShare);
-        GraphResult g = buildGraph(clip, sp, d.parts, shares, upper);
+        GraphResult g = buildGraph(clip, sp, motion, d.parts);
         d.graphJson = std::move(g.json);
         d.resynthesis = std::move(g.samples);
         d.explained = g.explained;

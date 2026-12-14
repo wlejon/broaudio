@@ -358,4 +358,45 @@ TEST(bank_bands_follow_their_table)
     PASS();
 }
 
+TEST(partials_play_their_phases)
+{
+    // Harmonic 1 at a quarter turn (a cosine), harmonic 2 at half a turn
+    // (a negated sine), each sample the sum of the two.
+    auto g = SynthGraph::fromJson(R"({"nodes": {"o": {"type": "partials", "freq": 200, "frames": [
+        {"time": 0, "db": [0, -6.0206], "phase": [1.5707963, 3.1415927]}]}}, "output": "o", "duration": 0.1})");
+    SynthTrigger t;
+    const int sr = 48000;
+    auto x = renderPattern(g, sr, t, false, {100, 7}, sr / 10);
+    double worst = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const double th = 2 * 3.14159265358979 * 200 * i / sr;
+        worst = std::max(worst, std::fabs(x[i] - (std::cos(th) - 0.5 * std::sin(2 * th))));
+    }
+    ASSERT_TRUE(worst < 2e-3);
+    ASSERT_TRUE(sameBits(x, renderPattern(g, sr, t, true, {4096}, sr / 10)));
+    PASS();
+}
+
+TEST(track_follows_its_frames)
+{
+    // 0.5 at 0.2 s to -0.5 at 0.6 s, held either side; and as a partials
+    // node's pitch, its frequency.
+    auto g = SynthGraph::fromJson(R"({"nodes": {"o": {"type": "track", "frames": [
+        {"time": 0.2, "value": 0.5}, {"time": 0.6, "value": -0.5}]}}, "output": "o", "duration": 1.0})");
+    SynthTrigger t;
+    const int sr = 48000;
+    auto x = renderPattern(g, sr, t, false, {333, 64, 1000}, sr);
+    auto near = [](double a, double b) { return std::fabs(a - b) < 1e-3; };
+    ASSERT_TRUE(near(x[100], 0.5) && near(x[9600], 0.5) && near(x[19200], 0.0) && near(x[24000], -0.25) &&
+                near(x[28800], -0.5) && near(x[47000], -0.5));
+    ASSERT_TRUE(sameBits(x, renderPattern(g, sr, t, true, {4096}, sr)));
+    auto p = SynthGraph::fromJson(R"({"nodes": {"f": {"type": "track", "frames": [{"time": 0, "value": 300}, {"time": 0.5, "value": 300},
+        {"time": 0.5001, "value": 700}]}, "o": {"type": "partials", "freq": "f", "frames": [{"time": 0, "db": [0]}]}},
+        "output": "o", "duration": 1.0})");
+    auto y = renderPattern(p, sr, t, false, {512}, sr);
+    ASSERT_TRUE(toneAmp(y, sr, 300, 4800, 4800) > 0.99 && toneAmp(y, sr, 700, 28800, 4800) > 0.99);
+    ASSERT_TRUE(sameBits(y, renderPattern(p, sr, t, true, {4096}, sr)));
+    PASS();
+}
+
 int main() { return runAllTests(); }

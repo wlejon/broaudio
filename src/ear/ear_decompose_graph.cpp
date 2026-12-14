@@ -22,40 +22,40 @@ constexpr double kBankLowHz = 40;      // the noise bank's third-octave bands (f
 constexpr double kBankQ = 4.32;        // a third of an octave
 constexpr double kSilentDb = -200;
 
-struct Flutter {
-    double hz = NAN, depthDb = 0, regularity = 0;
-};
-
 std::string num(double v) {
     char b[48];
     std::snprintf(b, sizeof b, "%.4g", v);
     return b;
 }
 
-double toDb(double amp) { return amp > 1e-6 ? 20 * std::log10(amp) : kSilentDb; }
-
-// An env node through `pts`, its first point placed at 0, held to
-// `duration` after its last.
-std::string envJson(const std::vector<DecompPoint>& pts, double duration) {
-    std::string s = "{\"type\":\"env\",\"start\":" + num(pts.front().value) + ",\"segments\":[";
-    double t = 0;
-    for (size_t i = 1; i < pts.size(); ++i) {
-        const double dt = std::max(1e-4, pts[i].time - t);
-        s += (i > 1 ? "," : "") + std::string("{\"time\":") + num(dt) + ",\"level\":" + num(pts[i].value) + "}";
-        t += dt;
-    }
-    const double hold = std::max(1e-3, duration - t);
-    s += (pts.size() > 1 ? "," : "") + std::string("{\"time\":") + num(hold) + ",\"level\":" + num(pts.back().value) + "}]}";
-    return s;
+// A time, to the microsecond.
+std::string sec(double t) {
+    char b[48];
+    std::snprintf(b, sizeof b, "%.6f", t);
+    return b;
 }
 
-// A table's frames: rows of amplitudes at `times`.
-std::string framesJson(const std::vector<double>& times, const std::vector<std::vector<double>>& rows) {
+double toDb(double amp) { return amp > 1e-6 ? 20 * std::log10(amp) : kSilentDb; }
+
+// A table's frames: rows of amplitudes at `times`, and their phases when
+// `phases` has rows.
+std::string framesJson(const std::vector<double>& times, const std::vector<std::vector<double>>& rows,
+                       const std::vector<std::vector<double>>& phases) {
     std::string s = "[";
     for (size_t i = 0; i < rows.size(); ++i) {
-        s += (i ? "," : "") + std::string("{\"time\":") + num(times[i]) + ",\"db\":[";
+        s += (i ? "," : "") + std::string("{\"time\":") + sec(times[i]) + ",\"db\":[";
         for (size_t c = 0; c < rows[i].size(); ++c) s += (c ? "," : "") + num(toDb(rows[i][c]));
-        s += "]}";
+        s += "]";
+        if (i < phases.size()) {
+            s += ",\"phase\":[";
+            for (size_t c = 0; c < phases[i].size(); ++c) {
+                char b[16];
+                std::snprintf(b, sizeof b, "%.3f", phases[i][c]);
+                s += (c ? "," : "") + std::string(b);
+            }
+            s += "]";
+        }
+        s += "}";
     }
     return s + "]";
 }
@@ -65,37 +65,103 @@ std::string framesJson(const std::vector<double>& times, const std::vector<std::
 struct Source {
     std::vector<double> times;
     std::vector<std::vector<double>> rows;   // harmonic or band amplitudes per frame
+    std::vector<std::vector<double>> phases; // partials: each harmonic's phase per frame
     std::vector<double> bandHz;              // bank: the bands
     std::vector<std::vector<double>> response;   // bank: each band's power on the grid
 };
 
-std::string layerJson(char L, const DecompPart& p, const Source& src, double gain, const Flutter& fl, double duration) {
+// A signal through values at times (a track node).
+struct Curve {
+    std::vector<double> times, values;
+};
+
+std::string trackJson(const Curve& t) {
+    std::string s = "{\"type\":\"track\",\"frames\":[";
+    for (size_t i = 0; i < t.times.size(); ++i)
+        s += (i ? "," : "") + std::string("{\"time\":") + sec(t.times[i]) + ",\"value\":" + num(t.values[i]) + "}";
+    return s + "]}";
+}
+
+std::string layerJson(char L, const DecompPart& p, const Source& src, double gain, const Curve& pitch) {
     const std::string id(1, L);
     auto node = [&](const std::string& n) { return "\"" + id + "_" + n + "\""; };
     std::string s = "{\"gain\":" + num(gain) + ",\"nodes\":{";
     if (p.kind == "harmonic") {
-        s += node("p") + ":" + envJson(p.f0Contour, duration) + ",";
-        s += node("o") + ":{\"type\":\"partials\",\"freq\":" + node("p") + ",\"frames\":" + framesJson(src.times, src.rows) + "}";
+        s += node("p") + ":" + trackJson(pitch) + ",";
+        s += node("o") + ":{\"type\":\"partials\",\"freq\":" + node("p") + ",\"frames\":" + framesJson(src.times, src.rows, src.phases) + "}";
     } else {
         s += node("s") + ":{\"type\":\"noise\",\"color\":\"white\"},";
         s += node("o") + ":{\"type\":\"bank\",\"input\":" + node("s") + ",\"q\":" + num(kBankQ) + ",\"bands\":[";
         for (size_t b = 0; b < src.bandHz.size(); ++b) s += (b ? "," : "") + num(src.bandHz[b]);
-        s += "],\"frames\":" + framesJson(src.times, src.rows) + "}";
+        s += "],\"frames\":" + framesJson(src.times, src.rows, {}) + "}";
     }
-    std::string out = node("o");
-    if (!std::isnan(fl.hz) && fl.depthDb >= 1.0) {
-        // The wobble as a gate between 1 - d and 1 whose dB swing is about
-        // 2.8x the rms depth; events as irregular as the wobble was.
-        const double d = std::min(0.95, 1 - std::pow(10.0, -2.8 * fl.depthDb / 20));
-        const double irr = std::clamp(1 - fl.regularity, 0.0, 1.0);
-        s += "," + node("g") + ":{\"type\":\"impulses\",\"shape\":\"hann\",\"rate\":" + num(fl.hz) +
-             ",\"jitter\":" + num(irr) + ",\"length\":" + num(0.9 / fl.hz) + ",\"ampJitter\":" + num(0.7 * irr) + "}";
-        s += "," + node("a") + ":{\"type\":\"mix\",\"inputs\":[" + num(1 - d) + ",{\"node\":" + node("g") + ",\"weight\":" + num(d) + "}]}";
-        s += "," + node("f") + ":{\"type\":\"mul\",\"a\":" + node("o") + ",\"b\":" + node("a") + "}";
-        out = node("f");
-    }
-    s += "},\"output\":" + out + "}";
+    s += "},\"output\":" + node("o") + "}";
     return s;
+}
+
+double valueAt(const Curve& c, double t) {
+    if (c.times.empty()) return NAN;
+    if (t <= c.times.front()) return c.values.front();
+    if (t >= c.times.back()) return c.values.back();
+    const size_t j = static_cast<size_t>(std::upper_bound(c.times.begin(), c.times.end(), t) - c.times.begin());
+    const double u = (t - c.times[j - 1]) / (c.times[j] - c.times[j - 1]);
+    return c.values[j - 1] + (c.values[j] - c.values[j - 1]) * u;
+}
+
+// A 10 ms table at the motion's 2 ms steps: each column straight between
+// its frames (a harmonic's as its complex coefficient, so its phase blends
+// rather than jumps), times the motion where the column sounds (band b's
+// centre, or harmonic h at h times the pitch).
+void expand(Source& src, const Motion& mo, const Curve& pitch) {
+    const bool partials = !src.phases.empty();
+    const size_t F = src.times.size(), C = src.rows.empty() ? 0 : src.rows[0].size();
+    if (F == 0) return;
+    Source out;
+    out.bandHz = src.bandHz;
+    out.response = src.response;
+    for (int k = 0; k < mo.steps(); ++k) {
+        const double t = k * mo.hopSec;
+        size_t j = static_cast<size_t>(std::upper_bound(src.times.begin(), src.times.end(), t) - src.times.begin());
+        const size_t i0 = j == 0 ? 0 : j - 1, i1 = std::min(F - 1, j);
+        const double u = i1 == i0 ? 0.0 : std::clamp((t - src.times[i0]) / (src.times[i1] - src.times[i0]), 0.0, 1.0);
+        const double f0 = partials ? valueAt(pitch, t) : 0.0;
+        std::vector<double> row(C), ph(partials ? C : 0);
+        for (size_t c = 0; c < C; ++c) {
+            const double hz = partials ? f0 * static_cast<double>(c + 1) : src.bandHz[c];
+            const double m = mo.at(hz, t);
+            if (partials) {
+                const double a0 = src.rows[i0][c], a1 = src.rows[i1][c];
+                const double re = (1 - u) * a0 * std::cos(src.phases[i0][c]) + u * a1 * std::cos(src.phases[i1][c]);
+                const double im = (1 - u) * a0 * std::sin(src.phases[i0][c]) + u * a1 * std::sin(src.phases[i1][c]);
+                row[c] = m * std::hypot(re, im);
+                ph[c] = std::atan2(im, re);
+            } else {
+                row[c] = m * ((1 - u) * src.rows[i0][c] + u * src.rows[i1][c]);
+            }
+        }
+        out.times.push_back(t);
+        out.rows.push_back(std::move(row));
+        if (partials) out.phases.push_back(std::move(ph));
+    }
+    src = std::move(out);
+}
+
+// The pitch the partials play: the split's beats, each rate held from its
+// sample to the one before the next beat's, so the oscillator runs the
+// split's cycles sample for sample.
+Curve pitchTrack(const Split& sp, int rate) {
+    Curve t;
+    const std::vector<Beat>& b = sp.beats;
+    for (size_t k = 0; k < b.size(); ++k) {
+        t.times.push_back(static_cast<double>(b[k].at) / rate);
+        t.values.push_back(b[k].hz);
+        if (k + 1 < b.size() && b[k + 1].at > b[k].at + 1) {
+            t.times.push_back(static_cast<double>(b[k + 1].at - 1) / rate);
+            t.values.push_back(b[k].hz);
+        }
+    }
+    if (t.times.empty()) { t.times.push_back(0); t.values.push_back(100); }
+    return t;
 }
 
 std::string graphJson(const std::vector<std::string>& layers, const std::vector<char>& ids) {
@@ -167,6 +233,19 @@ Source harmonicSource(const Split& sp) {
             }
             row[h] = std::sqrt(e / 5);
         }
+        // The phases against the oscillator's own cycles (the split's, which
+        // the pitch track plays): harmonic h at c cycles is cos(2 pi h (c -
+        // c_centre) + P), and the node's harmonics are sines (sin(x + pi/2)
+        // is that cosine).
+        const float* P = &sp.harmPhase[static_cast<size_t>(f) * H];
+        const double centre = sp.cycles[std::min(sp.cycles.size() - 1, static_cast<size_t>(f) * sp.s.hop)];
+        const double turn = centre - std::floor(centre);
+        std::vector<double> ph(cols, 0.0);
+        for (int h = 0; h < cols; ++h) {
+            const double p = P[h] - 2 * std::numbers::pi * (h + 1) * turn + std::numbers::pi / 2;
+            ph[h] = std::remainder(p, 2 * std::numbers::pi);
+        }
+        src.phases.push_back(std::move(ph));
         src.rows.push_back(std::move(row));
     }
     return src;
@@ -348,53 +427,34 @@ double heardShare(const Clip& a, const Clip& b) {
     return mx > 0 ? mn / mx : NAN;
 }
 
-namespace {
-
-} // namespace
-
-GraphResult buildGraph(const Clip& clip, const Split& target, const std::vector<DecompPart>& parts,
-                       const std::vector<std::vector<double>>& shares, double upperHz) {
+GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& motion, const std::vector<DecompPart>& parts) {
     GraphResult out;
     const int rate = clip.sampleRate;
     const size_t n = clip.samples.size();
-    const double dur = clip.duration();
-    const int F = target.s.frames;
 
-    // The pitch the renders are split at, per frame: the harmonic part's contour.
-    std::vector<double> contour(F, NAN);
-    for (const DecompPart& p : parts) {
-        if (p.kind != "harmonic" || p.f0Contour.empty()) continue;
-        const auto& c = p.f0Contour;
-        for (int f = 0; f < F; ++f) {
-            const double t = target.s.time(f);
-            size_t i = 0;
-            while (i + 1 < c.size() && c[i + 1].time < t) ++i;
-            if (i + 1 >= c.size() || t <= c.front().time) { contour[f] = t <= c.front().time ? c.front().value : c.back().value; continue; }
-            const double u = (t - c[i].time) / std::max(1e-9, c[i + 1].time - c[i].time);
-            contour[f] = c[i].value + (c[i + 1].value - c[i].value) * u;
-        }
-    }
+    // Renders are split as the target was: the motion divided out, at its pitch.
     auto measure = [&](const std::string& json) {
         Clip r;
         r.sampleRate = rate;
         r.samples = render(json, rate, n);
-        return std::make_pair(std::move(r), splitClip(r, contour));
+        Split s = splitClip(steady(r, motion), target.f0, target.beats);
+        return std::make_pair(std::move(r), std::move(s));
     };
-
     const size_t P = parts.size();
     std::vector<char> ids;
     std::vector<Source> sources;
+    const Curve pitch = pitchTrack(target, rate);
     for (const DecompPart& p : parts) {
         const bool harmonic = p.kind == "harmonic";
         ids.push_back(harmonic ? 'h' : 'n');
         sources.push_back(harmonic ? harmonicSource(target) : noiseSource(target, rate));
     }
+    for (Source& s : sources) expand(s, motion, pitch);
 
     // Each layer alone (so no part of one reads as the other): its level,
-    // then the flutter it lacks, then its level again.
+    // the noise's bands corrected by its render, its level again.
     std::vector<double> gains(P, 1.0);
-    std::vector<Flutter> flutter(P);
-    auto layer = [&](size_t i) { return layerJson(ids[i], parts[i], sources[i], gains[i], flutter[i], dur); };
+    auto layer = [&](size_t i) { return layerJson(ids[i], parts[i], sources[i], gains[i], pitch); };
     auto level = [&](size_t i, const Split& s) {
         const double got = weighted(s, s.harm) + weighted(s, s.noise);
         const double want = weighted(target, parts[i].kind == "harmonic" ? target.harm : target.noise);
@@ -409,19 +469,8 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const std::vector<
                 correctNoise(sources[i], target, s);
             }
         }
-        {
-            auto [r, s] = measure(graphJson({layer(i)}, {ids[i]}));
-            level(i, s);
-            DecompPart had;
-            readFlutter(r, s, shares[i], upperHz, had);
-            const DecompPart& p = parts[i];
-            const double lack = p.flutterDepthDb * p.flutterDepthDb - had.flutterDepthDb * had.flutterDepthDb;
-            if (!std::isnan(p.flutterHz) && lack > 1.0) flutter[i] = {p.flutterHz, std::sqrt(lack), p.flutterRegularity};
-        }
-        if (!std::isnan(flutter[i].hz)) {
-            auto [r, s] = measure(graphJson({layer(i)}, {ids[i]}));
-            level(i, s);
-        }
+        auto [r, s] = measure(graphJson({layer(i)}, {ids[i]}));
+        level(i, s);
     }
     std::vector<std::string> layers;
     for (size_t i = 0; i < P; ++i) layers.push_back(layer(i));

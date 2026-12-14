@@ -37,7 +37,7 @@ class Function;
 namespace broaudio {
 
 enum class SynthKind : uint8_t {
-    Osc, Fm, Noise, Filter, Env, Shaper, Resonator, Comb, Mul, Mix, Impulses, Excite, Voice, Partials, Bank,
+    Osc, Fm, Noise, Filter, Env, Shaper, Resonator, Comb, Mul, Mix, Impulses, Excite, Voice, Partials, Bank, Track,
 };
 
 enum class OscWave : uint8_t { Sine, Saw, Square, Triangle };
@@ -85,11 +85,12 @@ struct SlotPlan {
 //   Voice     freq, open, breath, sub,         kBase: jitter, shimmer, tract, 4 bandwidths
 //             f1, f2, f3, f4, gain             words: phase, rng (int), 1 - amp, length deviation,
 //                                              parity, 2 per formant, tilt, breath (synth_dsp_voice.h)
-//   Partials  freq, gain                       kBase: count level slopes
-//                                              words: phase, count levels
+//   Partials  freq, gain                       kBase: 2 count level slopes (sine, then cosine)
+//                                              words: phase, count sine levels, count cosine levels
 //   Bank      input, gain                      kBase: 4 coefficients per band, then count level slopes
 //                                              words: 4 per band (2 filters), then count levels
-// A partials or bank node's levels follow its table (TableDef): the glue
+//   Track     gain                             kBase: slope; words: value
+// A partials, bank or track node's levels follow its table (TableDef): the glue
 // writes each level and its per-sample slope at every sub-block, which it
 // splits at the table's frames, so the kernel only adds the slope.
 struct NodePlan {
@@ -223,8 +224,10 @@ struct ExciteDef {
 };
 
 // A partials or bank node's levels over time: frames of `columns` linear
-// amplitudes (harmonic h, or band b), joined by straight lines and held
-// before the first frame and after the last. Data, not params.
+// amplitudes, joined by straight lines and held before the first frame and
+// after the last. Data, not params. A bank's columns are its bands; a
+// partials node's are each harmonic's sine coefficient, then each one's
+// cosine coefficient (level cos(phase), then level sin(phase)).
 struct TableDef {
     int node = 0;
     int columns = 0;

@@ -23,6 +23,7 @@
 #include <brass/codegen/kernel_jit.hpp>
 #include <brass/mir/builder.hpp>
 #include <brass/mir/module.hpp>
+#include <brass/mir/printer.hpp>
 #include <brass/mir/types.hpp>
 #endif
 
@@ -326,8 +327,14 @@ void* buildSynthKernel(const LayerPlan& plan, std::shared_ptr<void>& keepAlive)
     opts.enable_fp_reassociation = false;
     opts.enable_unroll = false;
 
-    brass::cache::KeyBuilder kb("broaudio.synth/2");
-    kb.add("plan_key", plan.key);
+    // Keyed by the kernel's own MIR, so any change to the node arithmetic
+    // (synth_dsp*.h) reaches the disk cache with no version to bump.
+    brass::cache::KeyBuilder kb("broaudio.synth/3");
+    {
+        brass::Module scratch("synth_layer_key");
+        buildSynthLayerMir(plan, scratch);
+        kb.add("mir", brass::to_string(scratch));
+    }
     detail::hash_kernel_options(kb, opts);
 
     KernelFunction kfn = detail::compile_cached_audio_kernel(

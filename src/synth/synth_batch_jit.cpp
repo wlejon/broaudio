@@ -21,6 +21,7 @@
 #include <brass/mir/builder.hpp>
 #include <brass/mir/module.hpp>
 #include <brass/mir/opcodes.hpp>
+#include <brass/mir/printer.hpp>
 #include <brass/mir/types.hpp>
 #include <brass/target/host_cpu.hpp>
 #endif
@@ -240,8 +241,30 @@ void* buildSynthBatchKernel(const LayerPlan& plan, std::shared_ptr<void>& keepAl
     opts.enable_fp_reassociation = false;
     opts.enable_unroll = false;
 
-    brass::cache::KeyBuilder kb("broaudio.synth_batch/1");
-    kb.add("shape", plan.key);
+    auto build = [&](brass::Module& mod) {
+        mod.set_allow_fp_reassociation(false);
+        Function* fn = mod.create_function("synth_batch_layer", Type::void_type(),
+                                           {Type::ptr(), Type::ptr(), Type::i32()});
+        fn->set_param_noalias(0);
+        fn->set_param_noalias(1);
+        AudioKernelBuilder akb(mod, fn);
+        Builder& b = akb.builder();
+        BasicBlock* entry = b.append_block("entry");
+        Value* a = b.add_block_param(entry, Type::ptr());
+        Value* w = b.add_block_param(entry, Type::ptr());
+        Value* n = b.add_block_param(entry, Type::i32());
+        akb.position_at_end(entry);
+        emitBatchLayer(b, plan, a, w, n);
+        b.build_ret_void();
+    };
+    // Keyed by the kernel's own MIR, so any change to the node arithmetic
+    // (synth_dsp*.h) reaches the disk cache with no version to bump.
+    brass::cache::KeyBuilder kb("broaudio.synth_batch/2");
+    {
+        brass::Module scratch("synth_batch_key");
+        build(scratch);
+        kb.add("mir", brass::to_string(scratch));
+    }
     kb.add_u64("lanes", kSynthBatchLanes);
     detail::hash_kernel_options(kb, opts);
 
@@ -250,22 +273,7 @@ void* buildSynthBatchKernel(const LayerPlan& plan, std::shared_ptr<void>& keepAl
         "synth_batch_module",
         "synth_batch_layer",
         opts,
-        [&](brass::Module& mod) {
-            mod.set_allow_fp_reassociation(false);
-            Function* fn = mod.create_function("synth_batch_layer", Type::void_type(),
-                                               {Type::ptr(), Type::ptr(), Type::i32()});
-            fn->set_param_noalias(0);
-            fn->set_param_noalias(1);
-            AudioKernelBuilder akb(mod, fn);
-            Builder& b = akb.builder();
-            BasicBlock* entry = b.append_block("entry");
-            Value* a = b.add_block_param(entry, Type::ptr());
-            Value* w = b.add_block_param(entry, Type::ptr());
-            Value* n = b.add_block_param(entry, Type::i32());
-            akb.position_at_end(entry);
-            emitBatchLayer(b, plan, a, w, n);
-            b.build_ret_void();
-        });
+        build);
     if (!kfn.is_valid()) return nullptr;
     auto holder = std::make_shared<KernelFunction>(std::move(kfn));
     void* entry = holder->entry_point();

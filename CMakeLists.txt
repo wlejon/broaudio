@@ -210,6 +210,10 @@ add_library(broaudio STATIC
     src/ear/ear_cochleagram.cpp
     src/ear/ear_spatial.cpp
     src/ear/ear_quality.cpp
+    src/ear/ear_pitch.cpp
+    src/ear/ear_decompose.cpp
+    src/ear/ear_decompose_split.cpp
+    src/ear/ear_decompose_graph.cpp
     src/reference/ref_materials.cpp
     src/reference/ref_special.cpp
     src/reference/ref_sphere_modes.cpp

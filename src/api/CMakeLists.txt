@@ -30,6 +30,7 @@ set(BROAUDIO_API_SOURCES
     host_audio_ear_hearing.cpp
     host_audio_ear_spatial.cpp
     host_audio_ear_quality.cpp
+    host_audio_ear_decompose.cpp
     host_audio_synth_graph.cpp
     host_audio_verified_dsp.cpp
     native_mic.cpp

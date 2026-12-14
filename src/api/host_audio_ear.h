@@ -41,6 +41,9 @@ void registerEarSpatial(ObjectBuilder& ear);
 // bro.ear.quality (host_audio_ear_quality.cpp).
 void registerEarQuality(ObjectBuilder& ear);
 
+// bro.ear.decompose (host_audio_ear_decompose.cpp).
+void registerEarDecompose(ObjectBuilder& ear);
+
 // The async fits' JS-thread half (host_audio_ear_fit_job.cpp): scoring
 // requests, progress and completion are delivered here. tickAsyncJobs calls
 // the first; shutdownAsyncJobs the second.

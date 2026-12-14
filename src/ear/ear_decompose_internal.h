@@ -118,10 +118,16 @@ struct Motion {
     std::vector<std::vector<double>> m;   // per group, per step
     std::vector<std::vector<double>> fine;
     int steps() const { return m.empty() ? 0 : static_cast<int>(m[0].size()); }
+    int group(double hz) const;
     // The ratio at `hz` and time `t` (of `fine` when asked), linear between steps.
     double at(double hz, double t, bool inPeriod = false) const;
 };
 Motion readMotion(const Clip& clip, const std::vector<double>& f0, int frameHop);
+
+// Per octave group of `x` (as the motion's), the variance of its level's
+// fast movement: the dB of 4 ms windows less their mean over +-28 ms, over
+// the windows where `ref`'s group is within 30 dB of its loudest.
+std::vector<double> groupFlicker(const Clip& x, const Clip& ref);
 
 // The clip with its motion divided out (each group by its ratio, at least
 // 0.2): what the split reads as steady, a pulsed tone's harmonics as

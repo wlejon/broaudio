@@ -34,6 +34,22 @@ std::vector<double> lowpass4(const std::vector<double>& in, double hz, int rate)
 
 namespace {
 
+// A fourth-order Butterworth highpass (two RBJ sections) in double.
+std::vector<double> highpass4(const std::vector<double>& in, double hz, int rate) {
+    std::vector<double> x(in);
+    for (double q : {0.5411961, 1.3065630}) {
+        const double w0 = 2 * std::numbers::pi * hz / rate, cw = std::cos(w0), al = std::sin(w0) / (2 * q);
+        const double a0 = 1 + al, b0 = (1 + cw) / 2 / a0, b1 = -(1 + cw) / a0, a1 = -2 * cw / a0, a2 = (1 - al) / a0;
+        double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        for (double& v : x) {
+            const double y = b0 * v + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1; x1 = v; y2 = y1; y1 = y;
+            v = y;
+        }
+    }
+    return x;
+}
+
 // The clip in octave groups that sum back to it exactly: each group the
 // lowpass at its top edge of what the groups below left.
 std::vector<std::vector<double>> groups(const std::vector<float>& samples, int rate) {
@@ -51,10 +67,15 @@ std::vector<std::vector<double>> groups(const std::vector<float>& samples, int r
 
 } // namespace
 
-double Motion::at(double hz, double t, bool inPeriod) const {
-    if (m.empty()) return 1.0;
+int Motion::group(double hz) const {
     int g = 0;
     while (g + 1 < static_cast<int>(m.size()) && hz >= edges[g + 1]) ++g;
+    return g;
+}
+
+double Motion::at(double hz, double t, bool inPeriod) const {
+    if (m.empty()) return 1.0;
+    const int g = group(hz);
     const std::vector<double>& v = inPeriod ? fine[g] : m[g];
     const double pos = std::clamp(t / hopSec, 0.0, static_cast<double>(v.size() - 1));
     const size_t i = static_cast<size_t>(pos);
@@ -119,6 +140,56 @@ Motion readMotion(const Clip& clip, const std::vector<double>& f0, int frameHop)
         mo.fine.push_back(ratios(shortLen));
     }
     return mo;
+}
+
+std::vector<double> groupFlicker(const Clip& x, const Clip& ref) {
+    const int rate = ref.sampleRate, w = std::max(1, static_cast<int>(0.004 * rate)), R = 7;
+    // Each group's octave cleanly (a highpass and a lowpass, each fourth
+    // order at an edge): the groups that sum to the clip each hold much of
+    // their neighbours.
+    auto bands = [&](const std::vector<float>& s) {
+        const std::vector<double> in(s.begin(), s.end());
+        std::vector<std::vector<double>> out;
+        double lo = 0;
+        for (double e : kEdges) {
+            if (e >= 0.45 * rate) break;
+            std::vector<double> b = lowpass4(in, e, rate);
+            out.push_back(lo > 0 ? highpass4(b, lo, rate) : std::move(b));
+            lo = e;
+        }
+        out.push_back(highpass4(in, lo, rate));
+        return out;
+    };
+    const auto gx = bands(x.samples), gr = bands(ref.samples);
+    auto levels = [&](const std::vector<double>& s) {
+        std::vector<double> d;
+        for (size_t a = 0; a + w <= s.size(); a += w) {
+            double e = 0;
+            for (size_t i = a; i < a + w; ++i) e += s[i] * s[i];
+            d.push_back(10 * std::log10(e / w + 1e-20));
+        }
+        return d;
+    };
+    std::vector<double> out;
+    for (size_t g = 0; g < gx.size() && g < gr.size(); ++g) {
+        const std::vector<double> dx = levels(gx[g]), dr = levels(gr[g]);
+        const int K = static_cast<int>(std::min(dx.size(), dr.size()));
+        double top = -1e30;
+        for (int k = 0; k < K; ++k) top = std::max(top, dr[k]);
+        double s = 0;
+        int cnt = 0;
+        for (int k = 0; k < K; ++k) {
+            if (dr[k] < top - 30) continue;
+            double mean = 0;
+            int c = 0;
+            for (int j = std::max(0, k - R); j <= std::min(K - 1, k + R); ++j, ++c) mean += dx[j];
+            const double h = dx[k] - mean / c;
+            s += h * h;
+            ++cnt;
+        }
+        out.push_back(cnt ? s / cnt : 0.0);
+    }
+    return out;
 }
 
 Clip steady(const Clip& clip, const Motion& mo) {

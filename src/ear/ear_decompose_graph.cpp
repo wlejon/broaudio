@@ -271,6 +271,37 @@ Source harmonicSource(const Split& sp) {
     return src;
 }
 
+// Per grid band, the frames either side over which its level reads
+// steadily: a window of two over its bandwidth, +-2 frames at least, +-20 at
+// most.
+std::vector<int> bandReach(const Split& sp) {
+    std::vector<int> reach(sp.bands());
+    for (int b = 0; b < sp.bands(); ++b) {
+        const double width = std::max(sp.grid.hi[b] - sp.grid.lo[b], sp.s.binHz);
+        reach[b] = std::clamp(static_cast<int>(std::lround(2 / width / sp.s.hopSec / 2)), 2, 20);
+    }
+    return reach;
+}
+
+// Per cell, `part`'s share of `whole` over the band's steady window (sums
+// over it, so a cell's chance estimate counts as little as its power).
+std::vector<double> smoothShare(const Split& sp, const std::vector<double>& part, const std::vector<double>& whole) {
+    const int F = sp.s.frames, B = sp.bands();
+    const std::vector<int> reach = bandReach(sp);
+    std::vector<double> share(part.size(), 0.0);
+    for (int b = 0; b < B; ++b) {
+        for (int f = 0; f < F; ++f) {
+            double p = 0, w = 0;
+            for (int q = std::max(0, f - reach[b]); q <= std::min(F - 1, f + reach[b]); ++q) {
+                p += sp.band(part, q, b);
+                w += sp.band(whole, q, b);
+            }
+            share[static_cast<size_t>(f) * B + b] = w > 0 ? std::clamp(p / w, 0.0, 1.0) : 0.0;
+        }
+    }
+    return share;
+}
+
 // The noise part's table: per frame, the third-octave bands' gains whose
 // summed responses (white noise through each band, as the split's STFT reads
 // it) best match the frame's noise bands, in relative error. The target is
@@ -336,11 +367,7 @@ Source bankSource(const Split& sp, const std::vector<double>& cells, char kind, 
     std::vector<double> frameE(F, 0.0);
     for (int f = 0; f < F; ++f)
         for (int b = 0; b < B; ++b) frameE[f] += sp.band(cells, f, b);
-    std::vector<int> reach(B);
-    for (int b = 0; b < B; ++b) {
-        const double width = std::max(sp.grid.hi[b] - sp.grid.lo[b], sp.s.binHz);
-        reach[b] = std::clamp(static_cast<int>(std::lround(2 / width / sp.s.hopSec / 2)), 2, 20);
-    }
+    const std::vector<int> reach = bandReach(sp);
     // The level over all bands follows the frame (+-2 frames); each band's
     // share of it is what is averaged over the band's window.
     std::vector<double> level(F, 0.0);
@@ -505,14 +532,49 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
         const Split s = measure(alone(i)).second;
         for (size_t c = 0; c < cells; ++c) rest[c] -= s.harm[c] + s.noise[c];
     };
+    auto level = [&](size_t i, const std::vector<double>& want) {
+        const Split s = measure(alone(i)).second;
+        scale(i, weighted(s, s.harm) + weighted(s, s.noise), weighted(plain, want));
+    };
     auto fit = [&](size_t i, const std::vector<double>& want) {
         std::vector<double> T(plain.bands(), 0.0);
         for (int f = 0; f < plain.s.frames; ++f)
             for (int b = 0; b < plain.bands(); ++b) T[b] += plain.band(want, f, b);
-        auto level = [&](const Split& s) { scale(i, weighted(s, s.harm) + weighted(s, s.noise), weighted(plain, want)); };
-        level(measure(alone(i)).second);
+        level(i, want);
         for (int round = 0; round < 4; ++round) correctNoise(sources[i], T, measure(alone(i)).second);
-        level(measure(alone(i)).second);
+        level(i, want);
+    };
+    // The noise's motion is read from the clip's own noise, so it carries
+    // that noise's chance flicker, which the layer's carriers then add again.
+    // Per octave group, the motion's depth (the ratio to a power) whose
+    // render's fast level movement is the clip's: movements' variances add,
+    // so from renders at depth 1 and 0, depth^2 = (V_clip - V_0) / (V_1 - V_0).
+    auto fitDepth = [&](size_t i) {
+        auto flicker = [&] {
+            std::vector<std::string> ls;
+            for (size_t j = 0; j < sources.size(); ++j) ls.push_back(layer(j));
+            Clip r;
+            r.sampleRate = rate;
+            r.samples = render(graphJson(ls, ids), rate, n);
+            return groupFlicker(r, clip);
+        };
+        const std::vector<double> vc = groupFlicker(clip, clip), v1 = flicker();
+        Source& s = sources[i];
+        std::vector<std::vector<double>> mm(s.rows.size());
+        for (size_t f = 0; f < s.rows.size(); ++f)
+            for (size_t c = 0; c < s.bandHz.size(); ++c) {
+                mm[f].push_back(std::max(0.05, motion.at(s.bandHz[c], s.times[f], true)));
+                s.rows[f][c] /= mm[f][c];
+            }
+        const std::vector<double> v0 = flicker();
+        std::vector<double> depth(vc.size(), 1.0);
+        for (size_t g = 0; g < depth.size() && g < v0.size() && g < v1.size(); ++g)
+            if (v1[g] - v0[g] > 1e-3) depth[g] = std::sqrt(std::clamp((vc[g] - v0[g]) / (v1[g] - v0[g]), 0.0, 2.25));
+        for (size_t f = 0; f < s.rows.size(); ++f)
+            for (size_t c = 0; c < s.bandHz.size(); ++c) {
+                const size_t g = std::min(depth.size() - 1, static_cast<size_t>(motion.group(s.bandHz[c])));
+                s.rows[f][c] *= std::pow(mm[f][c], depth[g]);
+            }
     };
 
     if (hasH) {
@@ -533,13 +595,30 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
             l.samples = pulseLocked(c.samples, target.beats);
             return splitClip(l, target.f0, target.beats);
         };
+        // The mean of k neighbours holds the locked part C and a k-th of the
+        // rest's power N, so C = (k locked - all) / (k - 1).
         const Split ls = locked(steady(clip, motion)), lp = locked(clip);
+        constexpr double k = 6;
+        auto coherent = [&](double lockedE, double all) { return (k * lockedE - all) / (k - 1); };
         std::vector<double> pulseSteady(cells), noiseSteady(cells), pulseWant(cells);
         double pulseE = 0;
         for (size_t c = 0; c < cells; ++c) {
-            pulseSteady[c] = std::clamp(ls.harm[c] + ls.noise[c] - target.harm[c], 0.0, target.noise[c]);
+            const double cs = coherent(ls.harm[c] + ls.noise[c], target.harm[c] + target.noise[c]);
+            pulseSteady[c] = std::clamp(cs - target.harm[c], 0.0, target.noise[c]);
+            const double cp = coherent(lp.harm[c] + lp.noise[c], total[c]);
+            pulseWant[c] = std::clamp(cp - (total[c] - rest[c]), 0.0, std::max(0.0, rest[c]));
+        }
+        // A cell's locked power is a few cycles' estimate: its share of the
+        // noise is read over the time the band's width needs (as the noise
+        // table's colour is), so neither layer's table flickers with it.
+        std::vector<double> restPos(cells);
+        for (size_t c = 0; c < cells; ++c) restPos[c] = std::max(0.0, rest[c]);
+        const std::vector<double> shareSteady = smoothShare(target, pulseSteady, target.noise);
+        const std::vector<double> shareWant = smoothShare(plain, pulseWant, restPos);
+        for (size_t c = 0; c < cells; ++c) {
+            pulseSteady[c] = shareSteady[c] * target.noise[c];
             noiseSteady[c] = target.noise[c] - pulseSteady[c];
-            pulseWant[c] = std::clamp(lp.harm[c] + lp.noise[c] - (total[c] - rest[c]), 0.0, std::max(0.0, rest[c]));
+            pulseWant[c] = shareWant[c] * restPos[c];
             pulseE += pulseWant[c];
         }
         if (pulseE > 0.05 * std::accumulate(rest.begin(), rest.end(), 0.0)) {
@@ -558,6 +637,8 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
         std::vector<double> want(cells);
         for (size_t c = 0; c < cells; ++c) want[c] = std::max(rest[c], 0.1 * total[c]);
         fit(i, want);
+        fitDepth(i);
+        level(i, want);
     }
     std::vector<std::string> layers;
     for (size_t i = 0; i < sources.size(); ++i) layers.push_back(layer(i));

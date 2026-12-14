@@ -27,29 +27,19 @@ BandGrid sixthOctaveGrid(double topHz);
 // octave moved between frames. ear_decompose_pitch.cpp.
 std::vector<double> sievePitch(const Stft& s, const std::vector<char>& voiced);
 
-// From sample `at` on (to the next beat's), the oscillator runs at `hz`;
-// `pulse` when a pitch pulse is there (not an unpitched stretch's step).
+// From sample `at` on (to the next beat's), the oscillator runs at `hz`.
 struct Beat {
     size_t at;
     double hz;
-    bool pulse = true;
 };
 
 // The clip's pitch pulses as beats: in each pitched stretch of `f0` (per
-// split frame of `hop` samples), the chain of the excitation's peaks (its
-// power above 300 Hz over 1 ms, against the same over 20 ms) each about a
-// period on from the last, best by their heights less their periods'
-// distance from the pitch's, each moved to where its cycle best matches the
-// one before, each period one beat at its own rate; outside them the held
-// pitch every 10 ms. ear_decompose_beats.cpp.
+// split frame of `hop` samples), from its strongest excitation peak (power
+// above 300 Hz over 1 ms) a pulse a period at a time each way, each where
+// its cycle best matches the last one's within 0.8..1.25 of the pitch's
+// period, each period one beat at its own rate; outside them the held pitch
+// every 10 ms. ear_decompose_beats.cpp.
 std::vector<Beat> readBeats(const Clip& clip, const std::vector<double>& f0, int hop);
-// What `x` holds locked to the pulses: each pulse's cycle (from a tenth of
-// it before its beat) the mean of its neighbours' (up to 3 pulses either
-// side in the same run, each from the same point before its own beat), so
-// a pulse shape that repeats survives and a noise does not (the pulse's
-// own samples left out, its noise does not carry over); zero elsewhere.
-// ear_decompose_beats.cpp.
-std::vector<float> pulseLocked(const std::vector<float>& x, const std::vector<Beat>& beats);
 // The oscillator's running phase in cycles at each of n + 1 samples (0 at
 // the first): what a partials node on the beats' rates plays.
 std::vector<double> beatCycles(const std::vector<Beat>& beats, size_t n, int rate);

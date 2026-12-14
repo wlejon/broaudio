@@ -1,7 +1,6 @@
 // decompose()'s SynthGraph (ear_decompose_graph.h): a partials layer playing
-// the harmonics' measured levels, a bank layer ringing on each pulse to the
-// noise's pulse-locked bands, a bank layer shaping white noise to the rest,
-// the levels.
+// the harmonics' measured levels, a bank layer shaping white noise to the
+// rest, the motion's depth, the levels.
 
 #include "ear_decompose_graph.h"
 
@@ -12,7 +11,6 @@
 #include <cmath>
 #include <cstdio>
 #include <numbers>
-#include <numeric>
 #include <string>
 
 namespace broaudio::ear::detail {
@@ -62,8 +60,8 @@ std::string framesJson(const std::vector<double>& times, const std::vector<std::
     return s + "]";
 }
 
-// One layer's tables. Its kind is its id: 'h' partials on the pulses, 'p' an
-// impulse on each pulse through the bank, 'n' white noise through a flat bank.
+// One layer's tables. Its kind is its id: 'h' partials on the pulses, 'n'
+// white noise through a flat bank.
 struct Source {
     char kind = 'n';
     std::vector<double> times;
@@ -71,6 +69,9 @@ struct Source {
     std::vector<std::vector<double>> phases; // partials: each harmonic's phase per frame
     std::vector<double> bandHz;              // bank: the bands
     std::vector<std::vector<double>> response;   // bank: each band's power on the grid
+    // Per row and column, the motion multiplied in and its octave group.
+    std::vector<std::vector<double>> moved;
+    std::vector<std::vector<int>> group;
 };
 
 // A signal through values at times (a track node).
@@ -99,16 +100,8 @@ std::string layerJson(const Source& src, double gain, const Curve& pitch) {
         s += node("p") + ":" + trackJson(pitch) + ",";
         s += node("o") + ":{\"type\":\"partials\",\"freq\":" + node("p") + ",\"frames\":" + framesJson(src.times, src.rows, src.phases) + "}";
     } else {
-        if (src.kind == 'p') {
-            // One impulse a cycle: the event phase reaches 1 as each beat's
-            // cycle ends, at the next beat.
-            s += node("p") + ":" + trackJson(pitch) + ",";
-            s += node("s") + ":{\"type\":\"impulses\",\"shape\":\"impulse\",\"rate\":" + node("p") + "},";
-        } else {
-            s += node("s") + ":{\"type\":\"noise\",\"color\":\"white\"},";
-        }
-        s += node("o") + ":{\"type\":\"bank\",\"input\":" + node("s") + ",\"q\":" + num(kBankQ) +
-             (src.kind == 'n' ? ",\"envelope\":\"flat\"" : "") + ",\"bands\":[";
+        s += node("s") + ":{\"type\":\"noise\",\"color\":\"white\"},";
+        s += node("o") + ":{\"type\":\"bank\",\"input\":" + node("s") + ",\"q\":" + num(kBankQ) + ",\"envelope\":\"flat\",\"bands\":[";
         for (size_t b = 0; b < src.bandHz.size(); ++b) s += (b ? "," : "") + num(src.bandHz[b]);
         s += "],\"frames\":" + framesJson(src.times, src.rows, {}) + "}";
     }
@@ -128,8 +121,9 @@ double valueAt(const Curve& c, double t) {
 // A 10 ms table at the motion's 2 ms steps: each column straight between
 // its frames (a harmonic's as its complex coefficient, so its phase blends
 // rather than jumps), times the motion where the column sounds (band b's
-// centre, or harmonic h at h times the pitch): over a period for the pulsed
-// layers, whose pulses are their motion within one; within it for the noise.
+// centre, or harmonic h at h times the pitch): over a period for the
+// harmonics, whose pulses are their motion within one; within it for the
+// noise. The motion multiplied in is kept, for its depth.
 void expand(Source& src, const Motion& mo, const Curve& pitch) {
     const bool partials = !src.phases.empty();
     const size_t F = src.times.size(), C = src.rows.empty() ? 0 : src.rows[0].size();
@@ -144,10 +138,13 @@ void expand(Source& src, const Motion& mo, const Curve& pitch) {
         const size_t i0 = j == 0 ? 0 : j - 1, i1 = std::min(F - 1, j);
         const double u = i1 == i0 ? 0.0 : std::clamp((t - src.times[i0]) / (src.times[i1] - src.times[i0]), 0.0, 1.0);
         const double f0 = partials ? valueAt(pitch, t) : 0.0;
-        std::vector<double> row(C), ph(partials ? C : 0);
+        std::vector<double> row(C), ph(partials ? C : 0), moved(C);
+        std::vector<int> group(C);
         for (size_t c = 0; c < C; ++c) {
             const double hz = partials ? f0 * static_cast<double>(c + 1) : src.bandHz[c];
-            const double m = mo.at(hz, t, src.kind == 'n');
+            const double m = std::max(0.05, mo.at(hz, t, src.kind == 'n'));
+            moved[c] = m;
+            group[c] = mo.group(hz);
             if (partials) {
                 const double a0 = src.rows[i0][c], a1 = src.rows[i1][c];
                 const double re = (1 - u) * a0 * std::cos(src.phases[i0][c]) + u * a1 * std::cos(src.phases[i1][c]);
@@ -160,6 +157,8 @@ void expand(Source& src, const Motion& mo, const Curve& pitch) {
         }
         out.times.push_back(t);
         out.rows.push_back(std::move(row));
+        out.moved.push_back(std::move(moved));
+        out.group.push_back(std::move(group));
         if (partials) out.phases.push_back(std::move(ph));
     }
     src = std::move(out);
@@ -283,25 +282,6 @@ std::vector<int> bandReach(const Split& sp) {
     return reach;
 }
 
-// Per cell, `part`'s share of `whole` over the band's steady window (sums
-// over it, so a cell's chance estimate counts as little as its power).
-std::vector<double> smoothShare(const Split& sp, const std::vector<double>& part, const std::vector<double>& whole) {
-    const int F = sp.s.frames, B = sp.bands();
-    const std::vector<int> reach = bandReach(sp);
-    std::vector<double> share(part.size(), 0.0);
-    for (int b = 0; b < B; ++b) {
-        for (int f = 0; f < F; ++f) {
-            double p = 0, w = 0;
-            for (int q = std::max(0, f - reach[b]); q <= std::min(F - 1, f + reach[b]); ++q) {
-                p += sp.band(part, q, b);
-                w += sp.band(whole, q, b);
-            }
-            share[static_cast<size_t>(f) * B + b] = w > 0 ? std::clamp(p / w, 0.0, 1.0) : 0.0;
-        }
-    }
-    return share;
-}
-
 // The noise part's table: per frame, the third-octave bands' gains whose
 // summed responses (white noise through each band, as the split's STFT reads
 // it) best match the frame's noise bands, in relative error. The target is
@@ -310,11 +290,10 @@ std::vector<double> smoothShare(const Split& sp, const std::vector<double>& part
 // (a window of two over its bandwidth: +-2 frames at 2 kHz, +-17 at 100 Hz,
 // at most +-20), so the table carries the noise's level and colour, not one
 // recording's chance fluctuations of a narrow band (the bank's noise brings
-// its own). The noise source's absolute level is left to the levels. `cells`
-// is the target, frame by band on `sp`'s grid.
-Source bankSource(const Split& sp, const std::vector<double>& cells, char kind, int rate) {
+// its own). The noise source's absolute level is left to the levels.
+Source noiseSource(const Split& sp, int rate) {
     Source src;
-    src.kind = kind;
+    const std::vector<double>& cells = sp.noise;
     for (int k = 0;; ++k) {
         const double hz = kBankLowHz * std::pow(2.0, k / 3.0);
         if (hz > std::min(16000.0, 0.45 * rate) || static_cast<int>(src.bandHz.size()) == 32) break;
@@ -347,9 +326,8 @@ Source bankSource(const Split& sp, const std::vector<double>& cells, char kind, 
             const double one = kw * kw / ((1 - w * w) * (1 - w * w) + kw * kw);
             return one * one * one;
         };
-        // A flat bank holds each band at unit power whatever its width, so
-        // its response is the band's share of its power over all bins; the
-        // pulses' bank passes its input, so a wider band passes more.
+        // The bank is flat (each band unit power whatever its width), so the
+        // response is the band's share of its power over all bins.
         double total = 0;
         for (int bin = 1; bin < sp.s.bins; ++bin) {
             double p = 0;
@@ -360,7 +338,7 @@ Source bankSource(const Split& sp, const std::vector<double>& cells, char kind, 
             total += p;
             if (sp.binBand[bin] >= 0) R[n][sp.binBand[bin]] += p;
         }
-        if (total > 0 && kind == 'n') for (double& v : R[n]) v /= total;
+        if (total > 0) for (double& v : R[n]) v /= total;
     }
     double top = 0;
     for (double v : cells) top = std::max(top, v);
@@ -505,12 +483,10 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
     // The layers in turn, each alone. The harmonic layer's level makes its
     // render's A-weighted energy the target's harmonic part's (the split with
     // the motion divided out, where a pulsed voice's harmonics read as
-    // harmonics; the layer carries that motion back). The noise part is two
-    // layers: what of it is locked to the pulses (the clip's pulse-locked
-    // part beyond the harmonic layer's render), as a pulse each cycle through
-    // the bank, then what the clip holds beyond both (at least a tenth of
-    // it) as noise. Each is fitted to its target band by band and frame by
-    // frame: its level, its bands corrected by its render, its level again.
+    // harmonics; the layer carries that motion back). The noise layer's
+    // target is what the clip holds beyond the harmonic layer's
+    // render (at least a tenth of it), band by band and frame by frame: its
+    // level, its bands corrected by its render, its level again.
     std::vector<Source> sources;
     std::vector<double> gains;
     std::vector<char> ids;
@@ -544,12 +520,14 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
         for (int round = 0; round < 4; ++round) correctNoise(sources[i], T, measure(alone(i)).second);
         level(i, want);
     };
-    // The noise's motion is read from the clip's own noise, so it carries
-    // that noise's chance flicker, which the layer's carriers then add again.
-    // Per octave group, the motion's depth (the ratio to a power) whose
-    // render's fast level movement is the clip's: movements' variances add,
-    // so from renders at depth 1 and 0, depth^2 = (V_clip - V_0) / (V_1 - V_0).
-    auto fitDepth = [&](size_t i) {
+    // The motion is read from the clip, so in each octave it carries the
+    // chance flicker of whatever noise shares it, which the noise layer's
+    // carriers add again and the harmonics should not have at all. Per
+    // octave group, the motion's depth (the ratio to a power, in every
+    // layer) whose render's fast level movement is the clip's: movements'
+    // variances add, so from renders at depth 1 and 0, depth^2 = (V_clip -
+    // V_0) / (V_1 - V_0). Each layer then has its fitted level again.
+    auto fitDepth = [&] {
         auto flicker = [&] {
             std::vector<std::string> ls;
             for (size_t j = 0; j < sources.size(); ++j) ls.push_back(layer(j));
@@ -558,23 +536,27 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
             r.samples = render(graphJson(ls, ids), rate, n);
             return groupFlicker(r, clip);
         };
+        auto energy = [&](size_t i) {
+            const Split s = measure(alone(i)).second;
+            return weighted(s, s.harm) + weighted(s, s.noise);
+        };
+        std::vector<double> before;
+        for (size_t i = 0; i < sources.size(); ++i) before.push_back(energy(i));
         const std::vector<double> vc = groupFlicker(clip, clip), v1 = flicker();
-        Source& s = sources[i];
-        std::vector<std::vector<double>> mm(s.rows.size());
-        for (size_t f = 0; f < s.rows.size(); ++f)
-            for (size_t c = 0; c < s.bandHz.size(); ++c) {
-                mm[f].push_back(std::max(0.05, motion.at(s.bandHz[c], s.times[f], true)));
-                s.rows[f][c] /= mm[f][c];
-            }
+        for (Source& s : sources)
+            for (size_t f = 0; f < s.rows.size(); ++f)
+                for (size_t c = 0; c < s.rows[f].size(); ++c) s.rows[f][c] /= s.moved[f][c];
         const std::vector<double> v0 = flicker();
         std::vector<double> depth(vc.size(), 1.0);
         for (size_t g = 0; g < depth.size() && g < v0.size() && g < v1.size(); ++g)
             if (v1[g] - v0[g] > 1e-3) depth[g] = std::sqrt(std::clamp((vc[g] - v0[g]) / (v1[g] - v0[g]), 0.0, 2.25));
-        for (size_t f = 0; f < s.rows.size(); ++f)
-            for (size_t c = 0; c < s.bandHz.size(); ++c) {
-                const size_t g = std::min(depth.size() - 1, static_cast<size_t>(motion.group(s.bandHz[c])));
-                s.rows[f][c] *= std::pow(mm[f][c], depth[g]);
-            }
+        for (Source& s : sources)
+            for (size_t f = 0; f < s.rows.size(); ++f)
+                for (size_t c = 0; c < s.rows[f].size(); ++c) {
+                    const size_t g = std::min(depth.size() - 1, static_cast<size_t>(s.group[f][c]));
+                    s.rows[f][c] *= std::pow(s.moved[f][c], depth[g]);
+                }
+        for (size_t i = 0; i < sources.size(); ++i) scale(i, energy(i), before[i]);
     };
 
     if (hasH) {
@@ -587,59 +569,12 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
         subtract(i);
     }
     if (hasN) {
-        // The pulse-locked part, steady (for the table, which the motion
-        // multiplies) and plain (the target), beyond the harmonic part.
-        auto locked = [&](const Clip& c) {
-            Clip l;
-            l.sampleRate = rate;
-            l.samples = pulseLocked(c.samples, target.beats);
-            return splitClip(l, target.f0, target.beats);
-        };
-        // The mean of k neighbours holds the locked part C and a k-th of the
-        // rest's power N, so C = (k locked - all) / (k - 1).
-        const Split ls = locked(steady(clip, motion)), lp = locked(clip);
-        constexpr double k = 6;
-        auto coherent = [&](double lockedE, double all) { return (k * lockedE - all) / (k - 1); };
-        std::vector<double> pulseSteady(cells), noiseSteady(cells), pulseWant(cells);
-        double pulseE = 0;
-        for (size_t c = 0; c < cells; ++c) {
-            const double cs = coherent(ls.harm[c] + ls.noise[c], target.harm[c] + target.noise[c]);
-            pulseSteady[c] = std::clamp(cs - target.harm[c], 0.0, target.noise[c]);
-            const double cp = coherent(lp.harm[c] + lp.noise[c], total[c]);
-            pulseWant[c] = std::clamp(cp - (total[c] - rest[c]), 0.0, std::max(0.0, rest[c]));
-        }
-        // A cell's locked power is a few cycles' estimate: its share of the
-        // noise is read over the time the band's width needs (as the noise
-        // table's colour is), so neither layer's table flickers with it.
-        std::vector<double> restPos(cells);
-        for (size_t c = 0; c < cells; ++c) restPos[c] = std::max(0.0, rest[c]);
-        const std::vector<double> shareSteady = smoothShare(target, pulseSteady, target.noise);
-        const std::vector<double> shareWant = smoothShare(plain, pulseWant, restPos);
-        for (size_t c = 0; c < cells; ++c) {
-            pulseSteady[c] = shareSteady[c] * target.noise[c];
-            noiseSteady[c] = target.noise[c] - pulseSteady[c];
-            pulseWant[c] = shareWant[c] * restPos[c];
-            pulseE += pulseWant[c];
-        }
-        if (pulseE > 0.05 * std::accumulate(rest.begin(), rest.end(), 0.0)) {
-            Source p = bankSource(target, pulseSteady, 'p', rate);
-            // An impulse train's power goes with its rate: rows as for unit
-            // white noise.
-            for (size_t f = 0; f < p.times.size(); ++f) {
-                const double k = std::sqrt(rate / std::max(20.0, valueAt(pitch, p.times[f])));
-                for (double& v : p.rows[f]) v *= k;
-            }
-            const size_t i = add(std::move(p));
-            fit(i, pulseWant);
-            subtract(i);
-        }
-        const size_t i = add(bankSource(target, noiseSteady, 'n', rate));
+        const size_t i = add(noiseSource(target, rate));
         std::vector<double> want(cells);
         for (size_t c = 0; c < cells; ++c) want[c] = std::max(rest[c], 0.1 * total[c]);
         fit(i, want);
-        fitDepth(i);
-        level(i, want);
     }
+    if (!sources.empty()) fitDepth();
     std::vector<std::string> layers;
     for (size_t i = 0; i < sources.size(); ++i) layers.push_back(layer(i));
     out.json = graphJson(layers, ids);

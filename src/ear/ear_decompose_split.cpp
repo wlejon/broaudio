@@ -20,16 +20,51 @@ constexpr int kPeriods = 8;          // fewest periods per pitch-synchronous fra
 constexpr double kMinWindowSec = 0.04;
 constexpr double kTopHz = 16000;
 
-// The pitch per STFT frame: where the autocorrelation track reads the frame
-// as voiced, the harmonic sieve's (sievePitch; the autocorrelation's own
-// value takes a strong formant's ringing for the period).
+// The pitch per STFT frame: where the autocorrelation reads the frame as
+// voiced, the harmonic sieve's (sievePitch; the autocorrelation's own value
+// takes a strong formant's ringing for the period). A rough voice's
+// correlation dips frame by frame, and a voice does not stop for a frame:
+// voicing starts at a correlation of 0.45 and holds down to 0.25 (read both
+// ways through the clip), gaps up to 60 ms between voiced frames are voiced,
+// and runs under 25 ms are not.
 std::vector<double> trackFramePitch(const Clip& clip, const Stft& s) {
     std::vector<double> x(clip.samples.begin(), clip.samples.end());
     PitchOptions po;
-    po.voiced = 0.45;
+    po.voiced = 0.25;
     const std::vector<PitchFrame> track = trackPitch(x, clip.sampleRate, po);
-    std::vector<char> voiced(s.frames, 0);
-    for (int f = 0; f < s.frames; ++f) voiced[f] = !std::isnan(f0At(track, s.time(f)));
+    const int F = s.frames;
+    std::vector<double> corr(F, 0.0);
+    if (!track.empty()) {
+        const double step = track.size() > 1 ? track[1].time - track[0].time : 1;
+        for (int f = 0; f < F; ++f) {
+            const long long i = std::llround((s.time(f) - track[0].time) / step);
+            if (i < 0 || i >= static_cast<long long>(track.size())) continue;
+            const PitchFrame& p = track[static_cast<size_t>(i)];
+            corr[f] = p.active && !std::isnan(p.f0) ? p.corr : 0.0;
+        }
+    }
+    std::vector<char> voiced(F, 0);
+    for (int pass = 0; pass < 2; ++pass) {
+        bool on = false;
+        for (int j = 0; j < F; ++j) {
+            const int f = pass == 0 ? j : F - 1 - j;
+            on = corr[f] >= 0.45 || (on && corr[f] >= 0.25);
+            if (on) voiced[f] = 1;
+        }
+    }
+    const int gap = static_cast<int>(std::lround(0.06 / s.hopSec)), shortRun = static_cast<int>(std::lround(0.025 / s.hopSec));
+    for (int f = 0; f < F;) {
+        int g = f;
+        while (g < F && voiced[g] == voiced[f]) ++g;
+        if (!voiced[f] && f > 0 && g < F && g - f <= gap) std::fill(voiced.begin() + f, voiced.begin() + g, 1);
+        f = g;
+    }
+    for (int f = 0; f < F;) {
+        int g = f;
+        while (g < F && voiced[g] == voiced[f]) ++g;
+        if (voiced[f] && g - f < shortRun) std::fill(voiced.begin() + f, voiced.begin() + g, 0);
+        f = g;
+    }
     return sievePitch(s, voiced);
 }
 
@@ -205,19 +240,26 @@ Split splitClip(const Clip& clip, std::vector<double> f0, std::vector<Beat> beat
                 for (int k = K * h - K / 2; k < K * h + K / 2; ++k) region += P(k);
                 const double centre = P(kp - 1) + P(kp) + P(kp + 1) - 3 * floorP;
                 const double e = lobe - 5 * floorP;
-                // A harmonic counts when its lobe holds as much again as
-                // the floor under it would, and holds it as a steady
-                // sinusoid's lobe does: nine tenths in its middle three bins
-                // (a resonance ringing on noise spreads wider).
-                if (e > 5 * floorP && region > 0 && centre >= 0.9 * e) {
-                    eh[h] = e;
-                    frac[h] = std::clamp(e / region, 0.0, 1.0);
-                    frameH += e;
+                // A harmonic counts as far as its lobe holds as much again
+                // as the floor under it would (fully at half as much again,
+                // not at all at half), and holds it as a steady sinusoid's
+                // lobe does: nine tenths in its middle three bins (fully;
+                // not at all at three quarters; a resonance ringing on noise
+                // spreads wider). A sliding weight, not a yes or no: a
+                // harmonic near either line would blink between frames.
+                const double above = floorP > 0 ? e / (5 * floorP) : (e > 0 ? 2.0 : 0.0);
+                const double steadyShare = e > 0 ? centre / e : 0.0;
+                const double wgt = std::clamp(above - 0.5, 0.0, 1.0) * std::clamp((steadyShare - 0.75) / 0.15, 0.0, 1.0);
+                if (wgt > 0 && region > 0) {
+                    const double eW = wgt * e;
+                    eh[h] = eW;
+                    frac[h] = std::clamp(eW / region, 0.0, 1.0);
+                    frameH += eW;
                     // A sinusoid of amplitude A puts 1.5 A^2 in its five
                     // Hann-lobe bins.
                     if (h <= Split::kHarmCols) {
                         const size_t at = static_cast<size_t>(f) * Split::kHarmCols + h - 1;
-                        sp.harmAmp[at] = static_cast<float>(std::sqrt(e / 1.5));
+                        sp.harmAmp[at] = static_cast<float>(std::sqrt(eW / 1.5));
                         // The window starts a whole number of periods before
                         // the centre and is symmetric, so bin K h's angle is
                         // the harmonic's phase there.

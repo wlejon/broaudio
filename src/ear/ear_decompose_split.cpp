@@ -20,6 +20,39 @@ constexpr int kPeriods = 8;          // fewest periods per pitch-synchronous fra
 constexpr double kMinWindowSec = 0.04;
 constexpr double kTopHz = 16000;
 
+// A rough voice skips or doubles a pulse now and then, and the pitch
+// follows it for a cycle or two at half or twice its rate, where the
+// harmonics' numbers change: shorter than a harmonic frame (8 periods, 40
+// ms), it cannot be read, and played it moves strong harmonics an octave.
+// Each stretch of a voiced run a jump (over 1.4 times) apart from both
+// sides, which are not a jump apart from each other (or from its one side,
+// at a run's end), and shorter than that, takes the line between them.
+void dropShortJumps(std::vector<double>& f0, double hopSec) {
+    const int F = static_cast<int>(f0.size());
+    auto apart = [](double a, double b) { return a > 1.4 * b || b > 1.4 * a; };
+    for (int pass = 0; pass < 4; ++pass) {
+        bool changed = false;
+        for (int a = 0; a < F;) {
+            if (std::isnan(f0[a])) { ++a; continue; }
+            int z = a + 1;
+            while (z < F && !std::isnan(f0[z]) && !apart(f0[z], f0[z - 1])) ++z;
+            // [a, z) is one stretch; its neighbours in the run are a - 1 and z.
+            const bool left = a > 0 && !std::isnan(f0[a - 1]), right = z < F && !std::isnan(f0[z]);
+            double mean = 0;
+            for (int f = a; f < z; ++f) mean += f0[f];
+            mean /= z - a;
+            const double need = std::max(0.04, 8 / mean);
+            if ((z - a) * hopSec < need && (left || right) && !(left && right && apart(f0[a - 1], f0[z]))) {
+                const double x0 = left ? f0[a - 1] : f0[z], x1 = right ? f0[z] : f0[a - 1];
+                for (int f = a; f < z; ++f) f0[f] = x0 + (x1 - x0) * (f - a + 1) / (z - a + 1);
+                changed = true;
+            }
+            a = z;
+        }
+        if (!changed) break;
+    }
+}
+
 // The pitch per STFT frame: where the autocorrelation reads the frame as
 // voiced, the harmonic sieve's (sievePitch; the autocorrelation's own value
 // takes a strong formant's ringing for the period). A rough voice's
@@ -65,7 +98,9 @@ std::vector<double> trackFramePitch(const Clip& clip, const Stft& s) {
         if (voiced[f] && g - f < shortRun) std::fill(voiced.begin() + f, voiced.begin() + g, 0);
         f = g;
     }
-    return sievePitch(s, voiced);
+    std::vector<double> f0 = sievePitch(s, voiced);
+    dropShortJumps(f0, s.hopSec);
+    return f0;
 }
 
 // The pitch at every sample (frames' values joined by straight lines, held
@@ -143,10 +178,34 @@ Split splitClip(const Clip& clip, std::vector<double> f0, std::vector<Beat> beat
     // least 8 and at least 40 ms, a power of two), M samples each (M f0 >=
     // the sample rate, so nothing folds), Hann-windowed; harmonic h lands on
     // bin K h. 40 ms is what tells a steady tone from a noise band ringing
-    // at its pitch.
-    auto warp = [&](int f, double hz0, const std::vector<double>& phase) {
+    // at its pitch. A frame's periods are all on one side of a jump in the
+    // pitch (a growl's period doubling or tripling setting in or ending,
+    // where harmonic h of one side is another number on the other): the
+    // window slides off the jump, and where the side is shorter than K
+    // periods, K halves (to 8 at least, which the lobe test needs; a side
+    // shorter than that is read across the jump).
+    auto jumpsOf = [&](const std::vector<double>& phase) {
+        std::vector<double> J;
+        double last = NAN;
+        for (int f = 0; f < s.frames; ++f) {
+            const double v = sp.f0[f];
+            if (std::isnan(v) || v <= 0) continue;
+            if (!std::isnan(last) && (v > 1.4 * last || v < last / 1.4)) J.push_back(phase[std::min(n, static_cast<size_t>(f) * s.hop)]);
+            last = v;
+        }
+        return J;
+    };
+    auto warp = [&](int f, double hz0, const std::vector<double>& phase, const std::vector<double>& jumps) {
         M = nextPow2(static_cast<int>(std::ceil(rate / hz0)));
         K = nextPow2(std::max(kPeriods, static_cast<int>(std::ceil(kMinWindowSec * hz0))));
+        const size_t c = std::min(n, static_cast<size_t>(f) * s.hop);
+        double phc = phase[c];
+        {
+            const auto it = std::upper_bound(jumps.begin(), jumps.end(), phc);
+            const double lo = it == jumps.begin() ? -1e300 : *(it - 1), hi = it == jumps.end() ? 1e300 : *it;
+            while (K > kPeriods && hi - lo < K) K /= 2;
+            if (hi - lo >= K) phc = std::clamp(phc, lo + K * 0.5, hi - K * 0.5);
+        }
         N = K * M;
         {
             re.assign(N, 0.0f);
@@ -155,8 +214,6 @@ Split splitClip(const Clip& clip, std::vector<double> f0, std::vector<Beat> beat
                 win.resize(N);
                 for (int i = 0; i < N; ++i) win[i] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * std::numbers::pi * i / N));
             }
-            const size_t c = std::min(n, static_cast<size_t>(f) * s.hop);
-            const double phc = phase[c];
             size_t at = 0;
             for (int j = 0; j < N; ++j) {
                 const double target = phc - K * 0.5 + static_cast<double>(j) / M;
@@ -185,11 +242,12 @@ Split splitClip(const Clip& clip, std::vector<double> f0, std::vector<Beat> beat
         // (least squares, weighted by their power).
         for (int pass = 0; pass < 2; ++pass) {
             const std::vector<double> phase = samplePhase(sp.f0, s.hop, n, rate);
+            const std::vector<double> jumps = jumpsOf(phase);
             std::vector<double> next(sp.f0);
             for (int f = 0; f < s.frames; ++f) {
                 const double hz0 = sp.f0[f];
                 if (std::isnan(hz0) || hz0 <= 0) continue;
-                warp(f, hz0, phase);
+                warp(f, hz0, phase, jumps);
                 double num = 0, den = 0;
                 const int H = std::min({12, M / 2 - 1, static_cast<int>(top / hz0)});
                 for (int h = 1; h <= H; ++h) {
@@ -211,6 +269,7 @@ Split splitClip(const Clip& clip, std::vector<double> f0, std::vector<Beat> beat
     sp.beats = beats.empty() ? readBeats(clip, sp.f0, s.hop) : std::move(beats);
     sp.cycles = beatCycles(sp.beats, n, rate);
     const std::vector<double>& phase = sp.cycles;
+    const std::vector<double> jumps = jumpsOf(phase);
     std::vector<double> frac, eh, noiseBin(s.bins, 0.0);
     for (int f = 0; f < s.frames; ++f) {
         const float* p = s.frame(f);
@@ -218,7 +277,7 @@ Split splitClip(const Clip& clip, std::vector<double> f0, std::vector<Beat> beat
         frac.clear();
         eh.clear();
         if (!std::isnan(hz0) && hz0 > 0) {
-            warp(f, hz0, phase);
+            warp(f, hz0, phase, jumps);
             const int H = std::min(M / 2 - 1, static_cast<int>(top / hz0));
             frac.assign(H + 2, 0.0);
             eh.assign(H + 2, 0.0);

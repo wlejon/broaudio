@@ -67,6 +67,7 @@ struct Source {
     std::vector<std::vector<double>> rows;   // harmonic or band amplitudes per frame
     std::vector<std::vector<double>> phases; // partials: each harmonic's phase per frame
     std::vector<double> bandHz, bandQ;       // bank: the bands
+    std::vector<double> rowHz;               // partials: each frame's pitch (NaN unpitched)
     std::vector<std::vector<double>> response;   // bank: each band's power on the grid
     // Per row and column, the motion multiplied in and its octave group.
     std::vector<std::vector<double>> moved;
@@ -119,9 +120,16 @@ double valueAt(const Curve& c, double t) {
     return c.values[j - 1] + (c.values[j] - c.values[j - 1]) * u;
 }
 
+// Two pitches a jump apart (a growl's period doubling or tripling setting in
+// or ending): harmonic h of one is another number of the other.
+bool apart(double a, double b) {
+    return !std::isnan(a) && !std::isnan(b) && (a > 1.4 * b || b > 1.4 * a);
+}
+
 // A 10 ms table at the motion's 2 ms steps: each column straight between
 // its frames (a harmonic's as its complex coefficient, so its phase blends
-// rather than jumps), times the motion where the column sounds (band b's
+// rather than jumps; across a jump in the pitch, the frame on the playing
+// pitch's side, so the switch falls on the beat), times the motion where the column sounds (band b's
 // centre, or harmonic h at h times the pitch): over a period for the
 // harmonics, whose pulses are their motion within one; within it for the
 // noise. The motion multiplied in is kept, for its depth.
@@ -138,8 +146,10 @@ void expand(Source& src, const Motion& mo, const Curve& pitch) {
         const double t = k * mo.hopSec;
         size_t j = static_cast<size_t>(std::upper_bound(src.times.begin(), src.times.end(), t) - src.times.begin());
         const size_t i0 = j == 0 ? 0 : j - 1, i1 = std::min(F - 1, j);
-        const double u = i1 == i0 ? 0.0 : std::clamp((t - src.times[i0]) / (src.times[i1] - src.times[i0]), 0.0, 1.0);
+        double u = i1 == i0 ? 0.0 : std::clamp((t - src.times[i0]) / (src.times[i1] - src.times[i0]), 0.0, 1.0);
         const double f0 = partials ? valueAt(pitch, t) : 0.0;
+        if (partials && apart(src.rowHz[i0], src.rowHz[i1]))
+            u = std::abs(std::log(f0 / src.rowHz[i1])) < std::abs(std::log(f0 / src.rowHz[i0])) ? 1.0 : 0.0;
         std::vector<double> row(C), ph(partials ? C : 0), moved(C);
         std::vector<int> group(C);
         for (size_t c = 0; c < C; ++c) {
@@ -232,8 +242,9 @@ void nnls(const std::vector<std::vector<double>>& S, const std::vector<double>& 
 
 // The harmonic part's table: the split's harmonic amplitudes every
 // kFrameStep frames (each the rms over +-2 frames, so a harmonic missing
-// from one frame dips rather than drops out), as many columns as any frame
-// uses.
+// from one frame dips rather than drops out; frames across a jump in the
+// pitch left out, where harmonic h is another number), as many columns as
+// any frame uses.
 Source harmonicSource(const Split& sp) {
     Source src;
     src.kind = 'h';
@@ -245,15 +256,17 @@ Source harmonicSource(const Split& sp) {
     for (int f = 0; f < F; f += kFrameStep) {
         src.times.push_back(sp.s.time(f));
         std::vector<double> row(cols);
+        const double hz = sp.f0[f];
         for (int h = 0; h < cols; ++h) {
             double e = 0;
             for (int q = f - 2; q <= f + 2; ++q) {
-                if (q < 0 || q >= F) continue;
+                if (q < 0 || q >= F || apart(hz, sp.f0[q])) continue;
                 const double a = sp.harmAmp[static_cast<size_t>(q) * H + h];
                 e += a * a;
             }
             row[h] = std::sqrt(e / 5);
         }
+        src.rowHz.push_back(hz);
         // The phases against the oscillator's own cycles (the split's, which
         // the pitch track plays): harmonic h at c cycles is cos(2 pi h (c -
         // c_centre) + P), and the node's harmonics are sines (sin(x + pi/2)

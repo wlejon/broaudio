@@ -382,6 +382,27 @@ void installMic() {
         return ev::fromDouble(e ? e->sampleRate() : 0);
     });
 
+    mic.def("backend", 0, [](Value, std::span<const Value>) -> Value {
+        auto* e = getAudioEngine();
+        return ev::fromUtf8((e && e->audioBackendName()) ? e->audioBackendName() : "none");
+    });
+
+    mic.def("devices", 0, [](Value, std::span<const Value>) -> Value {
+        auto* e = getAudioEngine();
+        if (!e) return hostArrayOf(0, [](size_t) { return ev::undefined(); });
+        auto devs = e->audioDevices(broaudio::AudioDirection::Capture);
+        return hostArrayOf(devs.size(), [&](size_t i) {
+            const auto& d = devs[i];
+            ObjectBuilder o;
+            o.set("id", ev::fromUtf8(d.id));
+            o.set("name", ev::fromUtf8(d.name));
+            o.set("isDefault", ev::fromBool(d.isDefault));
+            o.set("channels", static_cast<double>(d.channels));
+            o.set("sampleRate", static_cast<double>(d.sampleRate));
+            return o.get();
+        });
+    });
+
     mic.def("stats", 0, [](Value, std::span<const Value>) -> Value {
         auto& ms = micState();
         auto* e = getAudioEngine();

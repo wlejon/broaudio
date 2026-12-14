@@ -45,7 +45,8 @@ inline const char* kMetalHit = R"({"nodes": {
 // Every node kind and variant: wired and constant frequency, cutoff, q and
 // pulse width, phase modulation, a segment envelope with a hold and a gate,
 // all three sweep curves, a jittered layer offset, a comb, voices with wired
-// and constant pitch and formants, and a duration.
+// and constant pitch and formants, a partials series and a band bank whose
+// tables are held, ramped and stepped, and a duration.
 inline const char* kKitchenSink = R"({"layers": {
   "a": {"nodes": {
       "lfo":   {"type": "osc", "wave": "triangle", "freq": 5},
@@ -84,7 +85,19 @@ inline const char* kKitchenSink = R"({"layers": {
       "ve":    {"type": "env", "attack": 0.05, "decay": 0.3, "sustain": 0.5, "release": 0.1, "gate": 0.5},
       "w":     {"type": "voice", "vowel": "i", "freq": 220, "b1": 60, "gain": "ve"},
       "vm":    {"type": "mix", "inputs": ["v", {"node": "w", "weight": 0.3}]}
-    }, "output": "vm"}
+    }, "output": "vm"},
+  "d": {"offset": 0.02, "gain": 0.3, "nodes": {
+      "pf":    {"type": "sweep", "from": 150, "to": 90, "time": 0.6},
+      "ps":    {"type": "partials", "freq": "pf", "frames": [
+                   {"time": 0.05, "db": [0, -6, -3, -12, -20]}, {"time": 0.3, "db": [-6, 0, -9, -3, -120]},
+                   {"time": 0.31, "db": [-3, -3, -3, -3, -3]}]},
+      "wn":    {"type": "noise", "color": "white", "gain": 0.2},
+      "bk":    {"type": "bank", "input": "wn", "bands": [300, 900, 2700], "q": 3, "frames": [
+                   {"time": 0, "db": [0, -20, -40]}, {"time": 0.5, "db": [-40, -10, 0]}]},
+      "dm":    {"type": "mix", "inputs": ["ps", "bk"]},
+      "de2":   {"type": "env", "attack": 0.01, "decay": 0.2, "sustain": 0.6, "release": 0.1, "gate": 0.6},
+      "dout":  {"type": "mul", "a": "dm", "b": "de2"}
+    }, "output": "dout"}
 }, "duration": 1.2})";
 
 } // namespace synthtest

@@ -37,7 +37,7 @@ class Function;
 namespace broaudio {
 
 enum class SynthKind : uint8_t {
-    Osc, Fm, Noise, Filter, Env, Shaper, Resonator, Comb, Mul, Mix, Impulses, Excite, Voice,
+    Osc, Fm, Noise, Filter, Env, Shaper, Resonator, Comb, Mul, Mix, Impulses, Excite, Voice, Partials, Bank,
 };
 
 enum class OscWave : uint8_t { Sine, Saw, Square, Triangle };
@@ -58,6 +58,9 @@ constexpr int kSynthMaxK = 1024;         // float constants per layer
 constexpr int kSynthMaxKi = 64;
 constexpr int kSynthMaxBufs = 8;
 constexpr int kSynthMaxPrep = 16;        // prep values per node (a voice's 4 formants x 3)
+constexpr int kSynthMaxPartials = 64;    // harmonics of a partials node
+constexpr int kSynthMaxBands = 32;       // bands of a bank node
+constexpr int kSynthMaxTableFrames = 8192;
 
 // An input slot: an earlier node's output, or constant k[k].
 struct SlotPlan {
@@ -82,6 +85,13 @@ struct SlotPlan {
 //   Voice     freq, open, breath, sub,         kBase: jitter, shimmer, tract, 4 bandwidths
 //             f1, f2, f3, f4, gain             words: phase, rng (int), 1 - amp, length deviation,
 //                                              parity, 2 per formant, tilt, breath (synth_dsp_voice.h)
+//   Partials  freq, gain                       kBase: count level slopes
+//                                              words: phase, count levels
+//   Bank      input, gain                      kBase: 4 coefficients per band, then count level slopes
+//                                              words: 2 per band (filter), then count levels
+// A partials or bank node's levels follow its table (TableDef): the glue
+// writes each level and its per-sample slope at every sub-block, which it
+// splits at the table's frames, so the kernel only adds the slope.
 struct NodePlan {
     SynthKind kind = SynthKind::Mul;
     uint8_t variant = 0;
@@ -212,6 +222,18 @@ struct ExciteDef {
     uint8_t channel = 0; // 0..kSynthExciteChannels-1
 };
 
+// A partials or bank node's levels over time: frames of `columns` linear
+// amplitudes (harmonic h, or band b), joined by straight lines and held
+// before the first frame and after the last. Data, not params.
+struct TableDef {
+    int node = 0;
+    int columns = 0;
+    std::vector<double> times;     // seconds from the layer's start, increasing
+    std::vector<float> amps;       // times.size() x columns
+    std::vector<double> bandHz;    // bank: band centres
+    double q = 2.87;               // bank: every band's Q
+};
+
 struct LayerData {
     std::string id;
     const SynthShape* shape = nullptr;
@@ -222,6 +244,7 @@ struct LayerData {
     std::vector<CombDef> combs;
     std::vector<ImpDef> impulses;
     std::vector<ExciteDef> excites;
+    std::vector<TableDef> tables;
     std::vector<int> rngWords;                // noise generators' rng state words
 };
 

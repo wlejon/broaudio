@@ -235,8 +235,9 @@ typename O::F slot(const SlotPlan& s, Cx& cx, const typename O::F* sig)
 
 } // namespace broaudio::synthdsp
 
-// The voice node, over the helpers above.
+// The voice node and the table-driven nodes, over the helpers above.
 #include "synth_dsp_voice.h"
+#include "synth_dsp_table.h"
 
 namespace broaudio::synthdsp {
 
@@ -517,6 +518,12 @@ typename O::F stepNode(const NodePlan& nd, int j, Cx& cx, const typename O::F* s
     }
     case SynthKind::Voice:
         y = voiceStep<O>(nd, j, cx, sig);
+        break;
+    case SynthKind::Partials:
+        y = partialsStep<O>(nd, cx, slot<O>(nd.slots[0], cx, sig));
+        break;
+    case SynthKind::Bank:
+        y = bankStep<O>(nd, cx, slot<O>(nd.slots[0], cx, sig));
         break;
     case SynthKind::Mul:
         y = slot<O>(nd.slots[0], cx, sig) * slot<O>(nd.slots[1], cx, sig);

@@ -101,6 +101,7 @@ void computeLayerConstants(const LayerData& L, const std::vector<float>& vals, i
         outK[nd.kBase + 2] = static_cast<float>(1.0 / len);
         outK[nd.kBase + 3] = static_cast<float>(std::exp(-6.907755278982137 / len));
     }
+    computeTableConstants(L, fs, outK);
     for (const ExciteDef& ex : L.excites) {
         const NodePlan& nd = plan.nodes[ex.node];
         const double decSec = static_cast<double>(vals[ex.decay]);
@@ -246,6 +247,7 @@ bool SynthVoiceData::runLayer(SynthLayerRun& lr, float* out, int n, bool compile
             if (!e.done && !e.holding) sub = std::min(sub, e.remaining);
             if (!e.released && e.gateAt >= 0) sub = std::min(sub, e.gateAt - lt);
         }
+        for (SynthTableRun& t : lr.tables) sub = std::min(sub, playTable(lr, t, lt));
         const int m = static_cast<int>(sub);
         a.out = out + p;
         for (int c = 0; c < kSynthExciteChannels; ++c) {
@@ -398,7 +400,8 @@ void SynthVoiceData::snap(const SynthGraphData& g, int64_t loopFrames)
         };
         for (const NodePlan& nd : L.shape->plan.nodes) {
             if (nd.slots.empty()) continue;
-            if (nd.kind == SynthKind::Osc || nd.kind == SynthKind::Impulses || nd.kind == SynthKind::Voice) {
+            if (nd.kind == SynthKind::Osc || nd.kind == SynthKind::Impulses || nd.kind == SynthKind::Voice ||
+                nd.kind == SynthKind::Partials) {
                 snapSlot(nd.slots[0], 1.0);
             } else if (nd.kind == SynthKind::Fm) {
                 const double fc = snapSlot(nd.slots[0], 1.0);
@@ -496,6 +499,7 @@ void SynthVoiceData::init(const SynthGraphData& g, int sampleRate, const SynthTr
             v.enter(lr, e, 0, 0);
             v.advance(lr, e, 0);
         }
+        initTableRuns(lr);
     }
     if (maxK > 0) v.reconfigStagingK.assign(maxK, 0.0f);
 }
@@ -598,6 +602,8 @@ void SynthVoiceData::pollReconfigure()
             reconfigStagingK[e.kBase] = layers[li].k[e.kBase];
             reconfigStagingK[e.kBase + 1] = layers[li].k[e.kBase + 1];
         }
+        for (const SynthTableRun& t : layers[li].tables)
+            for (int c = 0; c < t.def->columns; ++c) reconfigStagingK[t.slopeK + c] = layers[li].k[t.slopeK + c];
         std::memcpy(layers[li].k.data(), reconfigStagingK.data(), sz * sizeof(float));
     }
     if (ok) {
@@ -617,6 +623,7 @@ void SynthVoiceData::pollStateClear() noexcept
         SynthLayerRun& lr = layers[li];
         std::fill(lr.words.begin(), lr.words.end(), 0u);
         for (auto& bm : lr.bufMem) std::fill(bm.begin(), bm.end(), 0.0f);
+        for (SynthTableRun& t : lr.tables) t.written = SIZE_MAX;   // levels again at the next sub-block
         if (lr.L && lr.shape) {
             const LayerData& L = *lr.L;
             const LayerPlan& plan = lr.shape->plan;

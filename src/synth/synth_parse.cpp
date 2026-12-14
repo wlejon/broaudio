@@ -78,6 +78,7 @@ struct PNode {
     CombDef comb;
     ImpDef imp;
     ExciteDef excite;
+    TableDef table;
     int count = 0;
 };
 
@@ -208,6 +209,7 @@ private:
 
     void node(PNode& n, const json& obj);
     void env(PNode& n, const json& obj);
+    void table(PNode& n, const json& obj, bool bank);
     void layer(LayerData& L, const std::string& id, const json& nodes, const json& output,
                const std::string& path);
 };
@@ -324,6 +326,8 @@ void Parser::node(PNode& n, const json& obj)
                      field(obj, n, "tract", 1.0f, {0.1f, 10.0f}),
                      field(obj, n, "b1", 80.0f, {10.0f, 1e5f}), field(obj, n, "b2", 100.0f, {10.0f, 1e5f}),
                      field(obj, n, "b3", 160.0f, {10.0f, 1e5f}), field(obj, n, "b4", 250.0f, {10.0f, 1e5f})};
+    } else if (type == "partials" || type == "bank") {
+        table(n, obj, type == "bank");
     } else if (type == "excite") {
         allowOnly(obj, n.path, "excite", {"channel", "attack", "decay", "gain"});
         n.kind = SynthKind::Excite;
@@ -392,8 +396,74 @@ void Parser::node(PNode& n, const json& obj)
         n.slots.push_back(gain());
     } else {
         fail(n.path + ".type", "unknown type '" + type + "' (osc, fm, noise, filter, env, sweep, shaper, "
-                                                         "resonator, comb, impulses, voice, excite, mul, mix)");
+                                                         "resonator, comb, impulses, voice, partials, bank, excite, mul, mix)");
     }
+}
+
+// A partials node {freq, frames} or a bank node {input, bands, q, frames}:
+// frames [{time, db: [...]}], one level per harmonic (1..64) or per band.
+void Parser::table(PNode& n, const json& obj, bool bank)
+{
+    TableDef& t = n.table;
+    auto gain = [&]() { return slot(obj, n, "gain", 1.0f, kAny); };
+    if (bank) {
+        allowOnly(obj, n.path, "bank", {"input", "bands", "q", "frames", "gain"});
+        n.kind = SynthKind::Bank;
+        n.slots = {slot(obj, n, "input", 0.0f, kAny, true), gain()};
+        const std::string bp = n.path + ".bands";
+        if (!obj.contains("bands")) fail(bp, "required: the bands' centres in Hz");
+        const json& bs = obj["bands"];
+        if (!bs.is_array() || bs.empty() || bs.size() > static_cast<size_t>(kSynthMaxBands))
+            fail(bp, "must be an array of 1 to " + std::to_string(kSynthMaxBands) + " centres in Hz");
+        for (size_t i = 0; i < bs.size(); ++i) {
+            if (!bs[i].is_number() || !(bs[i].get<double>() >= 1.0 && bs[i].get<double>() <= 1e5))
+                fail(bp + "." + std::to_string(i), "must be a number of Hz, 1 to 100000");
+            t.bandHz.push_back(bs[i].get<double>());
+        }
+        if (obj.contains("q")) {
+            const json& q = obj["q"];
+            if (!q.is_number() || !(q.get<double>() >= 0.05 && q.get<double>() <= 1000))
+                fail(n.path + ".q", "must be a number, 0.05 to 1000");
+            t.q = q.get<double>();
+        }
+        t.columns = static_cast<int>(t.bandHz.size());
+    } else {
+        allowOnly(obj, n.path, "partials", {"freq", "frames", "gain"});
+        n.kind = SynthKind::Partials;
+        n.slots = {slot(obj, n, "freq", 110.0f, kFreq), gain()};
+    }
+    const std::string fp = n.path + ".frames";
+    if (!obj.contains("frames")) fail(fp, "required: [{time, db: [...]}, ...]");
+    const json& fs = obj["frames"];
+    if (!fs.is_array() || fs.empty() || fs.size() > static_cast<size_t>(kSynthMaxTableFrames))
+        fail(fp, "must be an array of 1 to " + std::to_string(kSynthMaxTableFrames) + " frames {time, db}");
+    const int most = bank ? t.columns : kSynthMaxPartials;
+    for (size_t i = 0; i < fs.size(); ++i) {
+        const json& f = fs[i];
+        const std::string path = fp + "." + std::to_string(i);
+        if (!f.is_object()) fail(path, "a frame must be an object {time, db}");
+        for (auto it = f.begin(); it != f.end(); ++it)
+            if (it.key() != "time" && it.key() != "db")
+                fail(path, "unknown field '" + it.key() + "' (a frame has time, db)");
+        if (!f.contains("time") || !f["time"].is_number() || !(f["time"].get<double>() >= 0))
+            fail(path + ".time", "required: seconds from the layer's start, 0 or more");
+        const double time = f["time"].get<double>();
+        if (!t.times.empty() && !(time > t.times.back())) fail(path + ".time", "must be later than the frame before");
+        if (!f.contains("db") || !f["db"].is_array()) fail(path + ".db", "required: an array of levels in dB");
+        const json& db = f["db"];
+        if (i == 0 && !bank) t.columns = static_cast<int>(db.size());
+        if (db.empty() || static_cast<int>(db.size()) > most || static_cast<int>(db.size()) != t.columns)
+            fail(path + ".db", bank ? "must hold one level per band (" + std::to_string(t.columns) + ")"
+                                    : "must hold 1 to " + std::to_string(most) + " levels, as many as the first frame");
+        for (size_t c = 0; c < db.size(); ++c) {
+            if (!db[c].is_number()) fail(path + ".db." + std::to_string(c), "must be a number of dB");
+            const double v = db[c].get<double>();
+            if (!(v <= 60)) fail(path + ".db." + std::to_string(c), "must be at most 60 dB");
+            t.amps.push_back(v <= -120 ? 0.0f : static_cast<float>(std::pow(10.0, v / 20)));
+        }
+        t.times.push_back(time);
+    }
+    n.count = t.columns;
 }
 
 void Parser::env(PNode& n, const json& obj)
@@ -574,6 +644,10 @@ void Parser::layer(LayerData& L, const std::string& id, const json& nodes, const
             d.node = ni;
             L.excites.push_back(d);
             d_.hasExcite = true;
+        } else if (n.kind == SynthKind::Partials || n.kind == SynthKind::Bank) {
+            TableDef t = n.table;
+            t.node = ni;
+            L.tables.push_back(std::move(t));
         }
     }
     L.shape = internSynthShape(std::move(plan));
@@ -697,6 +771,17 @@ void layoutSynthPlan(LayerPlan& plan)
             word(false);   // phase
             word(true);    // rng
             for (int i = 0; i < 3 + 2 * 4 + 2; ++i) word(false);   // 1 - amp, deviation, parity, formants, tilt, breath
+            break;
+        case SynthKind::Partials:
+            n.kBase = k;
+            k += n.count;   // level slopes
+            word(false);    // phase
+            for (int i = 0; i < n.count; ++i) word(false);   // levels
+            break;
+        case SynthKind::Bank:
+            n.kBase = k;
+            k += 5 * n.count;   // 4 filter coefficients per band, then level slopes
+            for (int i = 0; i < 3 * n.count; ++i) word(false);   // 2 filter states per band, then levels
             break;
         case SynthKind::Excite:
             n.kBase = k;

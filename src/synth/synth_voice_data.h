@@ -26,6 +26,23 @@ struct SynthEnvRun {
     bool released = false;
 };
 
+// A partials or bank node's table, as the glue plays it: at a segment's first
+// sub-block each level word is set to the table's value and each slope k to
+// its change per sample until the next frame (where the sub-block is cut).
+struct SynthTableRun {
+    const TableDef* def = nullptr;
+    int levelWord = 0;          // first level word
+    int slopeK = 0;             // first slope constant
+    size_t next = 0;            // the first frame later than the layer's time
+    size_t written = SIZE_MAX;  // the `next` the levels were last written for
+};
+
+// synth_voice_table.cpp: a bank's band coefficients into a layer's k, and a
+// layer run's table runs.
+struct SynthLayerRun;
+void computeTableConstants(const LayerData& L, double fs, std::vector<float>& outK);
+void initTableRuns(SynthLayerRun& lr);
+
 struct SynthLayerRun {
     const LayerData* L = nullptr;
     const SynthShape* shape = nullptr;
@@ -35,6 +52,7 @@ struct SynthLayerRun {
     std::vector<std::vector<float>> bufMem;
     std::vector<float*> bufs;
     std::vector<SynthEnvRun> envs;
+    std::vector<SynthTableRun> tables;
     int64_t offset = 0;
     int64_t time = 0;
     bool started = false;
@@ -121,6 +139,9 @@ struct SynthVoiceData {
     void enter(SynthLayerRun& lr, SynthEnvRun& e, int s, int64_t lt);
     void release(SynthLayerRun& lr, SynthEnvRun& e, int64_t lt);
     void advance(SynthLayerRun& lr, SynthEnvRun& e, int64_t lt);
+    // Set a table's levels and slopes at layer time lt; the frames until its
+    // next frame (or kInf past the last).
+    int64_t playTable(SynthLayerRun& lr, SynthTableRun& t, int64_t lt);
     bool runLayer(SynthLayerRun& lr, float* out, int n, bool compiled,
                   const float* const* exPtrs = nullptr, int64_t chunkPos = -1);
     void snap(const SynthGraphData& g, int64_t loopFrames);

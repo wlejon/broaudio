@@ -144,6 +144,7 @@ add_library(broaudio STATIC
     src/synth/voice_allocator.cpp
     src/synth/synth_parse.cpp
     src/synth/synth_voice.cpp
+    src/synth/synth_voice_table.cpp
     src/synth/synth_graph.cpp
     src/synth/synth_loop.cpp
     src/synth/synth_interp.cpp

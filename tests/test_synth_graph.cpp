@@ -8,6 +8,8 @@
 #include "broaudio/spatial/voice_jit.h"
 #include "broaudio/synth/synth_graph.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -82,7 +84,7 @@ TEST(parses_and_shares_shapes)
         "exc": {"type": "noise", "gain": "ee"}}, "output": "res"})");
     ASSERT_TRUE(c->layerShapeKey(0) == a->layerShapeKey(0));
     auto k = SynthGraph::fromJson(synthtest::kKitchenSink);
-    ASSERT_EQ(k->layerCount(), 3);
+    ASSERT_EQ(k->layerCount(), 4);
     ASSERT_TRUE(k->paramIndex("b.offset") >= 0);
     ASSERT_TRUE(k->paramIndex("de.segments.1.level") >= 0);
     ASSERT_TRUE(k->paramIndex("vib.inputs.1.weight") >= 0);
@@ -272,6 +274,11 @@ TEST(invalid_descriptions_name_the_field)
         {R"({"layers": {"x": {"nodes": {"a": {"type": "osc"}}, "output": "a"}, "y": {"nodes": {"b": {"type": "osc", "freq": "a"}}, "output": "b"}}})", "in another layer"},
         {R"({"nodes": {"a": {"type": "env", "segments": [{"time": 1, "level": 1}], "hold": 3}}, "output": "a"})", "nodes.a.hold"},
         {R"({"nodes": {"a": {"type": "sweep", "from": 1}}, "output": "a"})", "nodes.a.to: required"},
+        {R"({"nodes": {"a": {"type": "partials"}}, "output": "a"})", "nodes.a.frames: required"},
+        {R"({"nodes": {"a": {"type": "partials", "frames": [{"time": 0, "db": [0, 0]}, {"time": 0, "db": [0, 0]}]}}, "output": "a"})", "frames.1.time: must be later"},
+        {R"({"nodes": {"a": {"type": "partials", "frames": [{"time": 0, "db": [0, 0]}, {"time": 1, "db": [0]}]}}, "output": "a"})", "frames.1.db: must hold"},
+        {R"({"nodes": {"a": {"type": "bank", "input": "n", "bands": [100, 200], "frames": [{"time": 0, "db": [0]}]}, "n": {"type": "noise"}}, "output": "a"})", "one level per band (2)"},
+        {R"({"nodes": {"a": {"type": "bank", "input": "n", "frames": [{"time": 0, "db": [0]}]}, "n": {"type": "noise"}}, "output": "a"})", "nodes.a.bands: required"},
     };
     for (const Bad& b : bad) {
         std::string msg;
@@ -284,6 +291,70 @@ TEST(invalid_descriptions_name_the_field)
             std::printf("  expected '%s', got '%s'\n", b.expect, msg.c_str());
         ASSERT_TRUE(msg.find(b.expect) != std::string::npos);
     }
+    PASS();
+}
+
+// The amplitude of `hz` in x over [s0, s0 + n), by projection.
+double toneAmp(const std::vector<float>& x, int sr, double hz, int s0, int n)
+{
+    double re = 0, im = 0;
+    for (int i = 0; i < n; ++i) {
+        const double w = 2 * 3.14159265358979323846 * hz * (s0 + i) / sr;
+        re += x[s0 + i] * std::cos(w);
+        im += x[s0 + i] * std::sin(w);
+    }
+    return 2 * std::hypot(re, im) / n;
+}
+
+TEST(partials_follow_their_table)
+{
+    // Three harmonics of 200 Hz, ramping in amplitude from (1, 0.5, 0.25) at
+    // 0.1 s to (0, 1, 0.5) at 0.9 s, held either side; 9 kHz's third harmonic
+    // is past Nyquist and silent.
+    auto g = SynthGraph::fromJson(R"({"nodes": {"o": {"type": "partials", "freq": 200, "frames": [
+        {"time": 0.1, "db": [0, -6.0206, -12.0412]}, {"time": 0.9, "db": [-200, 0, -6.0206]}]}},
+        "output": "o", "duration": 1.0})");
+    SynthTrigger t;
+    const int sr = 48000;
+    auto x = renderPattern(g, sr, t, false, {333, 64, 1000}, sr);
+    ASSERT_EQ(static_cast<int>(x.size()), sr);
+    auto near = [](double a, double b) { return std::fabs(a - b) < 0.01; };
+    // Held before the first frame (0.0..0.1 s).
+    ASSERT_TRUE(near(toneAmp(x, sr, 200, 0, 4800), 1.0) && near(toneAmp(x, sr, 400, 0, 4800), 0.5));
+    // Halfway (0.45..0.55 s): the mean of the ends.
+    ASSERT_TRUE(near(toneAmp(x, sr, 200, 21600, 4800), 0.5) && near(toneAmp(x, sr, 400, 21600, 4800), 0.75) &&
+                near(toneAmp(x, sr, 600, 21600, 4800), 0.375));
+    // Held after the last (0.9..1.0 s).
+    ASSERT_TRUE(toneAmp(x, sr, 200, 43200, 4800) < 1e-3 && near(toneAmp(x, sr, 400, 43200, 4800), 1.0));
+    ASSERT_TRUE(sameBits(x, renderPattern(g, sr, t, true, {4096}, sr)));
+    auto hi = SynthGraph::fromJson(R"({"nodes": {"o": {"type": "partials", "freq": 9000, "frames": [
+        {"time": 0, "db": [0, 0, 0]}]}}, "output": "o", "duration": 0.2})");
+    auto y = renderPattern(hi, sr, t, false, {512}, sr);
+    ASSERT_TRUE(near(toneAmp(y, sr, 18000, 0, 4800), 1.0) && toneAmp(y, sr, 21000, 0, 4800) < 1e-4);
+    PASS();
+}
+
+TEST(bank_bands_follow_their_table)
+{
+    // A sine at each band's centre passes at the band's level: 500 Hz at
+    // 0 dB then -40, 2 kHz the other way round.
+    auto g = SynthGraph::fromJson(R"({"nodes": {
+        "a": {"type": "osc", "wave": "sine", "freq": 500}, "b": {"type": "osc", "wave": "sine", "freq": 2000},
+        "m": {"type": "mix", "inputs": ["a", "b"]},
+        "o": {"type": "bank", "input": "m", "bands": [500, 2000], "q": 8, "frames": [
+            {"time": 0, "db": [0, -40]}, {"time": 0.5, "db": [-40, 0]}]}},
+        "output": "o", "duration": 1.0})");
+    SynthTrigger t;
+    const int sr = 48000;
+    auto x = renderPattern(g, sr, t, false, {700, 13}, sr);
+    auto db = [](double a) { return 20 * std::log10(std::max(a, 1e-9)); };
+    // At 0.05 s, a tenth of the way along the (linear amplitude) ramp from
+    // (1, 0.01) to (0.01, 1); held after it.
+    ASSERT_TRUE(std::fabs(toneAmp(x, sr, 500, 2160, 480) - 0.901) < 0.03);
+    ASSERT_TRUE(std::fabs(toneAmp(x, sr, 2000, 2160, 480) - 0.109) < 0.03);
+    ASSERT_TRUE(std::fabs(db(toneAmp(x, sr, 2000, 38400, 4800))) < 1.0);
+    ASSERT_TRUE(db(toneAmp(x, sr, 500, 38400, 4800)) < -25);   // its band at -40, the 2 kHz band's skirt -29.5
+    ASSERT_TRUE(sameBits(x, renderPattern(g, sr, t, true, {4096}, sr)));
     PASS();
 }
 

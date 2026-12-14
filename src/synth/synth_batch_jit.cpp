@@ -310,7 +310,8 @@ int renderSynthVoiceBatch(SynthVoice* const* voices,
         if (!v0 || v0->loop_ || !v0->d_ || v0->d_->done || !v0->d_->persistent) continue;
         if (v0->d_->layers.size() != 1) continue;
         const SynthLayerRun& lr0 = v0->d_->layers[0];
-        if (!lr0.envs.empty() || !lr0.shape || lr0.offset > v0->d_->pos) continue;
+        // (Envelopes and tables need the glue's sub-blocks: such layers run alone.)
+        if (!lr0.envs.empty() || !lr0.tables.empty() || !lr0.shape || lr0.offset > v0->d_->pos) continue;
         const SynthShape* shape = lr0.shape;
         SynthBatchKernelFn bfn = shape->batchKernel();
         if (!bfn) {
@@ -329,7 +330,7 @@ int renderSynthVoiceBatch(SynthVoice* const* voices,
             if (!vj || vj->loop_ || !vj->d_ || vj->d_->done || !vj->d_->persistent) continue;
             if (vj->d_->layers.size() != 1) continue;
             const SynthLayerRun& lrj = vj->d_->layers[0];
-            if (lrj.shape != shape || !lrj.envs.empty() || lrj.offset > vj->d_->pos) continue;
+            if (lrj.shape != shape || !lrj.envs.empty() || !lrj.tables.empty() || lrj.offset > vj->d_->pos) continue;
             idxList[nSameShape++] = j;
         }
         if (nSameShape < 2) continue;

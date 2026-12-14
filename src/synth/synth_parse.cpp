@@ -611,7 +611,10 @@ void layoutSynthPlan(LayerPlan& plan)
         plan.wordIsInt.push_back(isInt ? 1 : 0);
         return words++;
     };
-    std::string key = "v1";
+    // The version of the node arithmetic (synth_dsp.h): compiled kernels are
+    // cached on disk by this key, so any change to what a node computes bumps
+    // it. v3: the shaper anti-aliased (carrying state), four-point BLEP.
+    std::string key = "v3";
     for (size_t j = 0; j < plan.nodes.size(); ++j) {
         NodePlan& n = plan.nodes[j];
         key += ';';
@@ -642,7 +645,7 @@ void layoutSynthPlan(LayerPlan& plan)
             break;
         case SynthKind::Filter: word(false); word(false); break;
         case SynthKind::Env: n.kBase = k; k += 2; word(false); break;
-        case SynthKind::Shaper: break;
+        case SynthKind::Shaper: word(false); word(false); break;   // last input, its antiderivative
         case SynthKind::Resonator:
             n.kBase = k;
             k += 3 * n.count;

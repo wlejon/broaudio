@@ -53,20 +53,111 @@ typename O::F sin01(typename O::F p)
     return O::sel(O::lt(x, O::c(0.0f)), -s, s);
 }
 
-// PolyBLEP residual at phase t for a per-sample increment dt (idt = 1/dt,
-// omdt = 1 - dt): the band-limited step correction of a naive saw / square.
+// The integrated cubic B-spline S(x) for x in [-2, 0]: (x + 2)^4 / 24 to
+// x = -1, then 1/2 + 2x/3 - x^3/3 - x^4/8 (S(-2) = 0, S(0) = 1/2).
+template <class O>
+typename O::F bsplineStep(typename O::F x)
+{
+    using F = typename O::F;
+    F u = x + 2.0f;
+    F u2 = u * u;
+    F outer = u2 * u2 * 0.0416666667f;
+    F inner = 0.5f + x * (0.666666667f + x * x * (-0.333333333f - x * 0.125f));
+    return O::sel(O::lt(x, O::c(-1.0f)), outer, inner);
+}
+
+// Four-point BLEP residual at phase t for a per-sample increment dt (idt =
+// 1/dt): the step correction of a naive saw / square whose wrap is at phase
+// 0, from the integrated cubic B-spline over two samples each side (the
+// two-point polyBLEP's one-sample window left its harmonics folding back at
+// about -44 dB on a bright saw). Twice the unit step's residual S(x) - H(x),
+// x the distance to the wrap in samples: before it S(x), after it -S(-x).
 template <class O>
 typename O::F blep(typename O::F t, typename O::F dt, typename O::F idt, typename O::F omdt)
 {
     using F = typename O::F;
-    F a = t * idt;
-    F lo = a + a - a * a - 1.0f;
-    F b = (t - 1.0f) * idt;
-    F hi = b * b + b + b + 1.0f;
-    return O::sel(O::lt(t, dt), lo, O::sel(O::lt(omdt, t), hi, O::c(0.0f)));
+    (void)dt;
+    (void)omdt;
+    F a = t * idt;              // samples since the wrap
+    F b = (t - 1.0f) * idt;     // samples to the next (negative)
+    F after = O::sel(O::lt(a, O::c(2.0f)), -bsplineStep<O>(O::max(-a, O::c(-2.0f))), O::c(0.0f));
+    F before = O::sel(O::lt(O::c(-2.0f), b), bsplineStep<O>(O::max(b, O::c(-2.0f))), O::c(0.0f));
+    return (after + before) * 2.0f;
 }
 
-// Oscillator increment and its PolyBLEP window from a frequency.
+// ln(v) for v in [1, 4]: halved into [1, 2] (adding ln 2), then the atanh
+// series 2 (t + t^3/3 + ...) in t = (v - 1) / (v + 1) <= 1/3, to ~1e-8.
+template <class O>
+typename O::F ln14(typename O::F v)
+{
+    using F = typename O::F;
+    auto big = O::lt(O::c(2.0f), v);
+    F w = O::sel(big, v * 0.5f, v);
+    F t = (w - 1.0f) / (w + 1.0f);
+    F t2 = t * t;
+    F s = t * (2.0f + t2 * (0.666666667f + t2 * (0.4f + t2 * (0.285714286f + t2 * (0.222222222f +
+              t2 * (0.181818182f + t2 * (0.153846154f + t2 * 0.133333333f)))))));
+    return s + O::sel(big, O::c(0.693147181f), O::c(0.0f));
+}
+
+// A waveshaper's curve, and its antiderivative (zero at 0 for tanh and clip;
+// any constant cancels in the shaper's differences).
+//   Tanh  x (x^2 + 27) / (9 x^2 + 27) to |x| = 3, then +-1; its integral is
+//         (x^2 / 2 + 12 ln((x^2 + 3) / 3)) / 9, then rising 1 per unit
+//   Clip  x to |x| = 1, then +-1; x^2 / 2, then rising 1 per unit
+//   Fold  a triangle of period 4 in x; its integral a parabola per half
+//         period, 4 (2 t^2 - t) then 4 (3 t - 2 t^2 - 1) in t = frac(x/4 + 1/4)
+template <class O>
+typename O::F shapeCurve(ShaperMode mode, typename O::F x)
+{
+    using F = typename O::F;
+    switch (mode) {
+    case ShaperMode::Tanh: {
+        F c = O::min(O::max(x, O::c(-3.0f)), O::c(3.0f));
+        F c2 = c * c;
+        return c * (c2 + 27.0f) / (c2 * 9.0f + 27.0f);
+    }
+    case ShaperMode::Clip:
+        return O::min(O::max(x, O::c(-1.0f)), O::c(1.0f));
+    case ShaperMode::Fold:
+    default: {
+        F t = frac<O>(x * 0.25f + 0.25f);
+        return 1.0f - 4.0f * O::abs(t - 0.5f);
+    }
+    }
+}
+
+template <class O>
+typename O::F shapeIntegral(ShaperMode mode, typename O::F x)
+{
+    using F = typename O::F;
+    switch (mode) {
+    case ShaperMode::Tanh: {
+        F c = O::min(O::max(x, O::c(-3.0f)), O::c(3.0f));
+        F c2 = c * c;
+        F in = (c2 * 0.5f + 12.0f * ln14<O>(c2 * 0.333333333f + 1.0f)) * 0.111111111f;
+        return in + (O::abs(x) - O::abs(c));
+    }
+    case ShaperMode::Clip: {
+        F c = O::min(O::max(x, O::c(-1.0f)), O::c(1.0f));
+        return c * c * 0.5f + (O::abs(x) - O::abs(c));
+    }
+    case ShaperMode::Fold:
+    default: {
+        F t = frac<O>(x * 0.25f + 0.25f);
+        F lo = t * (t * 2.0f - 1.0f);
+        F hi = t * (3.0f - t * 2.0f) - 1.0f;
+        return 4.0f * O::sel(O::lt(t, O::c(0.5f)), lo, hi) + 0.5f;
+    }
+    }
+}
+
+// Below this step in the shaper's input from one sample to the next, the
+// antiderivative's difference quotient loses to float rounding; the curve at
+// the step's midpoint is the same to second order there.
+constexpr float kShaperMinStep = 5e-3f;
+
+// Oscillator increment and its BLEP window from a frequency.
 template <class O>
 void oscIncrement(typename O::F freq, typename O::F invFs, typename O::F* out)
 {
@@ -273,24 +364,26 @@ typename O::F stepNode(const NodePlan& nd, int j, Cx& cx, const typename O::F* s
         break;
     }
     case SynthKind::Shaper: {
+        // First-order antiderivative anti-aliasing: the curve's mean over the
+        // step from the last input to this one, (F(x) - F(x')) / (x - x'),
+        // rather than its value at x. A curve bends a bright input into
+        // harmonics past Nyquist that fold back as inharmonic hash; the mean
+        // over the step is the curve band-limited to about the sample rate.
+        // Words: the last input, its antiderivative.
+        const auto mode = static_cast<ShaperMode>(nd.variant);
         F x = slot<O>(nd.slots[0], cx, sig) * slot<O>(nd.slots[1], cx, sig);
-        switch (static_cast<ShaperMode>(nd.variant)) {
-        case ShaperMode::Tanh: {
-            x = O::min(O::max(x, O::c(-3.0f)), O::c(3.0f));
-            F x2 = x * x;
-            y = x * (x2 + 27.0f) / (x2 * 9.0f + 27.0f);
-            break;
-        }
-        case ShaperMode::Clip:
-            y = O::min(O::max(x, O::c(-1.0f)), O::c(1.0f));
-            break;
-        case ShaperMode::Fold: {
-            F t = x * 0.25f + 0.25f;
-            t = t - O::floor(t);
-            y = 1.0f - 4.0f * O::abs(t - 0.5f);
-            break;
-        }
-        }
+        F xp = cx.f(s), ip = cx.f(s + 1);
+        F ix = shapeIntegral<O>(mode, x);
+        F dx = x - xp;
+        auto small = O::lt(O::abs(dx), O::c(kShaperMinStep));
+        // (ix - ip) / dx where |dx| is at least the minimum step (elsewhere
+        // unused), as a sign over a magnitude held to [step, 1e9]: a divisor
+        // whose interval the NaN-safety proof (synth_verify.cpp) can bound.
+        F sign = O::sel(O::lt(dx, O::c(0.0f)), O::c(-1.0f), O::c(1.0f));
+        F mean = (ix - ip) * sign / O::max(O::min(O::abs(dx), O::c(1e9f)), O::c(kShaperMinStep));
+        y = O::sel(small, shapeCurve<O>(mode, (x + xp) * 0.5f), mean);
+        cx.f(s) = x;
+        cx.f(s + 1) = ix;
         break;
     }
     case SynthKind::Resonator: {

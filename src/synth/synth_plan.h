@@ -72,7 +72,7 @@ struct SlotPlan {
 //   Noise     gain
 //   Filter    input, cutoff, q, gain
 //   Env       gain                             kBase: m, c
-//   Shaper    input, drive, gain
+//   Shaper    input, drive, gain               words: last input, its antiderivative
 //   Resonator input, gain                      kBase: 3 per mode (b, a1, a2)
 //   Comb      input, gain                      kBase: frac, feedback, damp; ki: delay, mask; buf
 //   Mul       a, b, gain

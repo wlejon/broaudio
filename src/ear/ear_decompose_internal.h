@@ -32,6 +32,10 @@ struct Split {
     // the envelope); the noise part's power per bin, summed over frames.
     std::vector<double> harmShape, noiseShape;
     double subEnergy = 0, harmEnergy = 0;   // half-harmonic peaks, harmonics (voiced frames)
+    // Harmonic h's amplitude per frame (h = 1..kHarmCols; 0 unpitched or
+    // where h did not pass as a harmonic): frames x kHarmCols.
+    static constexpr int kHarmCols = 64;
+    std::vector<float> harmAmp;
     int bands() const { return grid.size(); }
     double band(const std::vector<double>& v, int f, int b) const { return v[static_cast<size_t>(f) * bands() + b]; }
 };

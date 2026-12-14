@@ -17,11 +17,19 @@
 // a flutter: its level over time, its long-term spectrum (tilt and resonant
 // peaks), the rate, depth and regularity of the fast wobble of its level,
 // and for the harmonic part the pitch contour and any subharmonic. Each part
-// becomes a layer of a SynthGraph (a saw on the pitch contour, or white
-// noise, through bandpass resonances and a broad floor, times the envelope,
-// times an impulse-gated flutter), whose branch gains are solved by
-// rendering each branch and measuring it with the same split; `explained`
-// is how much of the original's spectrogram the graph's render covers.
+// becomes a layer of a SynthGraph: the harmonic part a partials node on the
+// pitch contour playing every harmonic's measured amplitude every 10 ms (up
+// to 64 harmonics); the noise part white noise through a bank of
+// third-octave bands from 40 Hz whose gains every 10 ms are solved against
+// the noise's bands, then corrected by the layer's render. Each is times an
+// impulse-gated flutter of the depth the render lacks, at the level whose
+// A-weighted energy is the part's. `explained` is how much of what the ear
+// hears in the original the graph's render reproduces: the sum of the
+// smaller over the sum of the larger of their ISO 532-1 specific loudness
+// N'(z, t), cell by cell (0.1 Bark, averaged over 10 ms, the ear's temporal
+// window). Two renders of one noise differ too, so a noisy sound's ceiling
+// is under 1: two seeds of a bandpassed noise score about 0.88, of a
+// roar about 0.86, of a clean voice 0.99.
 //
 // A recording of two things at once decomposes into parts that sit apart:
 // the decomposition does not separate sources, it describes what is there.
@@ -82,7 +90,7 @@ struct Decomposition {
     std::vector<DecompPart> parts;   // strongest first
     std::string graphJson;           // the SynthGraph description (empty without resynthesize)
     std::vector<float> resynthesis;  // its render, as long as the clip
-    double explained = NAN;          // 0..1: sum of min over sum of max of the two band spectrograms
+    double explained = NAN;          // 0..1: sum of min over sum of max of the two specific loudnesses N'(z, t)
     std::string text;
 };
 

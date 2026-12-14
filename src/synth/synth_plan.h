@@ -88,7 +88,7 @@ struct SlotPlan {
 //   Partials  freq, gain                       kBase: count level slopes
 //                                              words: phase, count levels
 //   Bank      input, gain                      kBase: 4 coefficients per band, then count level slopes
-//                                              words: 2 per band (filter), then count levels
+//                                              words: 4 per band (2 filters), then count levels
 // A partials or bank node's levels follow its table (TableDef): the glue
 // writes each level and its per-sample slope at every sub-block, which it
 // splits at the table's frames, so the kernel only adds the slope.

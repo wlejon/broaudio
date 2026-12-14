@@ -107,6 +107,7 @@ Split splitClip(const Clip& clip, std::vector<double> f0) {
     sp.noiseE.assign(s.frames, 0.0);
     sp.harmShape.assign(B, 0.0);
     sp.noiseShape.assign(B, 0.0);
+    sp.harmAmp.assign(static_cast<size_t>(s.frames) * Split::kHarmCols, 0.0f);
 
     const size_t n = clip.samples.size();
     std::vector<float> re, im, win;
@@ -218,6 +219,10 @@ Split splitClip(const Clip& clip, std::vector<double> f0) {
                     eh[h] = e;
                     frac[h] = std::clamp(e / region, 0.0, 1.0);
                     frameH += e;
+                    // A sinusoid of amplitude A puts 1.5 A^2 in its five
+                    // Hann-lobe bins.
+                    if (h <= Split::kHarmCols)
+                        sp.harmAmp[static_cast<size_t>(f) * Split::kHarmCols + h - 1] = static_cast<float>(std::sqrt(e / 1.5));
                 }
                 const double side = 0.5 * (P(K * h + K / 2 - 1) + P(K * h + K / 2 + 1));
                 const double mid = P(K * h + K / 2);

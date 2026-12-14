@@ -38,8 +38,26 @@ typename O::F partialsStep(const NodePlan& nd, Cx& cx, typename O::F freq)
     return acc;
 }
 
-// sum over b of level_b bandpass_b(x): each band the filter node's
-// state-variable bandpass (unity at its centre), coefficients from the glue.
+// One state-variable bandpass step (the filter node's, unity at its centre)
+// on the two state words at w.
+template <class O, class Cx>
+typename O::F svfBandpass(Cx& cx, int w, typename O::F x, typename O::F kk, typename O::F a1, typename O::F a2,
+                          typename O::F a3)
+{
+    using F = typename O::F;
+    F ic1 = cx.f(w), ic2 = cx.f(w + 1);
+    F v3 = x - ic2;
+    F v1 = a1 * ic1 + a2 * v3;
+    F v2 = ic2 + a2 * ic1 + a3 * v3;
+    cx.f(w) = v1 + v1 - ic1;
+    cx.f(w + 1) = v2 + v2 - ic2;
+    return kk * v1;
+}
+
+// sum over b of level_b band_b(x): each band two of the bandpasses in
+// cascade (the same coefficients, from the glue), so its skirts fall 12 dB
+// an octave and many bands' skirts do not add to a floor under a steep
+// spectrum.
 template <class O, class Cx>
 typename O::F bankStep(const NodePlan& nd, Cx& cx, typename O::F x)
 {
@@ -49,15 +67,11 @@ typename O::F bankStep(const NodePlan& nd, Cx& cx, typename O::F x)
     for (int b = 0; b < B; ++b) {
         const int kc = nd.kBase + 4 * b;
         F kk = cx.k(kc), a1 = cx.k(kc + 1), a2 = cx.k(kc + 2), a3 = cx.k(kc + 3);
-        F ic1 = cx.f(s + 2 * b), ic2 = cx.f(s + 2 * b + 1);
-        F v3 = x - ic2;
-        F v1 = a1 * ic1 + a2 * v3;
-        F v2 = ic2 + a2 * ic1 + a3 * v3;
-        cx.f(s + 2 * b) = v1 + v1 - ic1;
-        cx.f(s + 2 * b + 1) = v2 + v2 - ic2;
-        F a = cx.f(s + 2 * B + b);
-        cx.f(s + 2 * B + b) = a + cx.k(nd.kBase + 4 * B + b);
-        acc = acc + a * (kk * v1);
+        F y = svfBandpass<O>(cx, s + 4 * b, x, kk, a1, a2, a3);
+        y = svfBandpass<O>(cx, s + 4 * b + 2, y, kk, a1, a2, a3);
+        F a = cx.f(s + 4 * B + b);
+        cx.f(s + 4 * B + b) = a + cx.k(nd.kBase + 4 * B + b);
+        acc = acc + a * y;
     }
     return acc;
 }

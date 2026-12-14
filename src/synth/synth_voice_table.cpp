@@ -15,13 +15,16 @@ void computeTableConstants(const LayerData& L, double fs, std::vector<float>& ou
 {
     const LayerPlan& plan = L.shape->plan;
     for (const TableDef& t : L.tables) {
-        // A bank's bands: the filter node's state-variable coefficients.
+        // A bank's bands: the filter node's state-variable coefficients, for
+        // each of a band's two bandpasses in cascade. Each has Q * sqrt(sqrt 2
+        // - 1), so the pair's -3 dB width is the band's q's.
         const NodePlan& nd = plan.nodes[t.node];
         if (nd.kind != SynthKind::Bank) continue;
+        const double stageQ = t.q * 0.64359425290558262;
         for (size_t b = 0; b < t.bandHz.size(); ++b) {
             const double w = std::clamp(t.bandHz[b] / fs, 1e-5, 0.49);
             const double g = std::tan(3.14159265358979323846 * w);
-            const double kk = 1.0 / t.q;
+            const double kk = 1.0 / stageQ;
             const double a1 = 1.0 / (1.0 + g * (g + kk));
             const int c = nd.kBase + 4 * static_cast<int>(b);
             outK[c] = static_cast<float>(kk);
@@ -43,7 +46,7 @@ void initTableRuns(SynthLayerRun& lr)
         SynthTableRun& t = lr.tables[q];
         t.def = &d;
         const bool bank = nd.kind == SynthKind::Bank;
-        t.levelWord = nd.sBase + (bank ? 2 * nd.count : 1);
+        t.levelWord = nd.sBase + (bank ? 4 * nd.count : 1);
         t.slopeK = nd.kBase + (bank ? 4 * nd.count : 0);
         t.next = 0;
         t.written = SIZE_MAX;

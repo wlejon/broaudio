@@ -781,7 +781,7 @@ void layoutSynthPlan(LayerPlan& plan)
         case SynthKind::Bank:
             n.kBase = k;
             k += 5 * n.count;   // 4 filter coefficients per band, then level slopes
-            for (int i = 0; i < 3 * n.count; ++i) word(false);   // 2 filter states per band, then levels
+            for (int i = 0; i < 5 * n.count; ++i) word(false);   // 2 states for each of 2 filters per band, then levels
             break;
         case SynthKind::Excite:
             n.kBase = k;

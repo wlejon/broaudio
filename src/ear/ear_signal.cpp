@@ -90,7 +90,7 @@ int defaultFftSize(int sampleRate) {
     return std::clamp(nextPow2(static_cast<int>(std::lround(sampleRate * 0.04))), 256, 16384);
 }
 
-Stft computeStft(const Clip& clip, int nfft, int hop) {
+Stft computeStft(const Clip& clip, int nfft, int hop, StftWindow win) {
     Stft s;
     s.nfft = std::max(16, nextPow2(nfft));
     s.hop = std::max(1, hop);
@@ -103,12 +103,18 @@ Stft computeStft(const Clip& clip, int nfft, int hop) {
     s.power.assign(static_cast<size_t>(s.frames) * s.bins, 0.0f);
 
     std::vector<float> window(s.nfft);
+    double sumw = 0;
     for (int i = 0; i < s.nfft; ++i) {
-        window[i] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * std::numbers::pi * i / s.nfft));
+        const double a = 2.0 * std::numbers::pi * i / s.nfft;
+        const double w = win == StftWindow::Hann
+                             ? 0.5 - 0.5 * std::cos(a)
+                             : 0.35875 - 0.48829 * std::cos(a) + 0.14128 * std::cos(2 * a) - 0.01168 * std::cos(3 * a);
+        window[i] = static_cast<float>(w);
+        sumw += w;
     }
-    // Scaled so a sine of amplitude A peaks at A^2: (|X| * 2 / sum(w))^2 with
-    // sum(w) = nfft/2 for a periodic Hann window.
-    const double scale = 16.0 / (static_cast<double>(s.nfft) * s.nfft);
+    // Scaled so a sine of amplitude A peaks at A^2: (|X| * 2 / sum(w))^2
+    // (sum(w) = nfft/2 for a periodic Hann window).
+    const double scale = 4.0 / (sumw * sumw);
     std::vector<float> re(s.nfft), im(s.nfft);
     const int half = s.nfft / 2;
     for (int f = 0; f < s.frames; ++f) {

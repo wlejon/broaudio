@@ -88,7 +88,19 @@ std::vector<PitchFrame> trackPitch(const std::vector<double>& x, int rate) {
         for (int t = tMin + 1; t < tMax; ++t) {
             if (r[t] >= r[t - 1] && r[t] >= r[t + 1] && r[t] >= 0.85 * best) { pick = t; break; }
         }
-        pf.corr = std::clamp(best, 0.0, 0.999);
+        // The best correlation, at the top of the parabola through its lag
+        // and the two beside it: a period between whole samples otherwise
+        // reads less periodic than it is (by 0.01 on a bright 110 Hz voice
+        // at 48 kHz).
+        int bt = tMin;
+        for (int t = tMin; t <= tMax; ++t) if (r[t] > r[bt]) bt = t;
+        double peak = best;
+        if (bt > tMin && bt < tMax) {
+            const double a = r[bt - 1], b = r[bt], c = r[bt + 1];
+            const double den = a - 2 * b + c;
+            if (den < -1e-12) peak = b - 0.125 * (a - c) * (a - c) / den;
+        }
+        pf.corr = std::clamp(peak, 0.0, 0.999);
         if (pick > 0 && best >= kVoiced) {
             const double a = r[pick - 1], b = r[pick], c = r[pick + 1];
             const double den = a - 2 * b + c;
@@ -214,9 +226,13 @@ Quality quality(const Clip& clip) {
     q.f0Hz = median(f0s);
     q.noisePercent = activeE > 0 ? 100.0 * aperiodicE / activeE : 0;
 
-    // Aliasing and balance, over long frames (~170 ms, fine enough to part a
-    // 45 Hz pitch's harmonics).
-    const Stft s = computeStft(clip, nextPow2(static_cast<int>(0.17 * rate)), std::max(1, nextPow2(static_cast<int>(0.17 * rate)) / 4));
+    // Aliasing and balance, over long frames (~340 ms: 2.9 Hz bins at 48
+    // kHz) under a Blackman-Harris window, whose sidelobes (under -92 dB)
+    // keep a loud harmonic's leakage off a fold-back point beside it; the
+    // points are read only 5 bins or more from any harmonic (its main lobe
+    // is 4).
+    const int nfft = nextPow2(static_cast<int>(0.34 * rate));
+    const Stft s = computeStft(clip, nfft, std::max(1, nfft / 4), detail::StftWindow::BlackmanHarris);
     std::vector<double> frameE(s.frames, 0.0);
     double loud = 0;
     for (int f = 0; f < s.frames; ++f) {
@@ -245,7 +261,7 @@ Quality quality(const Clip& clip) {
         // harmonics, a fold from m fs at +-m delta; the control grid at the
         // middle of the widest gap among the harmonics and folds 1..3.
         const double delta = std::fmod(static_cast<double>(rate), f0) / f0;
-        const double tol = 2 * s.binHz / f0;   // each grid point reads +-1 bin
+        const double tol = 5 * s.binHz / f0;   // clear of a harmonic's main lobe
         if (std::min(delta, 1 - delta) < tol) continue;
         std::vector<double> marks = {0.0, 1.0};
         for (int m = 1; m <= 3; ++m) {

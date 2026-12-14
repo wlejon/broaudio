@@ -53,7 +53,10 @@ struct Stft {
 };
 // fftSize 0 picks ~43 ms (nextPow2(0.04 * rate)).
 int defaultFftSize(int sampleRate);
-Stft computeStft(const Clip& clip, int nfft, int hop);
+// Hann, or the 4-term Blackman-Harris (sidelobes under -92 dB, main lobe
+// +-4 bins) where a weak line beside a loud one must not drown in leakage.
+enum class StftWindow { Hann, BlackmanHarris };
+Stft computeStft(const Clip& clip, int nfft, int hop, StftWindow win = StftWindow::Hann);
 
 // BS.1770-4 integrated loudness of the mono clip; NaN when no block passes
 // the -70 LUFS absolute gate.

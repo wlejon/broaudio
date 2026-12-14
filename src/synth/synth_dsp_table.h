@@ -62,10 +62,10 @@ typename O::F svfBandpass(Cx& cx, int w, typename O::F x, typename O::F kk, type
     return kk * v1;
 }
 
-// sum over b of level_b band_b(x): each band two of the bandpasses in
-// cascade (the same coefficients, from the glue), so its skirts fall 12 dB
+// sum over b of level_b band_b(x): each band three of the bandpasses in
+// cascade (the same coefficients, from the glue), so its skirts fall 18 dB
 // an octave and many bands' skirts do not add to a floor under a steep
-// spectrum.
+// spectrum (a band's half an octave off is about 21 dB down).
 template <class O, class Cx>
 typename O::F bankStep(const NodePlan& nd, Cx& cx, typename O::F x)
 {
@@ -75,20 +75,21 @@ typename O::F bankStep(const NodePlan& nd, Cx& cx, typename O::F x)
     for (int b = 0; b < B; ++b) {
         const int kc = nd.kBase + 4 * b;
         F kk = cx.k(kc), a1 = cx.k(kc + 1), a2 = cx.k(kc + 2), a3 = cx.k(kc + 3);
-        F y = svfBandpass<O>(cx, s + 4 * b, x, kk, a1, a2, a3);
+        F y = svfBandpass<O>(cx, s + 6 * b, x, kk, a1, a2, a3);
         if (nd.variant == 1) {
             // Flat: the first stage over its own level (its |y| followed at
             // the band's width; never more than twice |y| / |y| while the
-            // follower catches up at onset), so the second stage trims what
+            // follower catches up at onset), so the later stages trim what
             // the division spreads; scaled so a steady band is unit rms.
-            F e = cx.f(s + 5 * B + b);
+            F e = cx.f(s + 7 * B + b);
             e = e + cx.k(nd.kBase + 5 * B + b) * (O::abs(y) - e);
-            cx.f(s + 5 * B + b) = e;
-            y = y * (O::c(0.90031631615710606f) / O::max(O::max(e, O::abs(y) * O::c(0.5f)), O::c(1e-20f)));
+            cx.f(s + 7 * B + b) = e;
+            y = y * (O::c(1.5184f) / O::max(O::max(e, O::abs(y) * O::c(0.5f)), O::c(1e-20f)));
         }
-        y = svfBandpass<O>(cx, s + 4 * b + 2, y, kk, a1, a2, a3);
-        F a = cx.f(s + 4 * B + b);
-        cx.f(s + 4 * B + b) = a + cx.k(nd.kBase + 4 * B + b);
+        y = svfBandpass<O>(cx, s + 6 * b + 2, y, kk, a1, a2, a3);
+        y = svfBandpass<O>(cx, s + 6 * b + 4, y, kk, a1, a2, a3);
+        F a = cx.f(s + 6 * B + b);
+        cx.f(s + 6 * B + b) = a + cx.k(nd.kBase + 4 * B + b);
         acc = acc + a * y;
     }
     return acc;

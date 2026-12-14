@@ -841,12 +841,12 @@ void layoutSynthPlan(LayerPlan& plan)
             break;
         case SynthKind::Bank: {
             // 4 filter coefficients per band, then level slopes (then, flat,
-            // each band's follower coefficient); 2 states for each of 2
+            // each band's follower coefficient); 2 states for each of 3
             // filters per band, then levels (then, flat, each band's level).
-            const int per = n.variant == 1 ? 6 : 5;
+            const int flat = n.variant == 1 ? 1 : 0;
             n.kBase = k;
-            k += per * n.count;
-            for (int i = 0; i < per * n.count; ++i) word(false);
+            k += (5 + flat) * n.count;
+            for (int i = 0; i < (7 + flat) * n.count; ++i) word(false);
             break;
         }
         case SynthKind::Excite:

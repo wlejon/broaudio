@@ -64,7 +64,7 @@ std::vector<Beat> readBeats(const Clip& clip, const std::vector<double>& f0, int
     auto plain = [&](size_t from, size_t to) {
         // Unpitched stretches: the held pitch, a segment every 10 ms.
         const size_t step = std::max<size_t>(1, static_cast<size_t>(kUnpitchedStep * rate));
-        for (size_t a = from; a < to; a += step) beats.push_back({a, held[frameOf(static_cast<double>(a))]});
+        for (size_t a = from; a < to; a += step) beats.push_back({a, held[frameOf(static_cast<double>(a))], false});
     };
     size_t done = 0;
     for (int f = 0; f < F;) {
@@ -110,6 +110,31 @@ std::vector<Beat> readBeats(const Clip& clip, const std::vector<double>& f0, int
         for (int i = end; i >= 0; i = from[i]) chain.push_back(cand[i]);
         std::reverse(chain.begin(), chain.end());
         if (chain.size() < 2) continue;
+        // Each pulse moved to where its cycle best matches the one before
+        // (the clip above kExciteHz, a period around each, within 15% of a
+        // period of the chain's spacing): a peak of the smoothed excitation
+        // sits a few tenths of a millisecond off the same point of each
+        // cycle, a whole cycle at a few kHz.
+        for (size_t k = 1; k < chain.size(); ++k) {
+            const double T = static_cast<double>(chain[k] - chain[k - 1]);
+            const long long prev = static_cast<long long>(chain[k - 1]);
+            const long long guess = prev + static_cast<long long>(T);
+            const int R = std::max(1, static_cast<int>(0.15 * T)), H = std::max(2, static_cast<int>(0.5 * T));
+            if (prev - H < 0 || guess + R + H >= static_cast<long long>(n)) continue;
+            double bestC = -2;
+            long long bestAt = static_cast<long long>(chain[k]);
+            for (long long at = guess - R; at <= guess + R; ++at) {
+                if (at <= prev) continue;
+                double c = 0, e0 = 0, e1 = 0;
+                for (int j = -H; j < H; ++j) {
+                    const double u = x[prev + j] - low[prev + j], v = x[at + j] - low[at + j];
+                    c += u * v; e0 += u * u; e1 += v * v;
+                }
+                const double r = c / std::sqrt(e0 * e1 + 1e-300);
+                if (r > bestC) { bestC = r; bestAt = at; }
+            }
+            chain[k] = static_cast<size_t>(bestAt);
+        }
         plain(done, chain.front());
         for (size_t k = 0; k + 1 < chain.size(); ++k)
             beats.push_back({chain[k], static_cast<double>(rate) / static_cast<double>(chain[k + 1] - chain[k])});
@@ -117,6 +142,34 @@ std::vector<Beat> readBeats(const Clip& clip, const std::vector<double>& f0, int
     }
     plain(done, n);
     return beats;
+}
+
+std::vector<float> pulseLocked(const std::vector<float>& x, const std::vector<Beat>& beats) {
+    constexpr int kSide = 3;
+    const size_t n = x.size(), K = beats.size();
+    std::vector<float> y(n, 0.0f);
+    // A pulse's cycle runs to the next beat; a run is pulses back to back.
+    auto real = [&](size_t k) { return k + 1 < K && beats[k].pulse && beats[k + 1].at > beats[k].at; };
+    for (size_t k = 0; k < K; ++k) {
+        if (!real(k)) continue;
+        const size_t len = beats[k + 1].at - beats[k].at, pre = len / 10;
+        std::vector<size_t> from;
+        for (size_t j = k; j-- > 0 && k - j <= kSide && real(j);) from.push_back(beats[j].at);
+        for (size_t j = k + 1; j < K && j - k <= kSide && real(j); ++j) from.push_back(beats[j].at);
+        if (from.size() < 2) continue;
+        for (size_t i = 0; i < len; ++i) {
+            const size_t at = beats[k].at - std::min(pre, beats[k].at) + i;
+            if (at >= n) break;
+            double s = 0;
+            int c = 0;
+            for (size_t b : from) {
+                const size_t q = b - std::min(pre, b) + i;
+                if (q < n) { s += x[q]; ++c; }
+            }
+            if (c) y[at] = static_cast<float>(s / c);
+        }
+    }
+    return y;
 }
 
 std::vector<double> beatCycles(const std::vector<Beat>& beats, size_t n, int rate) {

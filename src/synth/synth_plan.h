@@ -89,7 +89,7 @@ struct SlotPlan {
 //                                              words: phase, count sine levels, count cosine levels
 //   Bank      input, gain                      kBase: 4 coefficients per band, then count level slopes,
 //                                              then (variant 1, flat) count follower coefficients
-//                                              words: 4 per band (2 filters), then count levels,
+//                                              words: 6 per band (3 filters), then count levels,
 //                                              then (flat) count followed levels
 //   Track     gain                             kBase: slope; words: value
 // A partials, bank or track node's levels follow its table (TableDef): the glue

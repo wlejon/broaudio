@@ -82,7 +82,7 @@ TEST(parses_and_shares_shapes)
         "exc": {"type": "noise", "gain": "ee"}}, "output": "res"})");
     ASSERT_TRUE(c->layerShapeKey(0) == a->layerShapeKey(0));
     auto k = SynthGraph::fromJson(synthtest::kKitchenSink);
-    ASSERT_EQ(k->layerCount(), 2);
+    ASSERT_EQ(k->layerCount(), 3);
     ASSERT_TRUE(k->paramIndex("b.offset") >= 0);
     ASSERT_TRUE(k->paramIndex("de.segments.1.level") >= 0);
     ASSERT_TRUE(k->paramIndex("vib.inputs.1.weight") >= 0);

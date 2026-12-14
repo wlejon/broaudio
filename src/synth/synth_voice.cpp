@@ -398,7 +398,7 @@ void SynthVoiceData::snap(const SynthGraphData& g, int64_t loopFrames)
         };
         for (const NodePlan& nd : L.shape->plan.nodes) {
             if (nd.slots.empty()) continue;
-            if (nd.kind == SynthKind::Osc || nd.kind == SynthKind::Impulses) {
+            if (nd.kind == SynthKind::Osc || nd.kind == SynthKind::Impulses || nd.kind == SynthKind::Voice) {
                 snapSlot(nd.slots[0], 1.0);
             } else if (nd.kind == SynthKind::Fm) {
                 const double fc = snapSlot(nd.slots[0], 1.0);

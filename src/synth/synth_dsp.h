@@ -53,25 +53,44 @@ typename O::F sin01(typename O::F p)
     return O::sel(O::lt(x, O::c(0.0f)), -s, s);
 }
 
-// The integrated cubic B-spline S(x) for x in [-2, 0]: (x + 2)^4 / 24 to
-// x = -1, then 1/2 + 2x/3 - x^3/3 - x^4/8 (S(-2) = 0, S(0) = 1/2).
+// Band-limited steps and corners. A naive waveform's step (a saw's wrap) or
+// corner (a change of slope) is replaced by the same edge smoothed with the
+// quintic B-spline over three samples each side, whose spectrum falls as
+// sinc^6: what lies past Nyquist is cut ~63 dB before it can fold back
+// (a cubic over two samples each side cut ~42 dB; the two-point polyBLEP
+// far less), at the price of ~9 dB at 15 kHz. With u = x + 3 for x in
+// [-3, 0] (p1 = max(u - 1, 0), p2 = max(u - 2, 0)):
+//   S(x) = (u^6 - 6 p1^6 + 15 p2^6) / 720         the spline's integral, the
+//                                                 smoothed unit step (S(0) = 1/2)
+//   R(x) = (u^7 - 6 p1^7 + 15 p2^7) / 5040        S's integral, the smoothed
+//                                                 unit corner's residual
+// and past the edge (x > 0) the step's residual is -S(-x), the corner's R(-x).
 template <class O>
 typename O::F bsplineStep(typename O::F x)
 {
     using F = typename O::F;
-    F u = x + 2.0f;
-    F u2 = u * u;
-    F outer = u2 * u2 * 0.0416666667f;
-    F inner = 0.5f + x * (0.666666667f + x * x * (-0.333333333f - x * 0.125f));
-    return O::sel(O::lt(x, O::c(-1.0f)), outer, inner);
+    F u = x + 3.0f;
+    F p1 = O::max(u - 1.0f, O::c(0.0f));
+    F p2 = O::max(u - 2.0f, O::c(0.0f));
+    F u3 = u * u * u, q3 = p1 * p1 * p1, r3 = p2 * p2 * p2;
+    return (u3 * u3 - 6.0f * (q3 * q3) + 15.0f * (r3 * r3)) * 0.00138888889f;
 }
 
-// Four-point BLEP residual at phase t for a per-sample increment dt (idt =
-// 1/dt): the step correction of a naive saw / square whose wrap is at phase
-// 0, from the integrated cubic B-spline over two samples each side (the
-// two-point polyBLEP's one-sample window left its harmonics folding back at
-// about -44 dB on a bright saw). Twice the unit step's residual S(x) - H(x),
-// x the distance to the wrap in samples: before it S(x), after it -S(-x).
+template <class O>
+typename O::F bsplineRamp(typename O::F x)
+{
+    using F = typename O::F;
+    F u = x + 3.0f;
+    F p1 = O::max(u - 1.0f, O::c(0.0f));
+    F p2 = O::max(u - 2.0f, O::c(0.0f));
+    F u3 = u * u * u, q3 = p1 * p1 * p1, r3 = p2 * p2 * p2;
+    return (u3 * u3 * u - 6.0f * (q3 * q3 * p1) + 15.0f * (r3 * r3 * p2)) * 0.000198412698f;
+}
+
+// BLEP residual at phase t for a per-sample increment dt (idt = 1/dt): the
+// step correction of a naive saw / square whose wrap is at phase 0. Twice the
+// unit step's residual, x the distance to the wrap in samples: before it
+// S(x), after it -S(-x).
 template <class O>
 typename O::F blep(typename O::F t, typename O::F dt, typename O::F idt, typename O::F omdt)
 {
@@ -80,9 +99,22 @@ typename O::F blep(typename O::F t, typename O::F dt, typename O::F idt, typenam
     (void)omdt;
     F a = t * idt;              // samples since the wrap
     F b = (t - 1.0f) * idt;     // samples to the next (negative)
-    F after = O::sel(O::lt(a, O::c(2.0f)), -bsplineStep<O>(O::max(-a, O::c(-2.0f))), O::c(0.0f));
-    F before = O::sel(O::lt(O::c(-2.0f), b), bsplineStep<O>(O::max(b, O::c(-2.0f))), O::c(0.0f));
+    F after = O::sel(O::lt(a, O::c(3.0f)), -bsplineStep<O>(O::max(-a, O::c(-3.0f))), O::c(0.0f));
+    F before = O::sel(O::lt(O::c(-3.0f), b), bsplineStep<O>(O::max(b, O::c(-3.0f))), O::c(0.0f));
     return (after + before) * 2.0f;
+}
+
+// BLAMP residual at phase t: the correction of a corner at phase 0 where the
+// slope rises by 1 per sample (scale by the change per sample).
+template <class O>
+typename O::F blamp(typename O::F t, typename O::F idt)
+{
+    using F = typename O::F;
+    F a = t * idt;
+    F b = (t - 1.0f) * idt;
+    F after = O::sel(O::lt(a, O::c(3.0f)), bsplineRamp<O>(O::max(-a, O::c(-3.0f))), O::c(0.0f));
+    F before = O::sel(O::lt(O::c(-3.0f), b), bsplineRamp<O>(O::max(b, O::c(-3.0f))), O::c(0.0f));
+    return after + before;
 }
 
 // ln(v) for v in [1, 4]: halved into [1, 2] (adding ln 2), then the atanh
@@ -201,6 +233,13 @@ typename O::F slot(const SlotPlan& s, Cx& cx, const typename O::F* sig)
     return s.wired() ? sig[s.node] : cx.k(s.k);
 }
 
+} // namespace broaudio::synthdsp
+
+// The voice node, over the helpers above.
+#include "synth_dsp_voice.h"
+
+namespace broaudio::synthdsp {
+
 // Values a node computes once per call from constant slots.
 template <class O, class Cx>
 void prepNode(const NodePlan& nd, int j, Cx& cx)
@@ -232,6 +271,9 @@ void prepNode(const NodePlan& nd, int j, Cx& cx)
         break;
     case SynthKind::Impulses:
         if (!nd.slots[0].wired()) cx.pre(j, 0) = impulseIncrement<O>(cx.k(nd.slots[0].k), invFs);
+        break;
+    case SynthKind::Voice:
+        voicePrep<O>(nd, j, cx);
         break;
     default:
         break;
@@ -473,6 +515,9 @@ typename O::F stepNode(const NodePlan& nd, int j, Cx& cx, const typename O::F* s
         y = e;
         break;
     }
+    case SynthKind::Voice:
+        y = voiceStep<O>(nd, j, cx, sig);
+        break;
     case SynthKind::Mul:
         y = slot<O>(nd.slots[0], cx, sig) * slot<O>(nd.slots[1], cx, sig);
         break;

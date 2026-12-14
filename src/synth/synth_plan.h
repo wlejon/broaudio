@@ -37,7 +37,7 @@ class Function;
 namespace broaudio {
 
 enum class SynthKind : uint8_t {
-    Osc, Fm, Noise, Filter, Env, Shaper, Resonator, Comb, Mul, Mix, Impulses, Excite,
+    Osc, Fm, Noise, Filter, Env, Shaper, Resonator, Comb, Mul, Mix, Impulses, Excite, Voice,
 };
 
 enum class OscWave : uint8_t { Sine, Saw, Square, Triangle };
@@ -57,7 +57,7 @@ constexpr int kSynthMaxWords = 512;      // carried state words per layer
 constexpr int kSynthMaxK = 1024;         // float constants per layer
 constexpr int kSynthMaxKi = 64;
 constexpr int kSynthMaxBufs = 8;
-constexpr int kSynthMaxPrep = 4;         // prep values per node
+constexpr int kSynthMaxPrep = 16;        // prep values per node (a voice's 4 formants x 3)
 
 // An input slot: an earlier node's output, or constant k[k].
 struct SlotPlan {
@@ -79,6 +79,9 @@ struct SlotPlan {
 //   Mix       in 0..N-1, gain                  kBase: N weights
 //   Impulses  rate, gain                       kBase: jitter, ampJitter, grain step, decay multiplier
 //                                              words: rng (int), phase, threshold, grain pos, amp, decay
+//   Voice     freq, open, breath, sub,         kBase: jitter, shimmer, tract, 4 bandwidths
+//             f1, f2, f3, f4, gain             words: phase, rng (int), 1 - amp, length deviation,
+//                                              parity, 2 per formant, tilt, breath (synth_dsp_voice.h)
 struct NodePlan {
     SynthKind kind = SynthKind::Mul;
     uint8_t variant = 0;

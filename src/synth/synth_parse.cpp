@@ -217,7 +217,7 @@ void Parser::node(PNode& n, const json& obj)
     if (!obj.is_object()) fail(n.path, "a node must be an object, not " + typeName(obj));
     if (!obj.contains("type") || !obj["type"].is_string())
         fail(n.path + ".type", "required: 'osc', 'fm', 'noise', 'filter', 'env', 'sweep', 'shaper', "
-                               "'resonator', 'comb', 'impulses', 'excite', 'mul' or 'mix'");
+                               "'resonator', 'comb', 'impulses', 'voice', 'excite', 'mul' or 'mix'");
     const std::string type = obj["type"].get<std::string>();
     auto gain = [&]() { return slot(obj, n, "gain", 1.0f, kAny); };
     if (type == "osc") {
@@ -302,6 +302,28 @@ void Parser::node(PNode& n, const json& obj)
         n.slots = {slot(obj, n, "rate", 10.0f, {0.0f, 24000.0f}), gain()};
         n.kParams = {field(obj, n, "jitter", 0.0f, {0.0f, 1.0f}), field(obj, n, "ampJitter", 0.0f, {0.0f, 1.0f})};
         n.imp.length = field(obj, n, "length", 0.005f, {1e-4f, 10.0f});
+    } else if (type == "voice") {
+        allowOnly(obj, n.path, "voice", {"vowel", "freq", "open", "breath", "sub", "f1", "f2", "f3", "f4",
+                                         "b1", "b2", "b3", "b4", "jitter", "shimmer", "tract", "gain"});
+        n.kind = SynthKind::Voice;
+        // The vowel sets the formants' defaults (an adult man's, Hz); f1..f4 override.
+        static constexpr float kVowels[6][4] = {
+            {500, 1500, 2500, 3500},   // schwa
+            {730, 1090, 2440, 3400},   // a (father)
+            {530, 1840, 2480, 3400},   // e (bed)
+            {270, 2290, 3010, 3400},   // i (beet)
+            {570, 840, 2410, 3400},    // o (bought)
+            {300, 870, 2240, 3400},    // u (boot)
+        };
+        const float* fv = kVowels[variant(obj, n, "vowel", {"schwa", "a", "e", "i", "o", "u"})];
+        n.slots = {slot(obj, n, "freq", 110.0f, kFreq), slot(obj, n, "open", 0.6f, {0.0f, 1.0f}),
+                   slot(obj, n, "breath", 0.05f, {0.0f, 10.0f}), slot(obj, n, "sub", 0.0f, {0.0f, 1.0f}),
+                   slot(obj, n, "f1", fv[0], kFreq), slot(obj, n, "f2", fv[1], kFreq),
+                   slot(obj, n, "f3", fv[2], kFreq), slot(obj, n, "f4", fv[3], kFreq), gain()};
+        n.kParams = {field(obj, n, "jitter", 0.01f, {0.0f, 0.5f}), field(obj, n, "shimmer", 0.05f, {0.0f, 1.0f}),
+                     field(obj, n, "tract", 1.0f, {0.1f, 10.0f}),
+                     field(obj, n, "b1", 80.0f, {10.0f, 1e5f}), field(obj, n, "b2", 100.0f, {10.0f, 1e5f}),
+                     field(obj, n, "b3", 160.0f, {10.0f, 1e5f}), field(obj, n, "b4", 250.0f, {10.0f, 1e5f})};
     } else if (type == "excite") {
         allowOnly(obj, n.path, "excite", {"channel", "attack", "decay", "gain"});
         n.kind = SynthKind::Excite;
@@ -370,7 +392,7 @@ void Parser::node(PNode& n, const json& obj)
         n.slots.push_back(gain());
     } else {
         fail(n.path + ".type", "unknown type '" + type + "' (osc, fm, noise, filter, env, sweep, shaper, "
-                                                         "resonator, comb, impulses, mul, mix)");
+                                                         "resonator, comb, impulses, voice, excite, mul, mix)");
     }
 }
 
@@ -541,6 +563,8 @@ void Parser::layer(LayerData& L, const std::string& id, const json& nodes, const
             L.combs.push_back(c);
         } else if (n.kind == SynthKind::Noise) {
             L.rngWords.push_back(nd.sBase);
+        } else if (n.kind == SynthKind::Voice) {
+            L.rngWords.push_back(nd.sBase + 1);
         } else if (n.kind == SynthKind::Impulses) {
             ImpDef d = n.imp;
             d.node = ni;
@@ -611,10 +635,9 @@ void layoutSynthPlan(LayerPlan& plan)
         plan.wordIsInt.push_back(isInt ? 1 : 0);
         return words++;
     };
-    // The version of the node arithmetic (synth_dsp.h): compiled kernels are
-    // cached on disk by this key, so any change to what a node computes bumps
-    // it. v3: the shaper anti-aliased (carrying state), four-point BLEP.
-    std::string key = "v3";
+    // The shape's identity in the process (compiled kernels are cached on
+    // disk by their MIR, synth_jit.cpp).
+    std::string key;
     for (size_t j = 0; j < plan.nodes.size(); ++j) {
         NodePlan& n = plan.nodes[j];
         key += ';';
@@ -667,6 +690,13 @@ void layoutSynthPlan(LayerPlan& plan)
             k += 4;
             word(true);
             for (int i = 0; i < 5; ++i) word(false);
+            break;
+        case SynthKind::Voice:
+            n.kBase = k;
+            k += 7;   // jitter, shimmer, tract, 4 bandwidths
+            word(false);   // phase
+            word(true);    // rng
+            for (int i = 0; i < 3 + 2 * 4 + 2; ++i) word(false);   // 1 - amp, deviation, parity, formants, tilt, breath
             break;
         case SynthKind::Excite:
             n.kBase = k;

@@ -44,7 +44,8 @@ inline const char* kMetalHit = R"({"nodes": {
 
 // Every node kind and variant: wired and constant frequency, cutoff, q and
 // pulse width, phase modulation, a segment envelope with a hold and a gate,
-// all three sweep curves, a jittered layer offset, a comb and a duration.
+// all three sweep curves, a jittered layer offset, a comb, voices with wired
+// and constant pitch and formants, and a duration.
 inline const char* kKitchenSink = R"({"layers": {
   "a": {"nodes": {
       "lfo":   {"type": "osc", "wave": "triangle", "freq": 5},
@@ -73,7 +74,17 @@ inline const char* kKitchenSink = R"({"layers": {
       "be": {"type": "env", "attack": 0.01, "decay": 0.1, "sustain": 0.3, "release": 0.2, "gate": 0.2},
       "cb": {"type": "comb", "input": "br", "freq": {"value": 180, "jitter": 0.05}, "feedback": 0.85, "damp": 0.3},
       "hp": {"type": "filter", "mode": "highpass", "input": "cb", "cutoff": 90}
-    }, "output": "hp"}
+    }, "output": "hp"},
+  "c": {"offset": 0.1, "gain": 0.4, "nodes": {
+      "pitch": {"type": "sweep", "from": 90, "to": 140, "time": 0.3, "curve": "exp"},
+      "jaw":   {"type": "sweep", "from": 400, "to": 750, "time": 0.25},
+      "growl": {"type": "sweep", "from": 0, "to": 0.6, "time": 0.4, "curve": "linear"},
+      "v":     {"type": "voice", "vowel": "a", "freq": "pitch", "f1": "jaw", "sub": "growl", "open": "growl",
+                "breath": 0.3, "jitter": 0.03, "shimmer": 0.2, "tract": {"value": 0.8, "jitter": 0.1}, "gain": "ve"},
+      "ve":    {"type": "env", "attack": 0.05, "decay": 0.3, "sustain": 0.5, "release": 0.1, "gate": 0.5},
+      "w":     {"type": "voice", "vowel": "i", "freq": 220, "b1": 60, "gain": "ve"},
+      "vm":    {"type": "mix", "inputs": ["v", {"node": "w", "weight": 0.3}]}
+    }, "output": "vm"}
 }, "duration": 1.2})";
 
 } // namespace synthtest

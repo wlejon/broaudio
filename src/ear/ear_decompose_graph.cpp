@@ -91,7 +91,7 @@ std::string layerJson(char L, const DecompPart& p, const Source& src, double gai
         s += node("o") + ":{\"type\":\"partials\",\"freq\":" + node("p") + ",\"frames\":" + framesJson(src.times, src.rows, src.phases) + "}";
     } else {
         s += node("s") + ":{\"type\":\"noise\",\"color\":\"white\"},";
-        s += node("o") + ":{\"type\":\"bank\",\"input\":" + node("s") + ",\"q\":" + num(kBankQ) + ",\"bands\":[";
+        s += node("o") + ":{\"type\":\"bank\",\"input\":" + node("s") + ",\"q\":" + num(kBankQ) + ",\"envelope\":\"flat\",\"bands\":[";
         for (size_t b = 0; b < src.bandHz.size(); ++b) s += (b ? "," : "") + num(src.bandHz[b]);
         s += "],\"frames\":" + framesJson(src.times, src.rows, {}) + "}";
     }
@@ -128,7 +128,7 @@ void expand(Source& src, const Motion& mo, const Curve& pitch) {
         std::vector<double> row(C), ph(partials ? C : 0);
         for (size_t c = 0; c < C; ++c) {
             const double hz = partials ? f0 * static_cast<double>(c + 1) : src.bandHz[c];
-            const double m = mo.at(hz, t);
+            const double m = mo.at(hz, t, !partials);
             if (partials) {
                 const double a0 = src.rows[i0][c], a1 = src.rows[i1][c];
                 const double re = (1 - u) * a0 * std::cos(src.phases[i0][c]) + u * a1 * std::cos(src.phases[i1][c]);
@@ -294,16 +294,19 @@ Source noiseSource(const Split& sp, int rate) {
             const double one = kw * kw / ((1 - w * w) * (1 - w * w) + kw * kw);
             return one * one;
         };
+        // The bank is flat (each band unit power whatever its width), so the
+        // response is the band's share of its power over all bins.
+        double total = 0;
         for (int bin = 1; bin < sp.s.bins; ++bin) {
-            const int b = sp.binBand[bin];
-            if (b < 0) continue;
             double p = 0;
             for (size_t j = 0; j < kernel.size(); ++j) {
                 const double d = static_cast<double>(j) / kSub - kReach;
                 p += kernel[j] * H2(std::abs((bin + d) * sp.s.binHz));
             }
-            R[n][b] += p;
+            total += p;
+            if (sp.binBand[bin] >= 0) R[n][sp.binBand[bin]] += p;
         }
+        if (total > 0) for (double& v : R[n]) v /= total;
     }
     double top = 0;
     for (double v : sp.noise) top = std::max(top, v);
@@ -349,17 +352,14 @@ Source noiseSource(const Split& sp, int rate) {
 
 // The noise table corrected by its render (`s`, the noise layer alone): the
 // bands of one noise sum coherently where they overlap, which the responses
-// leave out. Each band's column moves by the mean log ratio of target to
-// render over the grid bands, weighted by its share of the render there
-// (damped, as amplitude: half the power ratio's log).
-void correctNoise(Source& src, const Split& target, const Split& s) {
-    const int B = target.bands(), N = static_cast<int>(src.bandHz.size()), F = target.s.frames;
-    std::vector<double> T(B, 0.0), Rr(B, 0.0), mean(N, 0.0);
+// leave out. Each band's column moves by the mean log ratio of target (`T`,
+// per grid band over the clip) to render over the grid bands, weighted by its
+// share of the render there (damped, as amplitude: half the power ratio's log).
+void correctNoise(Source& src, const std::vector<double>& T, const Split& s) {
+    const int B = s.bands(), N = static_cast<int>(src.bandHz.size()), F = s.s.frames;
+    std::vector<double> Rr(B, 0.0), mean(N, 0.0);
     for (int f = 0; f < F; ++f)
-        for (int b = 0; b < B; ++b) {
-            T[b] += target.band(target.noise, f, b);
-            Rr[b] += s.band(s.noise, f, b) + s.band(s.harm, f, b);
-        }
+        for (int b = 0; b < B; ++b) Rr[b] += s.band(s.noise, f, b) + s.band(s.harm, f, b);
     for (const auto& row : src.rows)
         for (int n = 0; n < N; ++n) mean[n] += row[n] * row[n];
     double top = 0;
@@ -376,7 +376,7 @@ void correctNoise(Source& src, const Split& target, const Split& s) {
             den += w;
         }
         if (!(den > 0)) continue;
-        const double k = std::exp(std::clamp(0.35 * num / den, -3.0, 3.0));
+        const double k = std::exp(std::clamp(0.6 * num / den, -3.0, 3.0));
         for (auto& row : src.rows) row[n] *= k;
     }
 }
@@ -432,15 +432,16 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
     const int rate = clip.sampleRate;
     const size_t n = clip.samples.size();
 
-    // Renders are split as the target was: the motion divided out, at its pitch.
+    // A render as the clip is heard: split plainly, at the clip's pulses.
     auto measure = [&](const std::string& json) {
         Clip r;
         r.sampleRate = rate;
         r.samples = render(json, rate, n);
-        Split s = splitClip(steady(r, motion), target.f0, target.beats);
+        Split s = splitClip(r, target.f0, target.beats);
         return std::make_pair(std::move(r), std::move(s));
     };
-    const size_t P = parts.size();
+    const Split plain = splitClip(clip, target.f0, target.beats);
+    const size_t P = parts.size(), cells = plain.harm.size();
     std::vector<char> ids;
     std::vector<Source> sources;
     const Curve pitch = pitchTrack(target, rate);
@@ -451,26 +452,42 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
     }
     for (Source& s : sources) expand(s, motion, pitch);
 
-    // Each layer alone (so no part of one reads as the other): its level,
-    // the noise's bands corrected by its render, its level again.
-    std::vector<double> gains(P, 1.0);
+    // Each layer alone, the harmonic first. The harmonic layer's level makes
+    // its render's A-weighted energy the target's harmonic part's (the split
+    // with the motion divided out, where a pulsed voice's harmonics read as
+    // harmonics; the layer carries that motion back). The noise layer's
+    // target is what the clip holds, band by band and frame by frame, beyond
+    // the harmonic layer's render (at least a tenth of it): its level, its
+    // bands corrected by its render, its level again.
+    std::vector<double> gains(P, 1.0), rest(cells);
+    for (size_t c = 0; c < cells; ++c) rest[c] = plain.harm[c] + plain.noise[c];
     auto layer = [&](size_t i) { return layerJson(ids[i], parts[i], sources[i], gains[i], pitch); };
-    auto level = [&](size_t i, const Split& s) {
-        const double got = weighted(s, s.harm) + weighted(s, s.noise);
-        const double want = weighted(target, parts[i].kind == "harmonic" ? target.harm : target.noise);
+    auto scale = [&](size_t i, double got, double want) {
         if (want > 0 && got > 0) gains[i] *= std::sqrt(want / got);
     };
-    for (size_t i = 0; i < P; ++i) {
-        auto [r0, s0] = measure(graphJson({layer(i)}, {ids[i]}));
-        level(i, s0);
-        if (parts[i].kind != "harmonic") {
-            for (int round = 0; round < 2; ++round) {
-                auto [r, s] = measure(graphJson({layer(i)}, {ids[i]}));
-                correctNoise(sources[i], target, s);
-            }
+    std::vector<size_t> order;
+    for (size_t i = 0; i < P; ++i) if (ids[i] == 'h') order.push_back(i);
+    for (size_t i = 0; i < P; ++i) if (ids[i] != 'h') order.push_back(i);
+    for (size_t i : order) {
+        const std::string one = graphJson({layer(i)}, {ids[i]});
+        if (ids[i] == 'h') {
+            Clip r;
+            r.sampleRate = rate;
+            r.samples = render(one, rate, n);
+            const Split s = splitClip(steady(r, motion), target.f0, target.beats);
+            scale(i, weighted(s, s.harm) + weighted(s, s.noise), weighted(target, target.harm));
+            auto [r2, s2] = measure(graphJson({layer(i)}, {ids[i]}));
+            for (size_t c = 0; c < cells; ++c) rest[c] -= s2.harm[c] + s2.noise[c];
+            continue;
         }
-        auto [r, s] = measure(graphJson({layer(i)}, {ids[i]}));
-        level(i, s);
+        std::vector<double> want(cells), T(plain.bands(), 0.0);
+        for (size_t c = 0; c < cells; ++c) want[c] = std::max(rest[c], 0.1 * (plain.harm[c] + plain.noise[c]));
+        for (int f = 0; f < plain.s.frames; ++f)
+            for (int b = 0; b < plain.bands(); ++b) T[b] += plain.band(want, f, b);
+        auto level = [&](const Split& s) { scale(i, weighted(s, s.harm) + weighted(s, s.noise), weighted(plain, want)); };
+        level(measure(one).second);
+        for (int round = 0; round < 4; ++round) correctNoise(sources[i], T, measure(graphJson({layer(i)}, {ids[i]})).second);
+        level(measure(graphJson({layer(i)}, {ids[i]})).second);
     }
     std::vector<std::string> layers;
     for (size_t i = 0; i < P; ++i) layers.push_back(layer(i));

@@ -443,8 +443,9 @@ void Parser::table(PNode& n, const json& obj, bool bank)
     TableDef& t = n.table;
     auto gain = [&]() { return slot(obj, n, "gain", 1.0f, kAny); };
     if (bank) {
-        allowOnly(obj, n.path, "bank", {"input", "bands", "q", "frames", "gain"});
+        allowOnly(obj, n.path, "bank", {"input", "bands", "q", "envelope", "frames", "gain"});
         n.kind = SynthKind::Bank;
+        n.variant = variant(obj, n, "envelope", {"input", "flat"});
         n.slots = {slot(obj, n, "input", 0.0f, kAny, true), gain()};
         const std::string bp = n.path + ".bands";
         if (!obj.contains("bands")) fail(bp, "required: the bands' centres in Hz");
@@ -838,11 +839,16 @@ void layoutSynthPlan(LayerPlan& plan)
             k += 1;          // slope
             word(false);     // value
             break;
-        case SynthKind::Bank:
+        case SynthKind::Bank: {
+            // 4 filter coefficients per band, then level slopes (then, flat,
+            // each band's follower coefficient); 2 states for each of 2
+            // filters per band, then levels (then, flat, each band's level).
+            const int per = n.variant == 1 ? 6 : 5;
             n.kBase = k;
-            k += 5 * n.count;   // 4 filter coefficients per band, then level slopes
-            for (int i = 0; i < 5 * n.count; ++i) word(false);   // 2 states for each of 2 filters per band, then levels
+            k += per * n.count;
+            for (int i = 0; i < per * n.count; ++i) word(false);
             break;
+        }
         case SynthKind::Excite:
             n.kBase = k;
             k += 2;   // decayMul, attackCoeff

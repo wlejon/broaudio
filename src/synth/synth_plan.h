@@ -87,8 +87,10 @@ struct SlotPlan {
 //                                              parity, 2 per formant, tilt, breath (synth_dsp_voice.h)
 //   Partials  freq, gain                       kBase: 2 count level slopes (sine, then cosine)
 //                                              words: phase, count sine levels, count cosine levels
-//   Bank      input, gain                      kBase: 4 coefficients per band, then count level slopes
-//                                              words: 4 per band (2 filters), then count levels
+//   Bank      input, gain                      kBase: 4 coefficients per band, then count level slopes,
+//                                              then (variant 1, flat) count follower coefficients
+//                                              words: 4 per band (2 filters), then count levels,
+//                                              then (flat) count followed levels
 //   Track     gain                             kBase: slope; words: value
 // A partials, bank or track node's levels follow its table (TableDef): the glue
 // writes each level and its per-sample slope at every sub-block, which it

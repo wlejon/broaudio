@@ -20,27 +20,17 @@ constexpr int kPeriods = 8;          // fewest periods per pitch-synchronous fra
 constexpr double kMinWindowSec = 0.04;
 constexpr double kTopHz = 16000;
 
-// The pitch per STFT frame: the autocorrelation track at the frame's time,
-// refined from the frame's harmonics, then a 3-frame median (a single frame
-// an octave off does not survive).
+// The pitch per STFT frame: where the autocorrelation track reads the frame
+// as voiced, the harmonic sieve's (sievePitch; the autocorrelation's own
+// value takes a strong formant's ringing for the period).
 std::vector<double> trackFramePitch(const Clip& clip, const Stft& s) {
     std::vector<double> x(clip.samples.begin(), clip.samples.end());
     PitchOptions po;
     po.voiced = 0.45;
     const std::vector<PitchFrame> track = trackPitch(x, clip.sampleRate, po);
-    std::vector<double> f0(s.frames, NAN);
-    for (int f = 0; f < s.frames; ++f) {
-        const double rough = f0At(track, s.time(f));
-        if (std::isnan(rough)) continue;
-        f0[f] = refinePitch(s, s.frame(f), rough);
-    }
-    std::vector<double> out(f0);
-    for (int f = 1; f + 1 < s.frames; ++f) {
-        const double a = f0[f - 1], b = f0[f], c = f0[f + 1];
-        if (std::isnan(a) || std::isnan(b) || std::isnan(c)) continue;
-        out[f] = std::max(std::min(a, b), std::min(std::max(a, b), c));
-    }
-    return out;
+    std::vector<char> voiced(s.frames, 0);
+    for (int f = 0; f < s.frames; ++f) voiced[f] = !std::isnan(f0At(track, s.time(f)));
+    return sievePitch(s, voiced);
 }
 
 // The pitch at every sample (frames' values joined by straight lines, held

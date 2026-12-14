@@ -358,6 +358,30 @@ TEST(bank_bands_follow_their_table)
     PASS();
 }
 
+TEST(flat_bank_bands_are_unit_rms)
+{
+    // Quiet white noise through a flat bank: each band divided by its own
+    // level, so one band at 0 dB is about unit rms whatever the input's
+    // level, and two at 0 dB about twice the power.
+    const int sr = 48000;
+    SynthTrigger t;
+    auto rms = [&](const char* bands, const char* db) {
+        const std::string j = std::string(R"({"nodes": {"s": {"type": "noise", "color": "white", "gain": 0.01},
+            "o": {"type": "bank", "input": "s", "q": 4.32, "envelope": "flat", "bands": )") + bands +
+            R"(, "frames": [{"time": 0, "db": )" + db + R"(}]}}, "output": "o", "duration": 1.0})";
+        auto g = SynthGraph::fromJson(j);
+        auto x = renderPattern(g, sr, t, false, {300, 77}, sr);
+        double e = 0;
+        for (int i = sr / 10; i < sr; ++i) e += static_cast<double>(x[i]) * x[i];
+        return std::make_pair(std::sqrt(e / (sr - sr / 10)), sameBits(x, renderPattern(g, sr, t, true, {4096}, sr)));
+    };
+    const auto one = rms("[1000]", "[0]");
+    ASSERT_TRUE(std::fabs(one.first - 1.0) < 0.1 && one.second);
+    const auto two = rms("[500, 4000]", "[0, 0]");
+    ASSERT_TRUE(std::fabs(two.first * two.first - 2.0) < 0.3 && two.second);
+    PASS();
+}
+
 TEST(partials_play_their_phases)
 {
     // Harmonic 1 at a quarter turn (a cosine), harmonic 2 at half a turn

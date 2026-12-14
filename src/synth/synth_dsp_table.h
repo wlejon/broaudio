@@ -77,6 +77,15 @@ typename O::F bankStep(const NodePlan& nd, Cx& cx, typename O::F x)
         F kk = cx.k(kc), a1 = cx.k(kc + 1), a2 = cx.k(kc + 2), a3 = cx.k(kc + 3);
         F y = svfBandpass<O>(cx, s + 4 * b, x, kk, a1, a2, a3);
         y = svfBandpass<O>(cx, s + 4 * b + 2, y, kk, a1, a2, a3);
+        if (nd.variant == 1) {
+            // Flat: the band over its own level (its |y| followed at the
+            // band's width), scaled so a steady band is unit rms; never more
+            // than twice |y| / |y| while the follower catches up at onset.
+            F e = cx.f(s + 5 * B + b);
+            e = e + cx.k(nd.kBase + 5 * B + b) * (O::abs(y) - e);
+            cx.f(s + 5 * B + b) = e;
+            y = y * (O::c(0.90031631615710606f) / O::max(O::max(e, O::abs(y) * O::c(0.5f)), O::c(1e-20f)));
+        }
         F a = cx.f(s + 4 * B + b);
         cx.f(s + 4 * B + b) = a + cx.k(nd.kBase + 4 * B + b);
         acc = acc + a * y;

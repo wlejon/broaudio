@@ -16,6 +16,17 @@ struct BandGrid {
 };
 BandGrid sixthOctaveGrid(double topHz);
 
+// The pitch of each `voiced` STFT frame (NaN elsewhere): a harmonic sieve
+// over the frame's whitened magnitude (each bin over its +-150 Hz mean, less
+// 1, so a candidate between harmonics scores below nothing and a loud
+// formant counts as one harmonic), summed over a candidate's harmonics up to
+// 4 kHz over the square root of their count (so half the pitch, which hits
+// every harmonic and as many places between, and twice it, which hits half
+// of them, both score less), candidates 50..1000 Hz 1% apart; through each
+// voiced stretch the path of the frames' best 8 that scores most less 4 per
+// octave moved between frames. ear_decompose_pitch.cpp.
+std::vector<double> sievePitch(const Stft& s, const std::vector<char>& voiced);
+
 // From sample `at` on (to the next beat's), the oscillator runs at `hz`.
 struct Beat {
     size_t at;
@@ -87,13 +98,18 @@ void readFlutter(const Clip& clip, const Split& sp, const std::vector<double>& s
 // own pulses cancel and what is slower stays: a roar's rattle, a rasp's
 // gating) over the same smoothed by a 60 ms Hann window, as an amplitude
 // ratio (1 where the group is silent). ear_decompose_motion.cpp.
+// `fine` is the same over two cycles of the group's lowest frequency (at
+// least 2 ms; the lowest group a period) instead of a period: within each
+// period too, what noise pulsed by a voice's pulses carries (the harmonics
+// carry their own pulses and take `m`).
 struct Motion {
     double hopSec = 0;
     std::vector<double> edges;            // group g spans edges[g] .. edges[g + 1] Hz
     std::vector<std::vector<double>> m;   // per group, per step
+    std::vector<std::vector<double>> fine;
     int steps() const { return m.empty() ? 0 : static_cast<int>(m[0].size()); }
-    // The ratio at `hz` and time `t`, linear between steps.
-    double at(double hz, double t) const;
+    // The ratio at `hz` and time `t` (of `fine` when asked), linear between steps.
+    double at(double hz, double t, bool inPeriod = false) const;
 };
 Motion readMotion(const Clip& clip, const std::vector<double>& f0, int frameHop);
 

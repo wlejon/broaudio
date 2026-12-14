@@ -31,6 +31,11 @@ void computeTableConstants(const LayerData& L, double fs, std::vector<float>& ou
             outK[c + 1] = static_cast<float>(a1);
             outK[c + 2] = static_cast<float>(g * a1);
             outK[c + 3] = static_cast<float>(g * g * a1);
+            // Flat: the band's level follower, a one-pole at the band's width.
+            if (nd.variant == 1) {
+                const double width = std::max(t.bandHz[b] / t.q, 1.0);
+                outK[nd.kBase + 5 * t.bandHz.size() + b] = static_cast<float>(1 - std::exp(-2 * 3.14159265358979323846 * width / fs));
+            }
         }
     }
 }

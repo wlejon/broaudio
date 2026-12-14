@@ -51,11 +51,11 @@ std::vector<std::vector<double>> groups(const std::vector<float>& samples, int r
 
 } // namespace
 
-double Motion::at(double hz, double t) const {
+double Motion::at(double hz, double t, bool inPeriod) const {
     if (m.empty()) return 1.0;
     int g = 0;
     while (g + 1 < static_cast<int>(m.size()) && hz >= edges[g + 1]) ++g;
-    const std::vector<double>& v = m[g];
+    const std::vector<double>& v = inPeriod ? fine[g] : m[g];
     const double pos = std::clamp(t / hopSec, 0.0, static_cast<double>(v.size() - 1));
     const size_t i = static_cast<size_t>(pos);
     const size_t j = std::min(v.size() - 1, i + 1);
@@ -84,29 +84,39 @@ Motion readMotion(const Clip& clip, const std::vector<double>& f0, int frameHop)
     const int R = std::max(1, static_cast<int>(std::lround(0.03 * rate / hop)));
     std::vector<double> win(2 * R + 1);
     for (int j = -R; j <= R; ++j) win[j + R] = 0.5 + 0.5 * std::cos(std::numbers::pi * j / (R + 1));
-    for (const std::vector<double>& x : gs) {
+    for (size_t g = 0; g < gs.size(); ++g) {
+        const std::vector<double>& x = gs[g];
+        // Within a period: two cycles of the group's lowest frequency, at
+        // least 2 ms (under a cycle a window reads where in it it falls);
+        // the lowest group has no period-free reading and keeps the period.
+        const size_t cycles = static_cast<size_t>(std::lround(2.0 * rate / std::max(1.0, mo.edges[g])));
+        const std::vector<size_t> shortLen = g == 0 ? len : std::vector<size_t>(K, std::max(static_cast<size_t>(hop), cycles));
         std::vector<double> sq(n + 1, 0.0);
         for (size_t i = 0; i < n; ++i) sq[i + 1] = sq[i] + x[i] * x[i];
-        std::vector<double> fast(K);
-        double top = 0;
-        for (int k = 0; k < K; ++k) {
-            const size_t c = static_cast<size_t>(k) * hop, L = len[k];
-            const size_t a = c >= L / 2 ? c - L / 2 : 0, b = std::min(n, a + L);
-            fast[k] = b > a ? (sq[b] - sq[a]) / static_cast<double>(b - a) : 0.0;
-            top = std::max(top, fast[k]);
-        }
-        std::vector<double> ratio(K, 1.0);
-        for (int k = 0; k < K; ++k) {
-            double s = 0, w = 0;
-            for (int j = -R; j <= R; ++j) {
-                if (k + j < 0 || k + j >= K) continue;
-                s += win[j + R] * fast[k + j];
-                w += win[j + R];
+        auto ratios = [&](const std::vector<size_t>& lens) {
+            std::vector<double> fast(K);
+            double top = 0;
+            for (int k = 0; k < K; ++k) {
+                const size_t c = static_cast<size_t>(k) * hop, L = lens[k];
+                const size_t a = c >= L / 2 ? c - L / 2 : 0, b = std::min(n, a + L);
+                fast[k] = b > a ? (sq[b] - sq[a]) / static_cast<double>(b - a) : 0.0;
+                top = std::max(top, fast[k]);
             }
-            const double slow = s / w;
-            if (slow > 1e-6 * top) ratio[k] = std::clamp(std::sqrt(fast[k] / slow), 0.0, 4.0);
-        }
-        mo.m.push_back(std::move(ratio));
+            std::vector<double> ratio(K, 1.0);
+            for (int k = 0; k < K; ++k) {
+                double s = 0, w = 0;
+                for (int j = -R; j <= R; ++j) {
+                    if (k + j < 0 || k + j >= K) continue;
+                    s += win[j + R] * fast[k + j];
+                    w += win[j + R];
+                }
+                const double slow = s / w;
+                if (slow > 1e-6 * top) ratio[k] = std::clamp(std::sqrt(fast[k] / slow), 0.0, 4.0);
+            }
+            return ratio;
+        };
+        mo.m.push_back(ratios(len));
+        mo.fine.push_back(ratios(shortLen));
     }
     return mo;
 }

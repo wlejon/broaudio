@@ -353,8 +353,10 @@ Source noiseSource(const Split& sp, int rate) {
 // The noise table corrected by its render (`s`, the noise layer alone): the
 // bands of one noise sum coherently where they overlap, which the responses
 // leave out. Each band's column moves by the mean log ratio of target (`T`,
-// per grid band over the clip) to render over the grid bands, weighted by its
-// share of the render there (damped, as amplitude: half the power ratio's log).
+// per grid band over the clip) to render over the grid bands in its own
+// passband (its response there at least a quarter of its peak: a band's far
+// skirt must not answer for a notch its neighbours cannot cut), weighted by
+// its share of the render there; as amplitude, half the power ratio's log.
 void correctNoise(Source& src, const std::vector<double>& T, const Split& s) {
     const int B = s.bands(), N = static_cast<int>(src.bandHz.size()), F = s.s.frames;
     std::vector<double> Rr(B, 0.0), mean(N, 0.0);
@@ -365,9 +367,10 @@ void correctNoise(Source& src, const std::vector<double>& T, const Split& s) {
     double top = 0;
     for (double v : T) top = std::max(top, v);
     for (int n = 0; n < N; ++n) {
+        const double peak = *std::max_element(src.response[n].begin(), src.response[n].end());
         double num = 0, den = 0;
         for (int b = 0; b < B; ++b) {
-            if (!(T[b] > 1e-6 * top) || !(Rr[b] > 0)) continue;
+            if (!(T[b] > 1e-6 * top) || !(Rr[b] > 0) || !(src.response[n][b] >= 0.25 * peak)) continue;
             double all = 0;
             for (int q = 0; q < N; ++q) all += mean[q] * src.response[q][b];
             if (!(all > 0)) continue;
@@ -376,7 +379,7 @@ void correctNoise(Source& src, const std::vector<double>& T, const Split& s) {
             den += w;
         }
         if (!(den > 0)) continue;
-        const double k = std::exp(std::clamp(0.6 * num / den, -3.0, 3.0));
+        const double k = std::exp(std::clamp(0.5 * num / den, -3.0, 3.0));
         for (auto& row : src.rows) row[n] *= k;
     }
 }

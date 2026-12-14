@@ -18,8 +18,7 @@ namespace broaudio::ear::detail {
 namespace {
 
 constexpr int kFrameStep = 2;          // table frames every 2 split hops (10 ms)
-constexpr double kBankLowHz = 40;      // the noise bank's third-octave bands (from the grid's bottom)
-constexpr double kBankQ = 4.32;        // a third of an octave
+constexpr double kBankLowHz = 40;      // the noise bank's lowest band (the grid's bottom)
 constexpr double kSilentDb = -200;
 
 std::string num(double v) {
@@ -67,7 +66,7 @@ struct Source {
     std::vector<double> times;
     std::vector<std::vector<double>> rows;   // harmonic or band amplitudes per frame
     std::vector<std::vector<double>> phases; // partials: each harmonic's phase per frame
-    std::vector<double> bandHz;              // bank: the bands
+    std::vector<double> bandHz, bandQ;       // bank: the bands
     std::vector<std::vector<double>> response;   // bank: each band's power on the grid
     // Per row and column, the motion multiplied in and its octave group.
     std::vector<std::vector<double>> moved;
@@ -101,7 +100,9 @@ std::string layerJson(const Source& src, double gain, const Curve& pitch) {
         s += node("o") + ":{\"type\":\"partials\",\"freq\":" + node("p") + ",\"frames\":" + framesJson(src.times, src.rows, src.phases) + "}";
     } else {
         s += node("s") + ":{\"type\":\"noise\",\"color\":\"white\"},";
-        s += node("o") + ":{\"type\":\"bank\",\"input\":" + node("s") + ",\"q\":" + num(kBankQ) + ",\"envelope\":\"flat\",\"bands\":[";
+        s += node("o") + ":{\"type\":\"bank\",\"input\":" + node("s") + ",\"envelope\":\"flat\",\"q\":[";
+        for (size_t b = 0; b < src.bandQ.size(); ++b) s += (b ? "," : "") + num(src.bandQ[b]);
+        s += "],\"bands\":[";
         for (size_t b = 0; b < src.bandHz.size(); ++b) s += (b ? "," : "") + num(src.bandHz[b]);
         s += "],\"frames\":" + framesJson(src.times, src.rows, {}) + "}";
     }
@@ -131,6 +132,7 @@ void expand(Source& src, const Motion& mo, const Curve& pitch) {
     Source out;
     out.kind = src.kind;
     out.bandHz = src.bandHz;
+    out.bandQ = src.bandQ;
     out.response = src.response;
     for (int k = 0; k < mo.steps(); ++k) {
         const double t = k * mo.hopSec;
@@ -282,7 +284,15 @@ std::vector<int> bandReach(const Split& sp) {
     return reach;
 }
 
-// The noise part's table: per frame, the third-octave bands' gains whose
+// The ear's filter width at `hz` (Glasberg and Moore's ERB) and the place on
+// its scale.
+double erbHz(double hz) { return 24.7 * (1 + 0.00437 * hz); }
+double erbRate(double hz) { return 21.4 * std::log10(1 + 0.00437 * hz); }
+double erbRateHz(double e) { return (std::pow(10.0, e / 21.4) - 1) / 0.00437; }
+
+// The noise part's table: per frame, the gains of bands an ERB wide and an
+// ERB apart (a narrower noise band wavers slowly, as no noise the ear hears
+// does; a wider one cannot follow a formant or a gap) whose
 // summed responses (white noise through each band, as the split's STFT reads
 // it) best match the frame's noise bands, in relative error. The target is
 // the frame's noise level over all bands (+-2 frames) times each band's share
@@ -295,9 +305,10 @@ Source noiseSource(const Split& sp, int rate) {
     Source src;
     const std::vector<double>& cells = sp.noise;
     for (int k = 0;; ++k) {
-        const double hz = kBankLowHz * std::pow(2.0, k / 3.0);
-        if (hz > std::min(16000.0, 0.45 * rate) || static_cast<int>(src.bandHz.size()) == 32) break;
+        const double hz = erbRateHz(erbRate(kBankLowHz) + k);
+        if (hz > std::min(16000.0, 0.45 * rate) || static_cast<int>(src.bandHz.size()) == 64) break;
         src.bandHz.push_back(hz);
+        src.bandQ.push_back(hz / erbHz(hz));
     }
     const int F = sp.s.frames, B = sp.bands(), N = static_cast<int>(src.bandHz.size());
     // Band n's power response on the grid: per bin, its three state-variable
@@ -317,8 +328,8 @@ Source noiseSource(const Split& sp, int rate) {
     }
     for (double& v : kernel) v /= kernelSum;
     std::vector<std::vector<double>> R(N, std::vector<double>(B, 0.0));
-    const double k = 1 / (kBankQ * 0.50982551714380052);   // each of a band's three bandpasses
     for (int n = 0; n < N; ++n) {
+        const double k = 1 / (src.bandQ[n] * 0.50982551714380052);   // each of the band's three bandpasses
         const double tc = std::tan(std::numbers::pi * std::min(0.49, src.bandHz[n] / rate));
         auto H2 = [&](double hz) {
             const double w = std::tan(std::numbers::pi * std::clamp(hz / rate, 0.0, 0.499)) / tc;
@@ -383,35 +394,60 @@ Source noiseSource(const Split& sp, int rate) {
 
 // The noise table corrected by its render (`s`, the noise layer alone): the
 // bands of one noise sum coherently where they overlap, which the responses
-// leave out. Each band's column moves by the mean log ratio of target (`T`,
-// per grid band over the clip) to render over the grid bands in its own
-// passband (its response there at least a quarter of its peak: a band's far
-// skirt must not answer for a notch its neighbours cannot cut), weighted by
-// its share of the render there; as amplitude, half the power ratio's log.
-void correctNoise(Source& src, const std::vector<double>& T, const Split& s) {
+// leave out, and the table's colour over time is the split's noise, not
+// what the harmonic layer leaves. Each band's column, frame by frame, moves
+// by the mean log ratio of target (`want`, frame by grid band) to render,
+// both summed over the frames either side the grid band needs to read
+// steadily and at least +-50 ms, over the grid bands in its own passband
+// (its response there at least a quarter of its peak: a band's far skirt
+// must not answer for a notch its neighbours cannot cut), weighted by its
+// share of the render there; as amplitude, half the power ratio's log.
+void correctNoise(Source& src, const std::vector<double>& want, const Split& s) {
     const int B = s.bands(), N = static_cast<int>(src.bandHz.size()), F = s.s.frames;
-    std::vector<double> Rr(B, 0.0), mean(N, 0.0);
+    if (F == 0 || src.rows.empty()) return;
+    std::vector<int> reach = bandReach(s);
+    for (int& r : reach) r = std::max(r, static_cast<int>(std::lround(0.025 / s.s.hopSec)));
+    // Per grid band, running sums over frames of target and render.
+    std::vector<double> sumT(static_cast<size_t>(F + 1) * B, 0.0), sumR(sumT.size(), 0.0);
     for (int f = 0; f < F; ++f)
-        for (int b = 0; b < B; ++b) Rr[b] += s.band(s.noise, f, b) + s.band(s.harm, f, b);
+        for (int b = 0; b < B; ++b) {
+            const size_t i = static_cast<size_t>(f + 1) * B + b, j = static_cast<size_t>(f) * B + b;
+            sumT[i] = sumT[j] + s.band(want, f, b);
+            sumR[i] = sumR[j] + s.band(s.noise, f, b) + s.band(s.harm, f, b);
+        }
+    std::vector<double> mean(N, 0.0);
     for (const auto& row : src.rows)
         for (int n = 0; n < N; ++n) mean[n] += row[n] * row[n];
+    std::vector<std::vector<double>> share(B, std::vector<double>(N, 0.0));
+    for (int b = 0; b < B; ++b) {
+        double all = 0;
+        for (int q = 0; q < N; ++q) all += mean[q] * src.response[q][b];
+        if (all > 0)
+            for (int n = 0; n < N; ++n) share[b][n] = mean[n] * src.response[n][b] / all;
+    }
     double top = 0;
-    for (double v : T) top = std::max(top, v);
+    for (int b = 0; b < B; ++b) top = std::max(top, sumT[static_cast<size_t>(F) * B + b]);
+    top /= F;
+    std::vector<std::vector<double>> k(F, std::vector<double>(N, 1.0));
     for (int n = 0; n < N; ++n) {
         const double peak = *std::max_element(src.response[n].begin(), src.response[n].end());
-        double num = 0, den = 0;
-        for (int b = 0; b < B; ++b) {
-            if (!(T[b] > 1e-6 * top) || !(Rr[b] > 0) || !(src.response[n][b] >= 0.25 * peak)) continue;
-            double all = 0;
-            for (int q = 0; q < N; ++q) all += mean[q] * src.response[q][b];
-            if (!(all > 0)) continue;
-            const double w = mean[n] * src.response[n][b] / all;
-            num += w * std::log(T[b] / Rr[b]);
-            den += w;
+        for (int f = 0; f < F; ++f) {
+            double num = 0, den = 0;
+            for (int b = 0; b < B; ++b) {
+                if (!(share[b][n] > 0) || !(src.response[n][b] >= 0.25 * peak)) continue;
+                const int a = std::max(0, f - reach[b]), z = std::min(F, f + reach[b] + 1);
+                const double t = sumT[static_cast<size_t>(z) * B + b] - sumT[static_cast<size_t>(a) * B + b];
+                const double r = sumR[static_cast<size_t>(z) * B + b] - sumR[static_cast<size_t>(a) * B + b];
+                if (!(t > 1e-6 * top * (z - a)) || !(r > 0)) continue;
+                num += share[b][n] * std::log(t / r);
+                den += share[b][n];
+            }
+            if (den > 0) k[f][n] = std::exp(std::clamp(0.5 * num / den, -3.0, 3.0));
         }
-        if (!(den > 0)) continue;
-        const double k = std::exp(std::clamp(0.5 * num / den, -3.0, 3.0));
-        for (auto& row : src.rows) row[n] *= k;
+    }
+    for (size_t r = 0; r < src.rows.size(); ++r) {
+        const int f = std::clamp(static_cast<int>(std::lround(src.times[r] / s.s.hopSec)), 0, F - 1);
+        for (int n = 0; n < N; ++n) src.rows[r][n] *= k[f][n];
     }
 }
 
@@ -513,11 +549,8 @@ GraphResult buildGraph(const Clip& clip, const Split& target, const Motion& moti
         scale(i, weighted(s, s.harm) + weighted(s, s.noise), weighted(plain, want));
     };
     auto fit = [&](size_t i, const std::vector<double>& want) {
-        std::vector<double> T(plain.bands(), 0.0);
-        for (int f = 0; f < plain.s.frames; ++f)
-            for (int b = 0; b < plain.bands(); ++b) T[b] += plain.band(want, f, b);
         level(i, want);
-        for (int round = 0; round < 4; ++round) correctNoise(sources[i], T, measure(alone(i)).second);
+        for (int round = 0; round < 4; ++round) correctNoise(sources[i], want, measure(alone(i)).second);
         level(i, want);
     };
     // The motion is read from the clip, so in each octave it carries the

@@ -457,11 +457,22 @@ void Parser::table(PNode& n, const json& obj, bool bank)
                 fail(bp + "." + std::to_string(i), "must be a number of Hz, 1 to 100000");
             t.bandHz.push_back(bs[i].get<double>());
         }
+        // q: one for every band, or one per band.
+        t.q.assign(t.bandHz.size(), 2.87);
         if (obj.contains("q")) {
             const json& q = obj["q"];
-            if (!q.is_number() || !(q.get<double>() >= 0.05 && q.get<double>() <= 1000))
-                fail(n.path + ".q", "must be a number, 0.05 to 1000");
-            t.q = q.get<double>();
+            auto one = [&](const json& v, const std::string& path) {
+                if (!v.is_number() || !(v.get<double>() >= 0.05 && v.get<double>() <= 1000))
+                    fail(path, "must be a number, 0.05 to 1000");
+                return v.get<double>();
+            };
+            if (q.is_array()) {
+                if (q.size() != t.bandHz.size())
+                    fail(n.path + ".q", "must hold one Q per band (" + std::to_string(t.bandHz.size()) + ")");
+                for (size_t i = 0; i < q.size(); ++i) t.q[i] = one(q[i], n.path + ".q." + std::to_string(i));
+            } else {
+                t.q.assign(t.bandHz.size(), one(q, n.path + ".q"));
+            }
         }
         t.columns = static_cast<int>(t.bandHz.size());
     } else {

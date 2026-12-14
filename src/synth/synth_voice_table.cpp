@@ -20,8 +20,8 @@ void computeTableConstants(const LayerData& L, double fs, std::vector<float>& ou
         // sqrt(cbrt 2 - 1), so the three's -3 dB width is the band's q's.
         const NodePlan& nd = plan.nodes[t.node];
         if (nd.kind != SynthKind::Bank) continue;
-        const double stageQ = t.q * 0.50982551714380052;
         for (size_t b = 0; b < t.bandHz.size(); ++b) {
+            const double stageQ = t.q[b] * 0.50982551714380052;
             const double w = std::clamp(t.bandHz[b] / fs, 1e-5, 0.49);
             const double g = std::tan(3.14159265358979323846 * w);
             const double kk = 1.0 / stageQ;
@@ -33,7 +33,7 @@ void computeTableConstants(const LayerData& L, double fs, std::vector<float>& ou
             outK[c + 3] = static_cast<float>(g * g * a1);
             // Flat: the band's level follower, a one-pole at the band's width.
             if (nd.variant == 1) {
-                const double width = std::max(t.bandHz[b] / t.q, 1.0);
+                const double width = std::max(t.bandHz[b] / t.q[b], 1.0);
                 outK[nd.kBase + 5 * t.bandHz.size() + b] = static_cast<float>(1 - std::exp(-2 * 3.14159265358979323846 * width / fs));
             }
         }

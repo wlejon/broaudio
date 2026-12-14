@@ -382,6 +382,35 @@ TEST(flat_bank_bands_are_unit_rms)
     PASS();
 }
 
+TEST(bank_q_per_band)
+{
+    // A tone half an octave over two bands at 1 kHz, one with Q 2 and one
+    // with Q 16: the narrow band passes far less of it. A q list must hold
+    // one Q per band.
+    const int sr = 48000;
+    SynthTrigger t;
+    auto rms = [&](const char* db) {
+        const std::string j = std::string(R"({"nodes": {"s": {"type": "osc", "freq": 1414},
+            "o": {"type": "bank", "input": "s", "q": [2, 16], "bands": [1000, 1000], "frames": [{"time": 0, "db": )") + db +
+            R"(}]}}, "output": "o", "duration": 0.5})";
+        auto g = SynthGraph::fromJson(j);
+        auto x = renderPattern(g, sr, t, false, {300, 77}, sr / 2);
+        double e = 0;
+        for (int i = sr / 10; i < sr / 2; ++i) e += static_cast<double>(x[i]) * x[i];
+        return std::make_pair(std::sqrt(e / (sr / 2 - sr / 10)), sameBits(x, renderPattern(g, sr, t, true, {4096}, sr / 2)));
+    };
+    const auto wide = rms("[0, -200]"), narrow = rms("[-200, 0]");
+    ASSERT_TRUE(wide.second && narrow.second);
+    ASSERT_TRUE(wide.first > 30 * narrow.first);
+    bool threw = false;
+    try {
+        SynthGraph::fromJson(R"({"nodes": {"o": {"type": "bank", "input": 0, "q": [2], "bands": [500, 1000],
+            "frames": [{"time": 0, "db": [0, 0]}]}}, "output": "o"})");
+    } catch (const SynthGraphError&) { threw = true; }
+    ASSERT_TRUE(threw);
+    PASS();
+}
+
 TEST(partials_play_their_phases)
 {
     // Harmonic 1 at a quarter turn (a cosine), harmonic 2 at half a turn

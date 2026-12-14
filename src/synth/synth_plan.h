@@ -59,7 +59,7 @@ constexpr int kSynthMaxKi = 64;
 constexpr int kSynthMaxBufs = 8;
 constexpr int kSynthMaxPrep = 16;        // prep values per node (a voice's 4 formants x 3)
 constexpr int kSynthMaxPartials = 64;    // harmonics of a partials node
-constexpr int kSynthMaxBands = 32;       // bands of a bank node
+constexpr int kSynthMaxBands = 64;       // bands of a bank node
 constexpr int kSynthMaxTableFrames = 8192;
 
 // An input slot: an earlier node's output, or constant k[k].
@@ -236,7 +236,7 @@ struct TableDef {
     std::vector<double> times;     // seconds from the layer's start, increasing
     std::vector<float> amps;       // times.size() x columns
     std::vector<double> bandHz;    // bank: band centres
-    double q = 2.87;               // bank: every band's Q
+    std::vector<double> q;         // bank: each band's Q
 };
 
 struct LayerData {

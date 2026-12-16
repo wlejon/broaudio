@@ -355,7 +355,10 @@ void OutputStage::process(float* x, int n)
             const float fast = 1.0f - std::exp(-1.0f / (0.010f * fs));
             const float slow = 1.0f - std::exp(-1.0f / (3.0f * fs));
             const float att = std::exp(-1.0f / (0.010f * fs)), rel = std::exp(-1.0f / (0.300f * fs));
-            if (!m.nightPrimed) { m.nightMs = 0.0f; m.nightRef = -120.0f; m.nightGrDb = 0.0f; m.nightPrimed = true; }
+            // The reference takes the level's highest over the first 50 ms of
+            // sound (the fast level still rising from silence), then averages.
+            const int warmFrames = static_cast<int>(0.050f * fs);
+            if (!m.nightPrimed) { m.nightMs = 0.0f; m.nightRef = -120.0f; m.nightWarm = 0; m.nightGrDb = 0.0f; m.nightPrimed = true; }
             float worst = 0.0f;
             for (int i = 0; i < n; ++i) {
                 m.nightMix += m.glide * (mixT - m.nightMix);
@@ -363,8 +366,14 @@ void OutputStage::process(float* x, int n)
                 m.nightMs += fast * (std::max(l * l, r * r) - m.nightMs);
                 const float lvl = 10.0f * std::log10(m.nightMs + 1e-14f);
                 if (lvl > -70.0f) {
-                    if (m.nightRef < -100.0f) m.nightRef = lvl;
-                    m.nightRef += slow * (lvl - m.nightRef);
+                    if (m.nightWarm < warmFrames) { m.nightRef = m.nightWarm == 0 ? lvl : std::max(m.nightRef, lvl); ++m.nightWarm; }
+                    else m.nightRef += slow * (lvl - m.nightRef);
+                }
+                if (m.nightWarm < warmFrames) {   // no judgement until the reference is known
+                    const float g0 = dbToLin(m.nightMix * m.nightGrDb);
+                    x[2 * i] *= g0;
+                    x[2 * i + 1] *= g0;
+                    continue;
                 }
                 const float over = lvl - (m.nightRef + above);
                 float gr = 0.0f;

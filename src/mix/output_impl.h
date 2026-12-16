@@ -57,6 +57,7 @@ struct OutputStage::Impl {
     float nightMs = 0.0f;           // ~10 ms mean square, the moment's level
     float nightRef = -120.0f;       // the mix's running level, dB (~3 s)
     bool nightPrimed = false;
+    int nightWarm = 0;              // samples of sound the reference has seen, to 50 ms
     float nightGrDb = 0.0f;
     float nightBlockGr = 0.0f;
 

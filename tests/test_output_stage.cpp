@@ -237,6 +237,22 @@ TEST(night_mode_leaves_a_steady_mix_alone) {
     PASS();
 }
 
+TEST(night_mode_does_not_duck_a_sound_starting) {
+    // Night mode on before anything plays: a steady tone's first second is
+    // its own level, not a loud moment against the silence before it.
+    Rig r(440.0f, 0.0f);
+    r.e.output().edit([](OutputConfig& c) { c.night.on = true; c.night.amount = 1.0f; });
+    r.e.renderBlock(4800);
+    const float off = rmsDb(r.take(0.1f, 0.0f), 0);   // silence
+    ASSERT_TRUE(off < -100.0f);
+    r.e.setGain(r.voice, 0.5f);
+    const float first = rmsDb(r.take(0.6f, 0.05f), 0);
+    const float later = rmsDb(r.take(0.5f, 4.0f), 0);
+    ASSERT_NEAR(first - later, 0.0f, 1.0f);
+    ASSERT_TRUE(r.e.output().meters().nightReductionDb > -1.0f);
+    PASS();
+}
+
 TEST(leveller_lifts_a_quiet_mix) {
     Rig r(1000.0f, 0.02f);
     const float before = rmsDb(r.take(0.2f), 0);

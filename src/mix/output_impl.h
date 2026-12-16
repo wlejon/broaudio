@@ -41,6 +41,24 @@ struct OutputStage::Impl {
 
     out::Eq correction, tone, hearing;
 
+    // Hearing compensation's level-dependent share: the lifted copy and the
+    // level that sets how much of it the mix gets.
+    std::vector<float> hearBuf;
+    float hearMs = 0.0f;
+    float hearMix = 1.0f;
+    float hearBlockMix = 1.0f;
+
+    // Test tone (setTestTone): written by the control thread, read per block.
+    std::atomic<bool> toneOn{false};
+    // Each ear's peak amplitude, the correction curve's gain at the tone
+    // included (0 for an ear the tone is not for).
+    std::atomic<float> toneHz{1000.0f}, toneAmpL{0.0f}, toneAmpR{0.0f};
+    std::atomic<bool> tonePulsed{true};
+    double tonePhase = 0.0;
+    int toneClock = 0;              // samples into the pulse cycle
+    float toneEnv = 0.0f;           // the tone's ramp, 0..1
+    float programGain = 1.0f;       // the program, ducked while a tone plays
+
     // Stereo: the current values, glided toward the config's.
     float width = 1.0f, balL = 1.0f, balR = 1.0f, swap = 0.0f;
     float glide = 0.0f;             // one-pole coefficient per sample (~20 ms)
@@ -60,6 +78,7 @@ struct OutputStage::Impl {
     int nightWarm = 0;              // samples of sound the reference has seen, to 50 ms
     float nightGrDb = 0.0f;
     float nightBlockGr = 0.0f;
+    float nightLevel = -120.0f;     // the last sample's moment level, dB
 
     // Leveller.
     BiquadFilter levShelf, levHp;
@@ -95,11 +114,13 @@ struct OutputStage::Impl {
     float accPeak[2][2] = {}, accSq[2][2] = {};
     float accGroup[kSoundGroups] = {};
     float accLim = 1.0f, accNight = 0.0f;
-    BiquadFilter meterShelf, meterHp;
-    float meterMs = 0.0f;
+    BiquadFilter meterShelf, meterHp, meterInShelf, meterInHp;
+    float meterMs = 0.0f, meterInMs = 0.0f;
 
     std::atomic<float> mInPeak[2] = {}, mInRms[2] = {}, mOutPeak[2] = {}, mOutRms[2] = {};
-    std::atomic<float> mNight{0.0f}, mLimiter{0.0f}, mLeveller{0.0f}, mLoudness{-120.0f};
+    std::atomic<float> mNight{0.0f}, mLimiter{0.0f}, mLeveller{0.0f}, mLoudness{-120.0f}, mLoudnessIn{-120.0f};
+    std::atomic<float> mNightLevel{-120.0f}, mNightRef{-120.0f}, mNightGain{0.0f}, mHearMix{1.0f};
+    float accHearMix = 1.0f;
     std::atomic<float> mGroup[kSoundGroups] = {};
     std::atomic<bool> mRouted{false};
 
@@ -109,6 +130,11 @@ struct OutputStage::Impl {
     // Out of it: ring 1, the output meters and the loudness; publishes the
     // window once it is full.
     void tapOut(const float* x, int n);
+
+    // The hearing lift on a block, as much of it as the level allows.
+    void processHearing(float* x, int n, const OutputConfig::Hearing& h);
+    // The test tone, if one plays: ducks the program and adds the tone.
+    void processTestTone(float* x, int n);
 };
 
 // K-weighting (ITU-R BS.1770): a +4 dB shelf above ~1.7 kHz and a high pass

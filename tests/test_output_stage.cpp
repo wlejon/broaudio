@@ -150,10 +150,75 @@ TEST(steep_cut_response_slopes) {
 TEST(hearing_left_ear_only) {
     Rig r(1000.0f);
     const auto x0 = r.take(0.2f);
-    r.e.output().edit([](OutputConfig& c) { c.hearing.on = true; c.hearing.left[2] = 12.0f; });
+    r.e.output().edit([](OutputConfig& c) { c.hearing.on = true; c.hearing.left[3] = 12.0f; });   // 1 kHz
     const auto x1 = r.take(0.3f);
     ASSERT_NEAR(rmsDb(x1, 0) - rmsDb(x0, 0), 12.0f, 0.4f);
     ASSERT_NEAR(rmsDb(x1, 1) - rmsDb(x0, 1), 0.0f, 0.05f);
+    r.e.output().edit([](OutputConfig& c) { c.hearing.strength = 0.5f; });
+    ASSERT_NEAR(rmsDb(r.take(0.3f), 0) - rmsDb(x0, 0), 6.0f, 0.4f);
+    PASS();
+}
+
+TEST(hearing_half_octave_bands) {
+    // 3 and 6 kHz sit between 2, 4 and 8 kHz: a lift at 3 kHz is there at
+    // 3 kHz and mostly gone an octave away.
+    Rig at(3000.0f), away(1500.0f);
+    const float a0 = rmsDb(at.take(0.2f), 0), b0 = rmsDb(away.take(0.2f), 0);
+    auto lift = [](OutputConfig& c) { c.hearing.on = true; c.hearing.left[5] = c.hearing.right[5] = 12.0f; };
+    at.e.output().edit(lift);
+    away.e.output().edit(lift);
+    ASSERT_NEAR(rmsDb(at.take(0.3f), 0) - a0, 12.0f, 0.5f);
+    ASSERT_LT(rmsDb(away.take(0.3f), 0) - b0, 3.0f);
+    PASS();
+}
+
+TEST(hearing_compress_spares_loud_moments) {
+    // compress 1: a quiet sound gets the whole lift, a loud one almost none.
+    auto lifted = [](float gain) {
+        Rig r(1000.0f, gain);
+        // A voice at 0.5 plays near -32 dBFS: master 2 and the group at 4
+        // (+18 dB) bring it near -14 dBFS rms.
+        r.e.setMasterGain(2.0f);
+        r.e.output().edit([](OutputConfig& c) { c.groups[static_cast<int>(SoundGroup::Effects)].volume = 4.0f; });
+        const float before = rmsDb(r.take(0.2f), 0);
+        r.e.output().edit([](OutputConfig& c) {
+            c.hearing.on = true; c.hearing.compress = 1.0f;
+            c.hearing.left[3] = c.hearing.right[3] = 12.0f;
+        });
+        return rmsDb(r.take(0.3f, 0.5f), 0) - before;
+    };
+    ASSERT_NEAR(lifted(0.001f), 12.0f, 0.5f);   // near -68 dBFS
+    ASSERT_LT(lifted(0.5f), 1.5f);               // near -14 dBFS
+    PASS();
+}
+
+TEST(test_tone_in_one_ear_over_silence) {
+    Rig r(440.0f);
+    const float program = rmsDb(r.take(0.2f), 0);
+    OutputStage::TestTone t;
+    t.on = true; t.freq = 2000.0f; t.levelDb = -30.0f; t.ear = 1; t.pulsed = false;
+    r.e.output().setTestTone(t);
+    const auto x = r.take(0.3f, 0.2f);
+    ASSERT_LT(rmsDb(x, 0), -80.0f);                   // the program is silent, the left ear too
+    ASSERT_NEAR(rmsDb(x, 1), -30.0f - 3.01f, 0.3f);    // a -30 dBFS peak sine in the right
+    t.on = false;
+    r.e.output().setTestTone(t);
+    const auto y = r.take(0.3f, 0.2f);
+    ASSERT_NEAR(rmsDb(y, 0), program, 0.05f);         // the program is back, the tone gone
+    ASSERT_NEAR(rmsDb(y, 1), program, 0.05f);
+    PASS();
+}
+
+TEST(night_law_follows_its_amounts) {
+    OutputConfig::Night n;
+    n.compress = 0.0f; n.lift = 0.0f;
+    ASSERT_NEAR(OutputStage::nightGainDb(n, -10.0f, -30.0f), 0.0f, 1e-4f);
+    ASSERT_NEAR(OutputStage::nightGainDb(n, -50.0f, -30.0f), 0.0f, 1e-4f);
+    n.compress = 1.0f; n.lift = 1.0f;
+    ASSERT_LT(OutputStage::nightGainDb(n, -10.0f, -30.0f), -10.0f);   // 20 dB over: down
+    ASSERT_GT(OutputStage::nightGainDb(n, -50.0f, -30.0f), 5.0f);     // 20 dB under: up
+    ASSERT_NEAR(OutputStage::nightGainDb(n, -30.0f, -30.0f), 0.0f, 0.1f);   // at the reference: the knee's edge
+    ASSERT_NEAR(OutputStage::nightGainDb(n, -80.0f, -30.0f), 0.0f, 1e-4f);   // near silence stays
     PASS();
 }
 
@@ -221,7 +286,7 @@ static float loudQuietGap(Rig& r) {
 
 TEST(night_mode_narrows_the_range) {
     Rig plain(440.0f), night(440.0f);
-    night.e.output().edit([](OutputConfig& c) { c.night.on = true; c.night.amount = 0.8f; });
+    night.e.output().edit([](OutputConfig& c) { c.night.on = true; c.night.compress = c.night.lift = 0.8f; });
     const float gap0 = loudQuietGap(plain), gap1 = loudQuietGap(night);
     ASSERT_NEAR(gap0, 30.0f, 0.5f);
     ASSERT_LT(gap1, gap0 - 10.0f);
@@ -231,7 +296,7 @@ TEST(night_mode_narrows_the_range) {
 TEST(night_mode_leaves_a_steady_mix_alone) {
     Rig r(440.0f, 0.03f);
     const float before = rmsDb(r.take(0.2f), 0);
-    r.e.output().edit([](OutputConfig& c) { c.night.on = true; c.night.amount = 1.0f; });
+    r.e.output().edit([](OutputConfig& c) { c.night.on = true; c.night.compress = c.night.lift = 1.0f; });
     // Its own level is its reference: a steady tone, quiet or loud, stays.
     ASSERT_NEAR(rmsDb(r.take(0.5f, 6.0f), 0) - before, 0.0f, 1.0f);
     PASS();
@@ -241,7 +306,7 @@ TEST(night_mode_does_not_duck_a_sound_starting) {
     // Night mode on before anything plays: a steady tone's first second is
     // its own level, not a loud moment against the silence before it.
     Rig r(440.0f, 0.0f);
-    r.e.output().edit([](OutputConfig& c) { c.night.on = true; c.night.amount = 1.0f; });
+    r.e.output().edit([](OutputConfig& c) { c.night.on = true; c.night.compress = c.night.lift = 1.0f; });
     r.e.renderBlock(4800);
     const float off = rmsDb(r.take(0.1f, 0.0f), 0);   // silence
     ASSERT_TRUE(off < -100.0f);
@@ -259,7 +324,9 @@ TEST(leveller_lifts_a_quiet_mix) {
     r.e.output().edit([](OutputConfig& c) { c.leveller.on = true; c.leveller.targetLufs = -20.0f; c.leveller.maxBoostDb = 12.0f; });
     const float after = rmsDb(r.take(0.5f, 8.0f), 0);
     ASSERT_NEAR(after - before, 12.0f, 0.5f);   // boosted to its limit
-    ASSERT_NEAR(r.e.output().meters().levellerGainDb, 12.0f, 0.5f);
+    const OutputMeters m = r.e.output().meters();
+    ASSERT_NEAR(m.levellerGainDb, 12.0f, 0.5f);
+    ASSERT_NEAR(m.loudnessLufs - m.loudnessInLufs, 12.0f, 0.5f);   // loudness in and out
     PASS();
 }
 

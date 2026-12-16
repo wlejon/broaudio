@@ -92,17 +92,25 @@ enum class LimiterMode : uint8_t { Instant, Lookahead };
 
 struct OutputConfig {
     // Audiogram frequencies of the hearing compensation, one band each.
-    static constexpr int kHearingBands = 6;
-    static constexpr float kHearingHz[kHearingBands] = {250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f};
+    static constexpr int kHearingBands = 9;
+    static constexpr float kHearingHz[kHearingBands] = {125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f,
+                                                        3000.0f, 4000.0f, 6000.0f, 8000.0f};
 
     std::array<OutputGroup, kSoundGroups> groups{};
     EqCurve correction;   // the headphones' or speakers' correction
     EqCurve tone;         // the listener's taste
 
+    // Hearing compensation: a lift per ear at each audiogram frequency, each
+    // band as wide as the gaps to its neighbours.
     struct Hearing {
         bool on = false;
         float left[kHearingBands] = {};    // dB at kHearingHz, -12..+24
         float right[kHearingBands] = {};
+        float strength = 1.0f;             // 0..1, scales every band
+        // 0..1: how much less of the lift loud moments get. A loss raises the
+        // quietest sound heard more than a loud one's loudness, so the lift
+        // matters most to quiet sound; at 1 a moment at -10 dBFS gets none.
+        float compress = 0.0f;
     } hearing;
 
     struct Stereo {
@@ -120,10 +128,16 @@ struct OutputConfig {
         float amount = 0.5f;    // 0 slight .. 1 strong
     } crossfeed;
 
-    // Night mode: loud moments brought down and quiet ones up.
+    // Night mode: loud moments brought down and quiet ones up, judged
+    // against the mix's own running level, so it works the same on a quiet
+    // app as on a loud one.
     struct Night {
         bool on = false;
-        float amount = 0.5f;    // 0 gentle .. 1 strong
+        float compress = 0.5f;  // 0 none .. 1 strong: how far loud moments come down
+        float lift = 0.5f;      // 0 none .. 1 strong: how far quiet ones come up
+        float attackMs = 10.0f; // how fast it acts on a loud moment (1..200)
+        float releaseMs = 300.0f; // how fast it lets go (20..3000)
+        float windowS = 3.0f;   // how long it listens to judge the mix's level (0.5..20)
     } night;
 
     // Loudness leveller: slowly steers the mix toward a loudness, so one app
@@ -133,6 +147,7 @@ struct OutputConfig {
         float targetLufs = -20.0f;
         float maxBoostDb = 12.0f;
         float maxCutDb = 12.0f;
+        float speed = 1.0f;     // 0.25..4: 1 moves at most 3 dB/s up, 8 dB/s down
     } leveller;
 
     float outputGainDb = 0.0f;
@@ -151,6 +166,11 @@ struct OutputConfig {
     bool groupsIdentity() const;
 };
 
+// The hearing compensation as an EqCurve: one bell per ear at each audiogram
+// frequency, as wide as the gaps to its neighbours, scaled by strength (the
+// curve the stage applies to quiet sound; compress gives loud sound less).
+EqCurve hearingCurve(const OutputConfig::Hearing& h);
+
 struct OutputMeters {
     // Linear, over the last ~50 ms: into the stage (the master bus after the
     // master gain) and out of it (what the device gets).
@@ -160,6 +180,15 @@ struct OutputMeters {
     float limiterReductionDb = 0.0f;   // <= 0
     float levellerGainDb = 0.0f;
     float loudnessLufs = -120.0f;      // momentary (400 ms), out
+    float loudnessInLufs = -120.0f;    // momentary, in
+    // Night mode's view, while it runs: the moment's level and the mix's
+    // running level it judges against, dBFS (-120 before any sound).
+    float nightLevelDb = -120.0f;
+    float nightRefDb = -120.0f;
+    float nightGainDb = 0.0f;          // what it does now: down negative, up positive
+    // The hearing lift's share now, 0..1 (below 1 while compress turns a
+    // loud moment's down).
+    float hearingMix = 1.0f;
     // Each group's peak over the last ~50 ms, while groups are routed.
     float groupPeak[kSoundGroups] = {};
     bool groupsRouted = false;
@@ -195,6 +224,24 @@ public:
     // maxHz. False before any audio.
     bool spectrum(bool post, float* outDb, int bins, float minHz, float maxHz) const;
     int sampleRate() const { return sampleRate_; }
+
+    // A test tone for a hearing test, mixed in after the listener's chain
+    // and before the limiter, while the program goes silent. It is shaped
+    // only by the correction curve (so it reaches the ear as the headphones
+    // were measured), never by the tone, hearing or stereo settings.
+    struct TestTone {
+        bool on = false;
+        float freq = 1000.0f;   // Hz
+        float levelDb = -40.0f; // dBFS, peak
+        int ear = 0;            // -1 left, 0 both, 1 right
+        bool pulsed = true;     // 200 ms on, 200 ms off, which is easier to hear near threshold
+    };
+    void setTestTone(const TestTone& t);
+
+    // Night mode's gain, in dB, for a moment at levelDb when the mix's
+    // running level is refDb (the law it applies before attack and release
+    // smooth it): negative brings it down, positive brings it up.
+    static float nightGainDb(const OutputConfig::Night& night, float levelDb, float refDb);
 
     // The magnitude response of a curve, preamp included, at each frequency:
     // what the left and the right channel get (they differ only by bands on

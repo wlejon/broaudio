@@ -22,7 +22,42 @@ using out::linToDb;
 
 bool curveFlat(const EqCurve& c) { return !c.shapes(); }
 
+// Night mode's static law, from its compress and lift amounts. Loud: above
+// the reference by `above` dB it compresses at `ratio` through a 6 dB knee.
+// Quiet: `below` dB under it, each further dB comes up by `lift` dB, to
+// `maxLift`, down to 40 dB under the reference (never near silence).
+struct NightCurve {
+    float above, ratio, below, lift, maxLift;
+};
+
+NightCurve nightCurve(const OutputConfig::Night& n)
+{
+    const float c = std::clamp(n.compress, 0.0f, 1.0f), l = std::clamp(n.lift, 0.0f, 1.0f);
+    return {8.0f - 6.0f * c, 1.0f + 5.0f * c, 8.0f - 4.0f * l, 0.8f * l, 15.0f * l};
+}
+
+float nightGainAt(const NightCurve& nc, float lvl, float ref)
+{
+    constexpr float knee = 6.0f;
+    const float over = lvl - (ref + nc.above);
+    const float k = 1.0f - 1.0f / nc.ratio;
+    float gr = 0.0f;
+    if (over > knee * 0.5f) gr = -over * k;
+    else if (over > -knee * 0.5f) {
+        const float t = over + knee * 0.5f;
+        gr = -k * t * t / (2.0f * knee);
+    }
+    const float under = (ref - nc.below) - lvl;
+    if (under > 0.0f && lvl > ref - 40.0f && lvl > -70.0f) gr = std::min(under * nc.lift, nc.maxLift);
+    return gr;
+}
+
 } // namespace
+
+float OutputStage::nightGainDb(const OutputConfig::Night& night, float levelDb, float refDb)
+{
+    return nightGainAt(nightCurve(night), levelDb, refDb);
+}
 
 const char* soundGroupName(SoundGroup g) { return kGroupNames[static_cast<int>(g)]; }
 
@@ -51,6 +86,7 @@ void OutputStage::init(int sampleRate, int maxFrames, RcuDomain& rcu)
     m.maxFrames = maxFrames;
     m.published.setDomain(rcu);
     for (auto& b : m.groupBuf) b.assign(static_cast<size_t>(maxFrames) * 2, 0.0f);
+    m.hearBuf.assign(static_cast<size_t>(maxFrames) * 2, 0.0f);
     m.glide = 1.0f - std::exp(-1.0f / (0.020f * static_cast<float>(sampleRate)));
     m.lpCoef = std::exp(-2.0f * std::numbers::pi_v<float> * 700.0f / static_cast<float>(sampleRate));
     m.dlen = std::clamp(static_cast<int>(std::lround(0.0003 * sampleRate)), 1, Impl::kDelayMax - 1);
@@ -152,23 +188,7 @@ void OutputStage::beginBlock(int n)
         for (int g = 0; g < kSoundGroups; ++g) m.groupEq[static_cast<size_t>(g)].set(c.groups[static_cast<size_t>(g)].eq, m.sr, n);
         m.correction.set(c.correction, m.sr, n);
         m.tone.set(c.tone, m.sr, n);
-        // Hearing compensation: a bell an octave wide at each audiogram
-        // frequency, per ear.
-        EqCurve ears;
-        ears.on = c.hearing.on;
-        for (int i = 0; i < OutputConfig::kHearingBands; ++i) {
-            EqBand b;
-            b.type = EqBandType::Bell;
-            b.freq = OutputConfig::kHearingHz[i];
-            b.q = 1.41f;
-            b.channel = EqChannel::Left;
-            b.gainDb = std::clamp(c.hearing.left[i], -12.0f, 24.0f);
-            ears.add(b);
-            b.channel = EqChannel::Right;
-            b.gainDb = std::clamp(c.hearing.right[i], -12.0f, 24.0f);
-            ears.add(b);
-        }
-        m.hearing.set(ears, m.sr, n);
+        m.hearing.set(hearingCurve(c.hearing), m.sr, n);
         m.lookahead->setThreshold(c.limiter.ceilingDb);
         m.lookahead->setRelease(std::clamp(c.limiter.releaseMs, 1.0f, 2000.0f));
         m.ceiling = dbToLin(std::clamp(c.limiter.ceilingDb, -30.0f, 0.0f));
@@ -241,7 +261,7 @@ void OutputStage::process(float* x, int n)
 
     m.correction.process(x, n);
     m.tone.process(x, n);
-    m.hearing.process(x, n);
+    m.processHearing(x, n, c.hearing);
 
     // --- Stereo: swap, width (mono), balance ---
     {
@@ -321,8 +341,8 @@ void OutputStage::process(float* x, int n)
                     want = std::clamp(c.leveller.targetLufs - loud, -std::max(c.leveller.maxCutDb, 0.0f),
                                       std::max(c.leveller.maxBoostDb, 0.0f));
             }
-            // At most 3 dB/s up, 8 dB/s down.
-            const float secs = static_cast<float>(n) / static_cast<float>(m.sr);
+            // At most 3 dB/s up, 8 dB/s down, times the speed.
+            const float secs = static_cast<float>(n) / static_cast<float>(m.sr) * std::clamp(c.leveller.speed, 0.25f, 4.0f);
             const float from = m.levGainDb;
             const float to = std::clamp(want, from - 8.0f * secs, from + 3.0f * secs);
             const float g0 = dbToLin(from), g1 = dbToLin(to);
@@ -339,22 +359,20 @@ void OutputStage::process(float* x, int n)
     }
 
     // --- Night mode: compression about the mix's own running level ---
-    // The moment's level (~10 ms) against the mix's (~3 s, averaged in dB so
-    // one bang does not drag it up): what stands well above it comes down,
-    // what sits well below it comes up (never what is near silence), so it
-    // works the same on a quiet app as on a loud one.
+    // The moment's level (~10 ms) against the mix's (over the window,
+    // averaged in dB so one bang does not drag it up): what stands well above
+    // it comes down, what sits well below it comes up (never what is near
+    // silence), so it works the same on a quiet app as on a loud one.
     m.nightBlockGr = 0.0f;
     {
         const float mixT = c.night.on ? 1.0f : 0.0f;
         if (m.nightMix != 0.0f || mixT != 0.0f) {
-            const float a = std::clamp(c.night.amount, 0.0f, 1.0f);
-            const float above = 6.0f - 4.0f * a, ratio = 2.0f + 4.0f * a;
-            const float below = 8.0f - 4.0f * a, lift = 0.4f + 0.4f * a, maxLift = 6.0f + 9.0f * a;
-            const float knee = 6.0f;
+            const NightCurve nc = nightCurve(c.night);
             const float fs = static_cast<float>(m.sr);
             const float fast = 1.0f - std::exp(-1.0f / (0.010f * fs));
-            const float slow = 1.0f - std::exp(-1.0f / (3.0f * fs));
-            const float att = std::exp(-1.0f / (0.010f * fs)), rel = std::exp(-1.0f / (0.300f * fs));
+            const float slow = 1.0f - std::exp(-1.0f / (std::clamp(c.night.windowS, 0.5f, 20.0f) * fs));
+            const float att = std::exp(-1.0f / (std::clamp(c.night.attackMs, 1.0f, 200.0f) * 0.001f * fs));
+            const float rel = std::exp(-1.0f / (std::clamp(c.night.releaseMs, 20.0f, 3000.0f) * 0.001f * fs));
             // The reference takes the level's highest over the first 50 ms of
             // sound (the fast level still rising from silence), then averages.
             const int warmFrames = static_cast<int>(0.050f * fs);
@@ -375,21 +393,14 @@ void OutputStage::process(float* x, int n)
                     x[2 * i + 1] *= g0;
                     continue;
                 }
-                const float over = lvl - (m.nightRef + above);
-                float gr = 0.0f;
-                if (over > knee * 0.5f) gr = -over * (1.0f - 1.0f / ratio);
-                else if (over > -knee * 0.5f) {
-                    const float t = over + knee * 0.5f;
-                    gr = -(1.0f - 1.0f / ratio) * t * t / (2.0f * knee);
-                }
-                const float under = (m.nightRef - below) - lvl;
-                if (under > 0.0f && lvl > m.nightRef - 40.0f && lvl > -70.0f) gr = std::min(under * lift, maxLift);
+                const float gr = nightGainAt(nc, lvl, m.nightRef);
                 m.nightGrDb = gr < m.nightGrDb ? att * m.nightGrDb + (1.0f - att) * gr
                                                : rel * m.nightGrDb + (1.0f - rel) * gr;
                 const float g = dbToLin(m.nightMix * m.nightGrDb);
                 x[2 * i] *= g;
                 x[2 * i + 1] *= g;
                 worst = std::min(worst, m.nightMix * m.nightGrDb);
+                m.nightLevel = lvl;
             }
             m.nightBlockGr = worst;
             if (mixT == 0.0f && m.nightMix < 1e-4f) { m.nightMix = 0.0f; m.nightPrimed = false; }
@@ -408,6 +419,8 @@ void OutputStage::process(float* x, int n)
             if (std::fabs(m.outGain - target) < 1e-6f) m.outGain = target;
         }
     }
+
+    m.processTestTone(x, n);
 
     // --- Limiter ---
     m.limBlockMin = 1.0f;

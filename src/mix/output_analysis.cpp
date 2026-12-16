@@ -40,6 +40,8 @@ void designKWeighting(int sampleRate, BiquadFilter& shelf, BiquadFilter& hp)
 void OutputStage::Impl::initAnalysis()
 {
     designKWeighting(sr, meterShelf, meterHp);
+    designKWeighting(sr, meterInShelf, meterInHp);
+    meterInMs = 0.0f;
     winLen = std::max(64, sr / 20);
     winFrames = 0;
     meterMs = 0.0f;
@@ -74,6 +76,12 @@ void OutputStage::Impl::tapIn(const float* x, int n)
 {
     accumulate(x, n, accPeak[0], accSq[0]);
     writeRing(ring[0], ringPos[0], x, n, kRing);
+    const float coef = 1.0f - std::exp(-1.0f / (0.4f * static_cast<float>(sr)));
+    for (int i = 0; i < n; ++i) {
+        const float l = meterInHp.process(meterInShelf.process(x[2 * i], 0), 0);
+        const float r = meterInHp.process(meterInShelf.process(x[2 * i + 1], 1), 1);
+        meterInMs += coef * (l * l + r * r - meterInMs);
+    }
 }
 
 void OutputStage::Impl::tapOut(const float* x, int n)
@@ -94,6 +102,7 @@ void OutputStage::Impl::tapOut(const float* x, int n)
     std::fill(groupBlockPeak.begin(), groupBlockPeak.end(), 0.0f);
     accLim = std::min(accLim, limBlockMin);
     accNight = std::min(accNight, nightBlockGr);
+    accHearMix = std::min(accHearMix, hearBlockMix);
 
     winFrames += n;
     if (winFrames < winLen) return;
@@ -112,6 +121,13 @@ void OutputStage::Impl::tapOut(const float* x, int n)
     mLimiter.store(std::min(0.0f, out::linToDb(accLim)), std::memory_order_relaxed);
     mLeveller.store(levGainDb, std::memory_order_relaxed);
     mLoudness.store(std::max(-120.0f, -0.691f + 10.0f * std::log10(std::max(meterMs, 1e-14f))), std::memory_order_relaxed);
+    mLoudnessIn.store(std::max(-120.0f, -0.691f + 10.0f * std::log10(std::max(meterInMs, 1e-14f))), std::memory_order_relaxed);
+    const bool nightLive = nightMix > 0.0f && nightPrimed;
+    mNightLevel.store(nightLive ? std::max(-120.0f, nightLevel) : -120.0f, std::memory_order_relaxed);
+    mNightRef.store(nightLive ? std::max(-120.0f, nightRef) : -120.0f, std::memory_order_relaxed);
+    mNightGain.store(nightMix * nightGrDb, std::memory_order_relaxed);
+    mHearMix.store(accHearMix, std::memory_order_relaxed);
+    accHearMix = 1.0f;
     winFrames = 0;
     for (auto& p : accPeak) p[0] = p[1] = 0.0f;
     for (auto& s : accSq) s[0] = s[1] = 0.0f;
@@ -133,6 +149,11 @@ OutputMeters OutputStage::meters() const
     o.limiterReductionDb = m.mLimiter.load(std::memory_order_relaxed);
     o.levellerGainDb = m.mLeveller.load(std::memory_order_relaxed);
     o.loudnessLufs = m.mLoudness.load(std::memory_order_relaxed);
+    o.loudnessInLufs = m.mLoudnessIn.load(std::memory_order_relaxed);
+    o.nightLevelDb = m.mNightLevel.load(std::memory_order_relaxed);
+    o.nightRefDb = m.mNightRef.load(std::memory_order_relaxed);
+    o.nightGainDb = m.mNightGain.load(std::memory_order_relaxed);
+    o.hearingMix = m.mHearMix.load(std::memory_order_relaxed);
     for (int g = 0; g < kSoundGroups; ++g) o.groupPeak[g] = m.mGroup[g].load(std::memory_order_relaxed);
     o.groupsRouted = m.mRouted.load(std::memory_order_relaxed);
     return o;

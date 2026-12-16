@@ -102,6 +102,7 @@ bool Engine::init(const AudioDeviceConfig& config)
     // Initialize master gain smoother
     smoothMasterGain_.init(sampleRate_);
     smoothMasterGain_.snap(masterGain_.load(std::memory_order_relaxed));
+    output_.init(sampleRate_, MAX_SCRATCH_FRAMES, rcu_);
 
     // Start audio *after* all buffers and buses are ready — starting earlier
     // would let the audio callback race with init and corrupt the heap.
@@ -186,12 +187,12 @@ double Engine::outputLatencySeconds() const
 
 double Engine::limiterLookaheadSeconds() const
 {
-    return masterLimiter_.lookAheadSeconds();
+    return output_.lookaheadSeconds();
 }
 
 int Engine::limiterLookaheadFrames() const
 {
-    return masterLimiter_.lookAheadFrames();
+    return output_.lookaheadFrames();
 }
 
 void Engine::setOutputLatencyOffsetSeconds(double seconds)
@@ -249,19 +250,12 @@ PlayoutClockSnapshot Engine::playoutClockSnapshot() const
 
 LimiterStats Engine::limiterStats() const
 {
-    LimiterStats s;
-    s.totalFrames = masterLimiter_.totalFrames();
-    s.activeFrames = masterLimiter_.activeFrames();
-    const float minG = std::max(masterLimiter_.minGainObserved(), 1e-6f);
-    const float lastG = std::max(masterLimiter_.lastGainObserved(), 1e-6f);
-    s.peakReductionDb = 20.0f * std::log10(minG);
-    s.lastReductionDb = 20.0f * std::log10(lastG);
-    return s;
+    return output_.limiterStats();
 }
 
 void Engine::resetLimiterStats()
 {
-    masterLimiter_.resetStats();
+    output_.resetLimiterStats();
 }
 
 double Engine::inputLatencySeconds() const
@@ -329,6 +323,7 @@ bool Engine::initHeadless()
     // Initialize master gain smoother
     smoothMasterGain_.init(sampleRate_);
     smoothMasterGain_.snap(masterGain_.load(std::memory_order_relaxed));
+    output_.init(sampleRate_, MAX_SCRATCH_FRAMES, rcu_);
 
     initialized_ = true;
     log(LogLevel::Info, "broaudio: initialized headless %d Hz stereo (no audio device)", sampleRate_);
@@ -370,6 +365,7 @@ void Engine::renderInternal(int numFrames)
         int frames = std::min(numFrames, static_cast<int>(bus->buffer.size()) / 2);
         bus->clearBuffer(frames);
     }
+    output_.beginBlock(numFrames);
 
     generateSamples(numFrames, *currentBuses);
 
@@ -377,7 +373,7 @@ void Engine::renderInternal(int numFrames)
     mixPlaybacks(numFrames, *currentBuses);
 
     // Locate the master bus for the bus-graph mixdown below. The record tap
-    // happens after the master limiter (further down) so it captures voices
+    // happens after the output stage (further down) so it captures voices
     // routed through user-created buses, not just voices that bypassed the
     // bus tree.
     Bus* masterBus = nullptr;
@@ -388,40 +384,17 @@ void Engine::renderInternal(int numFrames)
     // Process child buses
     for (auto& bus : *currentBuses) {
         if (bus->id == MASTER_BUS_ID) continue;
-
         processBusEffects(*bus, numFrames);
-
-        // Solo gate: a silenced bus contributes neither to its parent nor to
-        // its aux send (its effect state above still ran, so un-soloing is
-        // click-free and tails stay warm).
-        bool audible = busAudibleUnderSolo(*currentBuses, *bus);
-
-        int parentId = bus->parentId.load(std::memory_order_relaxed);
-        for (auto& parent : *currentBuses) {
-            if (parent->id == parentId) {
-                if (audible) mixBusIntoParent(*bus, *parent, numFrames);
-                break;
-            }
-        }
-
-        int busSendId = bus->sendBusId.load(std::memory_order_relaxed);
-        float busSendAmt = bus->sendAmount.load(std::memory_order_relaxed);
-        if (audible && busSendId >= 0 && busSendAmt > 0.0f) {
-            for (auto& sendTarget : *currentBuses) {
-                if (sendTarget->id == busSendId) {
-                    mixBusSend(*bus, *sendTarget, busSendAmt, numFrames);
-                    break;
-                }
-            }
-        }
+        mixChildBus(*currentBuses, *bus, numFrames);
     }
 
-    // Process master bus effects
+    // The groups' sums into master, then master's own effects
     if (masterBus) {
+        output_.mixGroups(masterBus->buffer.data(), numFrames);
         processBusEffects(*masterBus, numFrames);
     }
 
-    // Apply master gain (smoothed) + limiter
+    // Apply master gain (smoothed), then the output stage
     if (masterBus) {
         smoothMasterGain_.set(masterGain_.load(std::memory_order_relaxed));
         for (int i = 0; i < numFrames; i++) {
@@ -429,7 +402,7 @@ void Engine::renderInternal(int numFrames)
             buffer[i * 2]     = masterBus->buffer[i * 2]     * mg;
             buffer[i * 2 + 1] = masterBus->buffer[i * 2 + 1] * mg;
         }
-        masterLimiter_.process(buffer, static_cast<size_t>(numFrames));
+        output_.process(buffer, numFrames);
     } else {
         std::memset(buffer, 0, numFrames * 2 * sizeof(float));
     }
@@ -533,6 +506,7 @@ void Engine::processOutputChunk(float* out, int numFrames)
         int frames = std::min(numFrames, static_cast<int>(bus->buffer.size()) / 2);
         bus->clearBuffer(frames);
     }
+    engine->output_.beginBlock(numFrames);
 
     // Generate voices into their target bus buffers
     engine->generateSamples(numFrames, *currentBuses);
@@ -581,41 +555,18 @@ void Engine::processOutputChunk(float* out, int numFrames)
     // Process child buses: apply effects, then mix into parent + send
     for (auto& bus : *currentBuses) {
         if (bus->id == MASTER_BUS_ID) continue;  // master processed last
-
         engine->processBusEffects(*bus, numFrames);
-
-        // Solo gate (see renderInternal): silenced buses skip the parent mix
-        // and aux send but keep their effect tails running.
-        bool audible = engine->busAudibleUnderSolo(*currentBuses, *bus);
-
-        // Find parent and mix into it
-        int parentId = bus->parentId.load(std::memory_order_relaxed);
-        for (auto& parent : *currentBuses) {
-            if (parent->id == parentId) {
-                if (audible) engine->mixBusIntoParent(*bus, *parent, numFrames);
-                break;
-            }
-        }
-
-        // Bus-to-bus aux send (post-effects, post-fader)
-        int busSendId = bus->sendBusId.load(std::memory_order_relaxed);
-        float busSendAmt = bus->sendAmount.load(std::memory_order_relaxed);
-        if (audible && busSendId >= 0 && busSendAmt > 0.0f) {
-            for (auto& sendTarget : *currentBuses) {
-                if (sendTarget->id == busSendId) {
-                    mixBusSend(*bus, *sendTarget, busSendAmt, numFrames);
-                    break;
-                }
-            }
-        }
+        engine->mixChildBus(*currentBuses, *bus, numFrames);
     }
 
-    // Process master bus effects
+    // The groups' sums into master, then master's own effects
     if (masterBus) {
+        engine->output_.mixGroups(masterBus->buffer.data(), numFrames);
         engine->processBusEffects(*masterBus, numFrames);
     }
 
-    // Copy master bus to output buffer, apply master gain (smoothed) + limiter
+    // Copy master bus to output buffer, apply master gain (smoothed), then
+    // the output stage
     if (masterBus) {
         engine->smoothMasterGain_.set(engine->masterGain_.load(std::memory_order_relaxed));
         for (int i = 0; i < numFrames; i++) {
@@ -623,7 +574,7 @@ void Engine::processOutputChunk(float* out, int numFrames)
             buffer[i * 2]     = masterBus->buffer[i * 2]     * mg;
             buffer[i * 2 + 1] = masterBus->buffer[i * 2 + 1] * mg;
         }
-        engine->masterLimiter_.process(buffer, static_cast<size_t>(numFrames));
+        engine->output_.process(buffer, numFrames);
     } else {
         std::memset(buffer, 0, numFloats * sizeof(float));
     }

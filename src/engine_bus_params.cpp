@@ -563,6 +563,26 @@ void Engine::setPlaybackBus(int instanceId, int busId)
         pb->busId.store(busId, std::memory_order_relaxed);
 }
 
+// --- Sound groups (mix/output_stage.h) ---
+
+void Engine::setBusGroup(int busId, SoundGroup group)
+{
+    if (auto* bus = findBus(busId))
+        bus->group.store(static_cast<uint8_t>(group), std::memory_order_relaxed);
+}
+
+void Engine::setVoiceGroup(int voiceId, SoundGroup group)
+{
+    if (auto* v = findVoice(voiceId))
+        v->group.store(static_cast<uint8_t>(group), std::memory_order_relaxed);
+}
+
+void Engine::setPlaybackGroup(int instanceId, SoundGroup group)
+{
+    if (auto* pb = findPlayback(instanceId))
+        pb->group.store(static_cast<uint8_t>(group), std::memory_order_relaxed);
+}
+
 void Engine::setVoiceSend(int voiceId, int sendBusId, float amount)
 {
     if (auto v = findVoice(voiceId)) {

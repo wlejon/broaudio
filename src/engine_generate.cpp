@@ -97,10 +97,12 @@ void Engine::generateSamples(int numFrames, const BusList& buses)
 
         int targetBusId = voice.busId.load(std::memory_order_relaxed);
         float* buf = nullptr;
-        for (auto& bus : buses) {
-            if (bus->id == targetBusId) { buf = bus->buffer.data(); break; }
+        if (targetBusId != MASTER_BUS_ID) {
+            for (auto& bus : buses) {
+                if (bus->id == targetBusId) { buf = bus->buffer.data(); break; }
+            }
         }
-        if (!buf) buf = masterBuf;
+        if (!buf && masterBuf) buf = masterTarget(voice.group.load(std::memory_order_relaxed), masterBuf);
         if (!buf) continue;
 
         int sendId = voice.sendBusId.load(std::memory_order_relaxed);

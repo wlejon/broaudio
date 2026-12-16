@@ -143,21 +143,22 @@ void Engine::setMasterGain(float gain)
     masterGain_.store(std::clamp(gain, 0.0f, 2.0f), std::memory_order_relaxed);
 }
 
+// The limiter is the output stage's: each of these edits its config.
 void Engine::setLimiterEnabled(bool enabled)
 {
-    masterLimiter_.setEnabled(enabled);
+    output_.edit([&](OutputConfig& c) { c.limiter.on = enabled; });
 }
 
 void Engine::setLimiterThreshold(float thresholdDb)
 {
     if (!std::isfinite(thresholdDb)) return;
-    masterLimiter_.setThreshold(thresholdDb);
+    output_.edit([&](OutputConfig& c) { c.limiter.ceilingDb = std::clamp(thresholdDb, -30.0f, 0.0f); });
 }
 
 void Engine::setLimiterRelease(float releaseMs)
 {
     if (!std::isfinite(releaseMs)) return;
-    masterLimiter_.setRelease(releaseMs);
+    output_.edit([&](OutputConfig& c) { c.limiter.releaseMs = std::clamp(releaseMs, 1.0f, 2000.0f); });
 }
 
 void Engine::setAttackTime(int id, float seconds)

@@ -133,6 +133,9 @@ add_library(broaudio STATIC
     src/dsp/partitioned_convolver.cpp
     src/dsp/resampler.cpp
     src/dsp/reverb.cpp
+    src/mix/output_analysis.cpp
+    src/mix/output_eq.cpp
+    src/mix/output_stage.cpp
     src/spatial/air_absorption.cpp
     src/spatial/spatial_chain.cpp
     src/spatial/voice_jit.cpp

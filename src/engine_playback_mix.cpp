@@ -131,10 +131,12 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
 
         const int targetBusId = pb.busId.load(std::memory_order_relaxed);
         float* targetBuf = nullptr;
-        for (auto& bus : buses) {
-            if (bus->id == targetBusId) { targetBuf = bus->buffer.data(); break; }
+        if (targetBusId != MASTER_BUS_ID) {
+            for (auto& bus : buses) {
+                if (bus->id == targetBusId) { targetBuf = bus->buffer.data(); break; }
+            }
         }
-        if (!targetBuf) targetBuf = masterBuf;
+        if (!targetBuf && masterBuf) targetBuf = masterTarget(pb.group.load(std::memory_order_relaxed), masterBuf);
         if (!targetBuf) continue;
 
         // Lock-free spatial-chain reset when a pooled playback slot changes owner:

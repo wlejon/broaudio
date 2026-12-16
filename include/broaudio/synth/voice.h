@@ -27,6 +27,8 @@ struct Voice {
     std::atomic<float> pan{0.0f};
     std::atomic<float> pitchBend{0.0f};  // semitones offset (applied to frequency)
     std::atomic<int> busId{0};           // target mix bus (0 = master)
+    // Its SoundGroup (mix/output_stage.h) when it goes straight to master.
+    std::atomic<uint8_t> group{1};
     std::atomic<int> sendBusId{-1};      // aux send target (-1 = none)
     std::atomic<float> sendAmount{0.0f}; // aux send level (0-1)
     std::atomic<float> attackRate{0.0f};

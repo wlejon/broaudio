@@ -260,7 +260,39 @@ void Engine::advanceBusGain(Bus& bus, int numFrames)
     for (int i = 0; i < n; i++) g[i] = bus.gainState.next();
 }
 
+void Engine::mixChildBus(const BusList& buses, Bus& bus, int numFrames)
+{
+    // Solo gate: a silenced bus contributes neither to its parent nor to
+    // its aux send (its effect state still ran, so un-soloing is click-free
+    // and tails stay warm).
+    const bool audible = busAudibleUnderSolo(buses, bus);
+    const int parentId = bus.parentId.load(std::memory_order_relaxed);
+    if (audible) {
+        if (parentId == MASTER_BUS_ID && output_.routing()) {
+            mixBusInto(bus, output_.groupBuffer(bus.group.load(std::memory_order_relaxed)), numFrames);
+        } else {
+            for (auto& parent : buses) {
+                if (parent->id == parentId) { mixBusIntoParent(bus, *parent, numFrames); break; }
+            }
+        }
+    }
+
+    // Bus-to-bus aux send (post-effects, post-fader)
+    const int sendId = bus.sendBusId.load(std::memory_order_relaxed);
+    const float sendAmt = bus.sendAmount.load(std::memory_order_relaxed);
+    if (audible && sendId >= 0 && sendAmt > 0.0f) {
+        for (auto& target : buses) {
+            if (target->id == sendId) { mixBusSend(bus, *target, sendAmt, numFrames); break; }
+        }
+    }
+}
+
 void Engine::mixBusIntoParent(Bus& child, Bus& parent, int numFrames)
+{
+    mixBusInto(child, parent.buffer.data(), numFrames);
+}
+
+void Engine::mixBusInto(Bus& child, float* dst, int numFrames)
 {
     if (child.muted.load(std::memory_order_relaxed)) return;
 
@@ -268,7 +300,6 @@ void Engine::mixBusIntoParent(Bus& child, Bus& parent, int numFrames)
 
     const float* src = child.buffer.data();
     const float* gains = child.gainBlock.data();
-    float* dst = parent.buffer.data();
 
     for (int i = 0; i < numFrames; i++) {
         float g = gains[i];

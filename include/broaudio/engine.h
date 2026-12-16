@@ -1,6 +1,7 @@
 #pragma once
 
 #include "broaudio/engine_types.h"
+#include "broaudio/mix/output_stage.h"
 
 namespace broaudio {
 
@@ -287,13 +288,20 @@ public:
     void setMasterPaused(bool paused) { masterPaused_.store(paused, std::memory_order_relaxed); }
     bool masterPaused() const { return masterPaused_.load(std::memory_order_relaxed); }
 
-    // --- Master limiter ---
-
+    // --- Master limiter (the app's part of OutputConfig::limiter) ---
     void setLimiterEnabled(bool enabled);
     void setLimiterThreshold(float thresholdDb);
     void setLimiterRelease(float releaseMs);
     LimiterStats limiterStats() const;
     void resetLimiterStats();
+
+    // --- Output stage: the listener's part of the output (mix/output_stage.h) ---
+    OutputStage& output() { return output_; }
+    const OutputStage& output() const { return output_; }
+    // Groups: a bus's counts where it feeds master, a sound's going straight there.
+    void setBusGroup(int busId, SoundGroup group);
+    void setVoiceGroup(int voiceId, SoundGroup group);
+    void setPlaybackGroup(int instanceId, SoundGroup group);
 
     // --- Filters (master bus shortcuts) ---
 
@@ -776,6 +784,13 @@ private:
     // block, before the parent mix and the aux send read it).
     void advanceBusGain(Bus& bus, int numFrames);
     void mixBusIntoParent(Bus& child, Bus& parent, int numFrames);
+    void mixBusInto(Bus& child, float* dst, int numFrames);
+    // A child bus into its parent (or its group's sum), then its aux send.
+    void mixChildBus(const BusList& buses, Bus& bus, int numFrames);
+    // Where sound bound for master goes: its group's sum while routed.
+    float* masterTarget(int group, float* masterBuf) {
+        return output_.routing() ? output_.groupBuffer(group) : masterBuf;
+    }
     void mixBusSend(Bus& bus, Bus& target, float amount, int numFrames);
 
     // Clip playback mixing (engine_playback_mix.cpp): for each playback the
@@ -946,7 +961,7 @@ private:
     std::atomic<float> masterGain_{0.5f};
     std::atomic<bool> masterPaused_{false};
     Smoother smoothMasterGain_;
-    Limiter masterLimiter_{44100, 2};
+    OutputStage output_;
     std::atomic<bool> micMuted_{true};
     std::atomic<float> micMonitorGain_{0.5f};
     std::atomic<int> micBusId_{-1};  // -1 = direct-to-output (legacy), >= 0 = route through bus

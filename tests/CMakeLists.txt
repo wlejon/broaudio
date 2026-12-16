@@ -46,6 +46,7 @@ set(BROAUDIO_TESTS
     test_clip_playback
     test_engine_spatial
     test_engine_routing
+    test_output_stage
     test_engine_presets
     test_engine_offline
     test_mic_tap

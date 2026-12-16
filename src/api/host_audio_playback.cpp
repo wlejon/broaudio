@@ -209,6 +209,23 @@ void registerAudioContextPlayback(ObjectBuilder& b) {
         return ev::undefined();
     });
 
+    // set{Playback,Voice,Bus}Group(id, group): the listener's sound group
+    // (music, effects, voice, ambience, interface) a sound belongs to, for
+    // its volume and equalizer in the output stage (mix/output_stage.h).
+    static constexpr auto groupSetter = [](void (Engine::*set)(int, SoundGroup)) {
+        return [set](Value, std::span<const Value> a) -> Value {
+            if (a.size() < 2) return ev::throwTypeError("a sound group needs an id and a group name");
+            SoundGroup g;
+            if (!parseSoundGroup(ev::toUtf8(a[1]), g))
+                return ev::throwTypeError("sound group must be 'music', 'effects', 'voice', 'ambience' or 'interface'");
+            if (auto* e = getAudioEngine()) (e->*set)(i32At(a, 0), g);
+            return ev::undefined();
+        };
+    };
+    b.def("setPlaybackGroup", 2, groupSetter(&Engine::setPlaybackGroup));
+    b.def("setVoiceGroup", 2, groupSetter(&Engine::setVoiceGroup));
+    b.def("setBusGroup", 2, groupSetter(&Engine::setBusGroup));
+
     // setPlaybackSend(playbackId, sendBusId, amount, rampSeconds?): aux send
     // from a playback instance, the counterpart of setVoiceSend / setBusSend.
     // The amount ramps linearly when rampSeconds > 0, de-zippered otherwise.

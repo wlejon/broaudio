@@ -219,6 +219,15 @@ TEST(night_law_follows_its_amounts) {
     ASSERT_GT(OutputStage::nightGainDb(n, -50.0f, -30.0f), 5.0f);     // 20 dB under: up
     ASSERT_NEAR(OutputStage::nightGainDb(n, -30.0f, -30.0f), 0.0f, 0.1f);   // at the reference: the knee's edge
     ASSERT_NEAR(OutputStage::nightGainDb(n, -80.0f, -30.0f), 0.0f, 1e-4f);   // near silence stays
+    // No step anywhere: 0.1 dB of level never moves the gain by more than
+    // 0.5 dB (the old cut-off at 40 dB under jumped 15).
+    float prev = OutputStage::nightGainDb(n, -100.0f, -30.0f), worst = 0.0f;
+    for (float lv = -99.9f; lv <= 0.0f; lv += 0.1f) {
+        const float g = OutputStage::nightGainDb(n, lv, -30.0f);
+        worst = std::max(worst, std::fabs(g - prev));
+        prev = g;
+    }
+    ASSERT_LT(worst, 0.5f);
     PASS();
 }
 

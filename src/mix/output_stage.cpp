@@ -25,7 +25,7 @@ bool curveFlat(const EqCurve& c) { return !c.shapes(); }
 // Night mode's static law, from its compress and lift amounts. Loud: above
 // the reference by `above` dB it compresses at `ratio` through a 6 dB knee.
 // Quiet: `below` dB under it, each further dB comes up by `lift` dB, to
-// `maxLift`, down to 40 dB under the reference (never near silence).
+// `maxLift`, fading out toward 50 dB under the reference (never near silence).
 struct NightCurve {
     float above, ratio, below, lift, maxLift;
 };
@@ -47,8 +47,13 @@ float nightGainAt(const NightCurve& nc, float lvl, float ref)
         const float t = over + knee * 0.5f;
         gr = -k * t * t / (2.0f * knee);
     }
+    // The lift fades out over the last 10 dB before 50 dB under the mix and
+    // before -75 dBFS, so near silence stays and the law has no step.
     const float under = (ref - nc.below) - lvl;
-    if (under > 0.0f && lvl > ref - 40.0f && lvl > -70.0f) gr = std::min(under * nc.lift, nc.maxLift);
+    if (under > 0.0f) {
+        const float fade = std::clamp((lvl - (ref - 50.0f)) / 10.0f, 0.0f, 1.0f) * std::clamp((lvl + 75.0f) / 10.0f, 0.0f, 1.0f);
+        if (fade > 0.0f) gr = std::min(under * nc.lift, nc.maxLift) * fade;
+    }
     return gr;
 }
 

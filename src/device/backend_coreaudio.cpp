@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -146,6 +147,7 @@ public:
                 CFRelease(name);
             }
         }
+        setDeviceBufferFrames();
         int bufFrames = cfg_.periodFrames;
         double lat = queryOutputDeviceLatency(deviceId_, cfg_.sampleRate, &bufFrames);
         Float64 unitLat = 0.0;
@@ -197,6 +199,31 @@ public:
     }
 
 private:
+    // The device's I/O buffer as the period asked for (at the device's
+    // rate, within the range it allows). The HAL runs a device at the least
+    // any of its clients asks for; left alone it is 512 frames (11.6 ms at
+    // 44.1 kHz) whatever the period.
+    void setDeviceBufferFrames() {
+        if (deviceId_ == kAudioObjectUnknown || cfg_.periodFrames <= 0) return;
+        AudioObjectPropertyAddress addr{kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal,
+                                        kAudioObjectPropertyElementMain};
+        Float64 rate = 0.0;
+        UInt32 sz = sizeof(rate);
+        if (AudioObjectGetPropertyData(deviceId_, &addr, 0, nullptr, &sz, &rate) != noErr || rate <= 0.0)
+            rate = cfg_.sampleRate;
+        AudioValueRange range{0.0, 0.0};
+        addr.mSelector = kAudioDevicePropertyBufferFrameSizeRange;
+        sz = sizeof(range);
+        const bool ranged = AudioObjectGetPropertyData(deviceId_, &addr, 0, nullptr, &sz, &range) == noErr;
+        double want = cfg_.periodFrames * rate / cfg_.sampleRate;
+        if (ranged) want = std::clamp(want, range.mMinimum, range.mMaximum);
+        UInt32 frames = static_cast<UInt32>(std::lround(want));
+        addr.mSelector = kAudioDevicePropertyBufferFrameSize;
+        addr.mScope = kAudioDevicePropertyScopeOutput;
+        if (AudioObjectSetPropertyData(deviceId_, &addr, 0, nullptr, sizeof(frames), &frames) != noErr)
+            log(LogLevel::Warn, "broaudio: coreaudio could not set the device buffer to %u frames", frames);
+    }
+
     static OSStatus renderCallback(void* inRefCon, AudioUnitRenderActionFlags*,
                                    const AudioTimeStamp*, UInt32, UInt32 inNumberFrames,
                                    AudioBufferList* ioData) {

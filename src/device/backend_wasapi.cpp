@@ -6,6 +6,7 @@
 #include "broaudio/device.h"
 #include "broaudio/log.h"
 #include "backends.h"
+#include "stream_resampler.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,7 +25,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -106,8 +109,8 @@ public:
         }
 
         hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client_));
-        dev->Release();
         if (FAILED(hr) || !client_) {
+            dev->Release();
             if (error) *error = "IAudioClient activation failed";
             return false;
         }
@@ -126,18 +129,76 @@ public:
 
         REFERENCE_TIME defPeriod = 0, minPeriod = 0;
         client_->GetDevicePeriod(&defPeriod, &minPeriod);
-        const REFERENCE_TIME reqDur = std::max<REFERENCE_TIME>(
-            defPeriod,
-            static_cast<REFERENCE_TIME>(static_cast<double>(std::max(cfg_.periodFrames, 16)) * 1e7 / cfg_.sampleRate));
-        const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, reqDur, 0,
-                                 reinterpret_cast<const WAVEFORMATEX*>(&fmt), nullptr);
-        if (FAILED(hr)) {
-            if (error) *error = "IAudioClient::Initialize failed";
-            releaseCom();
-            return false;
+        // The engine's own small periods where the device and the format
+        // allow them (IAudioClient3): the least whole number of its
+        // fundamental periods at or over the period asked for. Else the
+        // classic shared stream, whose buffer Windows sizes from its default
+        // period (10 ms, about 22 ms of buffer).
+        // Low-latency streams take the engine's own rate, not one Windows
+        // converts from: the callback's rate is converted here (converter_)
+        // where the two differ (44.1 kHz into a 48 kHz mix).
+        UINT32 lowPeriod = 0;
+        devRate_ = cfg_.sampleRate;
+        if (cfg_.direction == AudioDirection::Playback) {
+            DWORD mixRate = 0;
+            WAVEFORMATEX* mix = nullptr;
+            if (SUCCEEDED(client_->GetMixFormat(&mix)) && mix) {
+                mixRate = mix->nSamplesPerSec;
+                CoTaskMemFree(mix);
+            }
+            WAVEFORMATEXTENSIBLE low = fmt;
+            if (mixRate) {
+                low.Format.nSamplesPerSec = mixRate;
+                low.Format.nAvgBytesPerSec = mixRate * low.Format.nBlockAlign;
+            }
+            IAudioClient3* c3 = nullptr;
+            if (mixRate && SUCCEEDED(client_->QueryInterface(__uuidof(IAudioClient3), reinterpret_cast<void**>(&c3))) && c3) {
+                UINT32 def = 0, fund = 0, least = 0, most = 0;
+                if (SUCCEEDED(c3->GetSharedModeEnginePeriod(reinterpret_cast<const WAVEFORMATEX*>(&low),
+                                                            &def, &fund, &least, &most)) && fund > 0) {
+                    const double want = std::max(cfg_.periodFrames, 16) * static_cast<double>(mixRate) / cfg_.sampleRate;
+                    UINT32 p = std::max(least, static_cast<UINT32>(std::ceil(want / fund)) * fund);
+                    p = std::min(p, most);
+                    const bool convert = static_cast<int>(mixRate) != cfg_.sampleRate;
+                    if (convert) converter_ = StreamResampler::create(cfg_.channels, cfg_.sampleRate, static_cast<int>(mixRate));
+                    if (p < def && (!convert || converter_) &&
+                        SUCCEEDED(c3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, p,
+                                                                  reinterpret_cast<const WAVEFORMATEX*>(&low), nullptr))) {
+                        lowPeriod = p;
+                        devRate_ = static_cast<int>(mixRate);
+                        scratch_.assign(static_cast<size_t>(kChunk * cfg_.channels), 0.0f);
+                    } else {
+                        converter_.reset();
+                    }
+                }
+                c3->Release();
+            }
         }
+        if (!lowPeriod) {
+            // (A client whose low-latency start failed is done with: a fresh one.)
+            client_->Release();
+            client_ = nullptr;
+            hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client_));
+            if (FAILED(hr) || !client_) {
+                dev->Release();
+                if (error) *error = "IAudioClient activation failed";
+                return false;
+            }
+            const REFERENCE_TIME reqDur = std::max<REFERENCE_TIME>(
+                defPeriod,
+                static_cast<REFERENCE_TIME>(static_cast<double>(std::max(cfg_.periodFrames, 16)) * 1e7 / cfg_.sampleRate));
+            const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, reqDur, 0,
+                                     reinterpret_cast<const WAVEFORMATEX*>(&fmt), nullptr);
+            if (FAILED(hr)) {
+                dev->Release();
+                if (error) *error = "IAudioClient::Initialize failed";
+                releaseCom();
+                return false;
+            }
+        }
+        dev->Release();
 
         event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!event_ || FAILED(client_->SetEventHandle(event_))) {
@@ -153,7 +214,9 @@ public:
             return false;
         }
         bufferFrames_ = bufFrames;
-        periodFrames_ = static_cast<int>(std::max<double>(16.0, static_cast<double>(defPeriod) * cfg_.sampleRate * 1e-7 + 0.5));
+        // (In the callback's frames.)
+        periodFrames_ = lowPeriod ? static_cast<int>(lowPeriod * static_cast<double>(cfg_.sampleRate) / devRate_ + 0.5)
+                                  : static_cast<int>(std::max<double>(16.0, static_cast<double>(defPeriod) * cfg_.sampleRate * 1e-7 + 0.5));
 
         REFERENCE_TIME streamLat = 0;
         if (SUCCEEDED(client_->GetStreamLatency(&streamLat)) && streamLat > 0) {
@@ -177,13 +240,14 @@ public:
         }
 
         latencySeconds_.store(
-            streamLatencySec_ + static_cast<double>(bufferFrames_) / static_cast<double>(cfg_.sampleRate),
+            streamLatencySec_ + static_cast<double>(bufferFrames_) / static_cast<double>(devRate_),
             std::memory_order_relaxed);
         // (Where an output's delay comes from: this stream's buffer, and what
         // the Windows audio engine and the endpoint add, as Windows says.)
-        log(LogLevel::Info, "broaudio: wasapi buffer %u frames (%.1f ms), period %.1f ms (min %.1f), stream latency %.1f ms",
-            bufFrames, 1000.0 * bufFrames / cfg_.sampleRate, defPeriod * 1e-4, minPeriod * 1e-4,
-            1000.0 * streamLatencySec_);
+        log(LogLevel::Info, "broaudio: wasapi %s at %d Hz%s, buffer %u frames (%.1f ms), period %.1f ms (device default %.1f, min %.1f), stream latency %.1f ms",
+            lowPeriod ? "low-latency shared" : "shared", devRate_, converter_ ? " (converted)" : "",
+            bufFrames, 1000.0 * bufFrames / devRate_, 1000.0 * periodFrames_ / cfg_.sampleRate,
+            defPeriod * 1e-4, minPeriod * 1e-4, 1000.0 * streamLatencySec_);
         return true;
     }
 
@@ -257,10 +321,24 @@ private:
                 if (avail > 0) {
                     BYTE* data = nullptr;
                     if (SUCCEEDED(render_->GetBuffer(avail, &data)) && data) {
-                        fn_(user_, reinterpret_cast<float*>(data), static_cast<int>(avail));
+                        if (converter_) {
+                            // The callback's frames, converted, until the device's are there.
+                            while (converter_->available() < static_cast<int>(avail)) {
+                                const int need = static_cast<int>(avail) - converter_->available();
+                                const int n = std::clamp(static_cast<int>(std::ceil(need * static_cast<double>(cfg_.sampleRate) / devRate_)) + 1,
+                                                         16, kChunk);
+                                fn_(user_, scratch_.data(), n);
+                                converter_->put(scratch_.data(), n);
+                                frames_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+                            }
+                            converter_->get(reinterpret_cast<float*>(data), static_cast<int>(avail));
+                        } else {
+                            fn_(user_, reinterpret_cast<float*>(data), static_cast<int>(avail));
+                            frames_.fetch_add(avail, std::memory_order_relaxed);
+                        }
                         render_->ReleaseBuffer(avail, 0);
                         callbacks_.fetch_add(1, std::memory_order_relaxed);
-                        frames_.fetch_add(avail, std::memory_order_relaxed);
+                        written_ += avail;
                         // Measure true queued + endpoint latency after writing this chunk.
                         // In WASAPI shared mode IAudioClock::GetPosition reports actual
                         // endpoint playout position, so (writtenSec - playedSec) already
@@ -268,14 +346,13 @@ private:
                         // adding streamLatencySec_ a second time.
                         UINT32 postPad = padding + avail;
                         if (SUCCEEDED(client_->GetCurrentPadding(&postPad))) {
-                            const double padSec = static_cast<double>(postPad) / cfg_.sampleRate;
+                            const double padSec = static_cast<double>(postPad) / devRate_;
                             double lat = streamLatencySec_ + padSec;
                             if (clock_ && clockFreq_ > 0) {
                                 UINT64 pos = 0, qpc = 0;
                                 if (SUCCEEDED(clock_->GetPosition(&pos, &qpc)) && pos > 0) {
                                     const double playedSec = static_cast<double>(pos) / static_cast<double>(clockFreq_);
-                                    const double writtenSec = static_cast<double>(frames_.load(std::memory_order_relaxed))
-                                                              / static_cast<double>(cfg_.sampleRate);
+                                    const double writtenSec = static_cast<double>(written_) / static_cast<double>(devRate_);
                                     const double clockDiff = writtenSec - playedSec;
                                     if (clockDiff > 0.0 && clockDiff < 2.0) {
                                         lat = std::max(padSec, clockDiff);
@@ -325,6 +402,11 @@ private:
     HANDLE event_ = nullptr;
     UINT32 bufferFrames_ = 0;
     int periodFrames_ = 0;
+    int devRate_ = 0;                 // the stream's rate at the device (the callback's, but low-latency into another mix rate)
+    uint64_t written_ = 0;            // frames written to the device, at devRate_
+    static constexpr int kChunk = 2048;
+    std::unique_ptr<StreamResampler> converter_;   // the callback's rate to devRate_, where they differ
+    std::vector<float> scratch_;      // the callback's frames before conversion
     double streamLatencySec_ = 0.0;
     std::string deviceName_;
     std::thread thread_;

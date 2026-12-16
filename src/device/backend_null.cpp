@@ -24,7 +24,9 @@ public:
     NullStream(const AudioStreamConfig& cfg, AudioProcessFn fn, void* user)
         : cfg_(cfg), fn_(fn), user_(user),
           period_(std::clamp(cfg.periodFrames, 16, 8192)),
-          buf_(static_cast<size_t>(period_) * static_cast<size_t>(cfg.channels), 0.0f) {}
+          buf_(static_cast<size_t>(period_) * static_cast<size_t>(cfg.channels), 0.0f) {
+        refreshLatency();
+    }
     ~NullStream() override { stop(); }
 
     bool start() override
@@ -47,16 +49,14 @@ public:
         i.sampleRate = cfg_.sampleRate;
         i.channels = cfg_.channels;
         i.periodFrames = period_;
-        double lat = static_cast<double>(period_) / cfg_.sampleRate;
-        if (cfg_.simulatedLatencySeconds > 0.0) {
-            lat = cfg_.simulatedLatencySeconds;
-        } else if (const char* env = std::getenv("BROAUDIO_NULL_LATENCY_MS")) {
-            const double ms = std::atof(env);
-            if (ms > 0.0) lat = ms * 1e-3;
-        }
-        i.latencySeconds = lat;
+        i.latencySeconds = refreshLatency();
         i.deviceName = "null";
         return i;
+    }
+
+    double latencySeconds() const noexcept override
+    {
+        return latencySeconds_.load(std::memory_order_relaxed);
     }
 
     AudioStreamStats stats() const override
@@ -68,6 +68,19 @@ public:
     }
 
 private:
+    double refreshLatency() const
+    {
+        double lat = static_cast<double>(period_) / cfg_.sampleRate;
+        if (cfg_.simulatedLatencySeconds > 0.0) {
+            lat = cfg_.simulatedLatencySeconds;
+        } else if (const char* env = std::getenv("BROAUDIO_NULL_LATENCY_MS")) {
+            const double ms = std::atof(env);
+            if (ms > 0.0) lat = ms * 1e-3;
+        }
+        latencySeconds_.store(lat, std::memory_order_relaxed);
+        return lat;
+    }
+
     void run()
     {
         const auto period = std::chrono::nanoseconds(
@@ -97,6 +110,7 @@ private:
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> callbacks_{0};
+    mutable std::atomic<double> latencySeconds_{0.0};
 };
 
 class NullBackend final : public AudioBackend {

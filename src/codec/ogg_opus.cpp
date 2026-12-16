@@ -214,6 +214,8 @@ bool findPage(ByteSource& src, uint64_t from, uint64_t limit, uint32_t serial,
 
 constexpr int kMaxPacketFrames = 5760;   // 120 ms at 48 kHz, Opus's longest
 constexpr int64_t kPreRoll = 3840;       // 80 ms (RFC 7845 section 4.6)
+constexpr size_t kMaxOpusPacketBytes = 1u * 1024u * 1024u;
+constexpr int kMaxHeaderPages = 1024;
 // Below this many bytes a seek stops bisecting and walks pages forward: a
 // few typical pages (a page is ~1 s of audio from most muxers, 4-8 KB).
 constexpr uint64_t kLinearSpan = 16384;
@@ -290,9 +292,15 @@ struct OggOpusDecoder::Impl {
             }
             while (seg < page.nseg) {
                 const uint8_t l = page.lacing[seg++];
-                if (!skipContinuation)
-                    partial.insert(partial.end(), page.body.begin() + bodyOff,
-                                   page.body.begin() + bodyOff + l);
+                if (!skipContinuation) {
+                    if (partial.size() + l > kMaxOpusPacketBytes) {
+                        partial.clear();
+                        skipContinuation = true;
+                    } else {
+                        partial.insert(partial.end(), page.body.begin() + bodyOff,
+                                       page.body.begin() + bodyOff + l);
+                    }
+                }
                 bodyOff += l;
                 if (l == 255) continue;
                 const bool drop = skipContinuation || dropCompleted;
@@ -395,11 +403,13 @@ struct OggOpusDecoder::Impl {
         // page right after the page that completes it.
         Page pg;
         pos = head.end();
-        for (;;) {
+        bool foundTags = false;
+        for (int hdrPages = 0; hdrPages < kMaxHeaderPages; ++hdrPages) {
             if (!nextOwnPage(pg)) return fail("corrupt Ogg Opus file (no OpusTags)");
             pos = pg.end();
-            if (pg.endsPacket()) break;
+            if (pg.endsPacket()) { foundTags = true; break; }
         }
+        if (!foundTags) return fail("corrupt Ogg Opus file (unterminated OpusTags)");
         dataStart = pos;
 
         // Start granule: the first audio page's granule minus the length of
@@ -425,18 +435,21 @@ struct OggOpusDecoder::Impl {
         // End granule: the last page of ours that completes a packet. Scan
         // back from the end of the file in growing windows.
         const uint64_t size = src->size();
+        const uint64_t span = size > dataStart ? size - dataStart : 0;
         int64_t last = -1;
-        for (uint64_t window = 65536; ; window *= 4) {
-            const uint64_t from = size > dataStart + window ? size - window : dataStart;
+        for (uint64_t window = 65536; ; ) {
+            const uint64_t from = window < span ? size - window : dataStart;
             uint64_t p = from;
             while (findPage(*src, p, size, serial, true, pg)) {
                 last = pg.granule;
                 p = pg.end();
             }
             if (last != -1 || from == dataStart) break;
+            if (window > span / 4) window = span;
+            else window *= 4;
         }
-        if (last != -1) endGranule = last;
-        if (endGranule <= base()) return fail("Ogg Opus file has no audio");
+        if (last < 0 || last <= base()) return fail("Ogg Opus file has no audio");
+        endGranule = last;
 
         pcm.assign(static_cast<size_t>(kMaxPacketFrames) * channels, 0.0f);
         resetReader(dataStart, startGranule);

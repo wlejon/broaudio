@@ -18,21 +18,23 @@ namespace broaudio {
 // Audio Clips — RCU for clip and playback lists
 // ---------------------------------------------------------------------------
 
-AudioClip* Engine::findClip(int clipId) const
+std::shared_ptr<AudioClip> Engine::findClip(int clipId) const
 {
+    RcuDomain::ReadScope rcuScope(rcu_);
     auto currentClips = clips_.load();
     for (auto& c : *currentClips) {
-        if (c->id == clipId) return c.get();
+        if (c->id == clipId) return c;
     }
     return nullptr;
 }
 
-ClipPlayback* Engine::findPlayback(int instanceId) const
+std::shared_ptr<ClipPlayback> Engine::findPlayback(int instanceId) const
 {
+    RcuDomain::ReadScope rcuScope(rcu_);
     auto currentPlaybacks = playbacks_.load();
     for (auto& pb : *currentPlaybacks) {
         if (pb->id == instanceId && pb->active.load(std::memory_order_relaxed))
-            return pb.get();
+            return pb;
     }
     return nullptr;
 }
@@ -81,20 +83,20 @@ void Engine::deleteClip(int clipId)
 
 int Engine::getClipSampleCount(int clipId) const
 {
-    if (auto* c = findClip(clipId)) return c->numFrames();
+    if (auto c = findClip(clipId)) return c->numFrames();
     return 0;
 }
 
 int Engine::getClipChannels(int clipId) const
 {
-    if (auto* c = findClip(clipId)) return c->channels;
+    if (auto c = findClip(clipId)) return c->channels;
     return 0;
 }
 
 std::vector<float> Engine::getClipWaveform(int clipId, int numBins) const
 {
     std::vector<float> outMinMax(numBins * 2, 0.0f);
-    auto* clip = findClip(clipId);
+    auto clip = findClip(clipId);
     if (!clip || clip->samples.empty() || numBins <= 0) {
         return outMinMax;
     }
@@ -185,7 +187,7 @@ int Engine::playClipAt(int clipId, double when, float gain, bool loop)
 int Engine::playClip(int clipId, const ClipPlayOptions& opts)
 {
     std::lock_guard<std::mutex> lock(mediaWriteMutex_);
-    AudioClip* clip = findClip(clipId);
+    auto clip = findClip(clipId);
     if (!clip || clip->streaming) return -1;
 
     uint64_t startSample = 0;
@@ -223,7 +225,7 @@ int Engine::playClip(int clipId, const ClipPlayOptions& opts)
 
 void Engine::setPlaybackLoopPoints(int instanceId, int loopStartFrame, int loopEndFrame)
 {
-    if (auto* pb = findPlayback(instanceId)) {
+    if (auto pb = findPlayback(instanceId)) {
         pb->loopStart.store(loopStartFrame, std::memory_order_relaxed);
         pb->loopEnd.store(loopEndFrame, std::memory_order_relaxed);
     }
@@ -231,13 +233,14 @@ void Engine::setPlaybackLoopPoints(int instanceId, int loopStartFrame, int loopE
 
 Engine::PlaybackState Engine::getPlaybackState(int instanceId) const
 {
+    RcuDomain::ReadScope rcuScope(rcu_);
     auto current = playbacks_.load();
     for (auto& pb : *current) {
         if (pb->id != instanceId) continue;
         if (!pb->active.load(std::memory_order_relaxed)) return PlaybackState::Finished;
         if (!pb->playing.load(std::memory_order_relaxed)) {
             // A disk stream buffering its start is playing, not paused.
-            AudioClip* clip = pb->clipId > 0 ? findClip(pb->clipId) : nullptr;
+            auto clip = pb->clipId > 0 ? findClip(pb->clipId) : nullptr;
             if (!(clip && clip->streaming && clip->streamStartPending.load(std::memory_order_acquire)))
                 return PlaybackState::Paused;
             return PlaybackState::Playing;
@@ -246,7 +249,7 @@ Engine::PlaybackState Engine::getPlaybackState(int instanceId) const
         // drained has nothing left to play: it stays open (closeStream) but
         // is finished, like a one-shot parked at its end.
         if (pb->clipId > 0) {
-            if (AudioClip* clip = findClip(pb->clipId); clip && clip->streaming &&
+            if (auto clip = findClip(pb->clipId); clip && clip->streaming &&
                 clip->streamEnded.load(std::memory_order_acquire) &&
                 pb->playPos.load(std::memory_order_relaxed) >=
                     clip->writeFrames.load(std::memory_order_acquire))
@@ -330,9 +333,9 @@ int Engine::pushStreamSamples(int instanceId, const float* samples, int numSampl
     if (!samples || numSamples <= 0) return 0;
     // No write lock: this is the single producer. We only read the (stable)
     // clip pointer + write ring slots, then release-publish writeFrames.
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return 0;
-    AudioClip* clip = findClip(pb->clipId);
+    auto clip = findClip(pb->clipId);
     if (!clip || !clip->streaming || clip->ringFrames <= 0) return 0;
 
     int numFrames = numSamples / clip->channels;
@@ -345,7 +348,7 @@ void Engine::closeStream(int instanceId)
     // Disk streams: stop + join the decode worker before dropping the ring.
     stopFileStream(instanceId);
 
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     int clipId = pb ? pb->clipId : -1;
     stopPlayback(instanceId);
     if (clipId >= 0) deleteClip(clipId);
@@ -419,9 +422,9 @@ int Engine::createStreamFromFile(const char* path, const FileStreamOptions& opts
 StreamStats Engine::getStreamStats(int instanceId) const
 {
     StreamStats s;
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return s;
-    AudioClip* clip = findClip(pb->clipId);
+    auto clip = findClip(pb->clipId);
     if (!clip || !clip->streaming) return s;
 
     s.valid = true;
@@ -439,9 +442,9 @@ StreamStats Engine::getStreamStats(int instanceId) const
 
 double Engine::getStreamDuration(int instanceId) const
 {
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return 0.0;
-    AudioClip* clip = findClip(pb->clipId);
+    auto clip = findClip(pb->clipId);
     if (!clip || !clip->streaming) return 0.0;
     return clip->streamDurationSeconds.load(std::memory_order_relaxed);
 }
@@ -502,28 +505,28 @@ void Engine::stopPlaybackAt(int instanceId, double when)
         stopPlayback(instanceId);
         return;
     }
-    if (auto* pb = findPlayback(instanceId))
+    if (auto pb = findPlayback(instanceId))
         pb->stopSample.store(static_cast<uint64_t>(s + 0.5), std::memory_order_relaxed);
 }
 
 void Engine::setPlaybackGain(int instanceId, float gain, float rampSeconds)
 {
-    if (auto* pb = findPlayback(instanceId))
+    if (auto pb = findPlayback(instanceId))
         pb->gainRamp.set(pb->gain, gain, rampSeconds);
 }
 
 void Engine::setPlaybackLoop(int instanceId, bool loop)
 {
-    if (auto* pb = findPlayback(instanceId))
+    if (auto pb = findPlayback(instanceId))
         pb->looping.store(loop, std::memory_order_relaxed);
 }
 
 void Engine::setPlaybackPlaying(int instanceId, bool playing)
 {
-    if (auto* pb = findPlayback(instanceId)) {
+    if (auto pb = findPlayback(instanceId)) {
         // A disk stream still buffering its start: playing is already on its
         // way (the worker releases it); a pause cancels that release.
-        if (AudioClip* clip = findClip(pb->clipId);
+        if (auto clip = findClip(pb->clipId);
             clip && clip->streaming && clip->streamStartPending.load(std::memory_order_acquire)) {
             if (playing) return;
             if (clip->streamStartPending.exchange(false, std::memory_order_acq_rel)) return;
@@ -536,21 +539,21 @@ void Engine::setPlaybackPlaying(int instanceId, bool playing)
 
 void Engine::setPlaybackRate(int instanceId, float rate)
 {
-    if (auto* pb = findPlayback(instanceId))
+    if (auto pb = findPlayback(instanceId))
         pb->rate.store(std::clamp(rate, 0.01f, 16.0f), std::memory_order_relaxed);
 }
 
 void Engine::setPlaybackPan(int instanceId, float pan)
 {
-    if (auto* pb = findPlayback(instanceId))
+    if (auto pb = findPlayback(instanceId))
         pb->pan.store(std::clamp(pan, -1.0f, 1.0f), std::memory_order_relaxed);
 }
 
 void Engine::setPlaybackRegion(int instanceId, int start, int end)
 {
     std::lock_guard<std::mutex> lock(mediaWriteMutex_);
-    if (auto* pb = findPlayback(instanceId)) {
-        auto* clip = findClip(pb->clipId);
+    if (auto pb = findPlayback(instanceId)) {
+        auto clip = findClip(pb->clipId);
         if (!clip) return;
         int maxLen = clip->numFrames();
         int rs = std::clamp(start, 0, maxLen);
@@ -578,9 +581,9 @@ void Engine::seekPlayback(int instanceId, double seconds)
         }
     }
 
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return;
-    AudioClip* clip = findClip(pb->clipId);
+    auto clip = findClip(pb->clipId);
     if (!clip) return;
     if (clip->streaming) return;  // live PCM stream — nothing to seek into
 
@@ -603,9 +606,9 @@ void Engine::seekPlayback(int instanceId, double seconds)
 
 double Engine::getPlaybackPositionSeconds(int instanceId) const
 {
-    auto* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return 0.0;
-    auto* clip = findClip(pb->clipId);
+    auto clip = findClip(pb->clipId);
     if (!clip) return 0.0;
 
     uint64_t pos = pb->playPos.load(std::memory_order_relaxed);
@@ -657,9 +660,9 @@ double Engine::getPlaybackPositionSeconds(int instanceId) const
 
 float Engine::getPlaybackPosition(int instanceId) const
 {
-    auto* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return 0.0f;
-    auto* clip = findClip(pb->clipId);
+    auto clip = findClip(pb->clipId);
     if (!clip) return 0.0f;
 
     if (clip->streaming) {
@@ -753,6 +756,7 @@ bool Engine::exportRecordingToWav(const char* path)
 
 std::vector<SpatialPlaybackInfo> Engine::activeSpatialPlaybacks() const
 {
+    RcuDomain::ReadScope rcuScope(rcu_);
     std::vector<SpatialPlaybackInfo> out;
     auto currentPlaybacks = playbacks_.load();
     if (!currentPlaybacks) return out;

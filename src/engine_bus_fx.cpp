@@ -45,11 +45,20 @@ void Engine::processBusDelay(Bus& bus, float* buf, int numFrames)
         bus.delayVersion = ver;
         bus.delay.enabled = bus.delayParams.enabled.load(std::memory_order_relaxed);
         float delaySec = bus.delayParams.time.load(std::memory_order_relaxed);
-        int maxSamples = static_cast<int>(bus.delay.buffer.size());
-        bus.delay.delaySamples = std::clamp(
-            static_cast<int>(delaySec * sampleRate_), 1, maxSamples - 1);
-        bus.delay.feedback = bus.delayParams.feedback.load(std::memory_order_relaxed);
-        bus.delay.mix = bus.delayParams.mix.load(std::memory_order_relaxed);
+        int maxFrames = static_cast<int>(bus.delay.buffer.size() / 2);
+        if (maxFrames > 1) {
+            double framesD = std::isfinite(delaySec)
+                ? static_cast<double>(delaySec) * static_cast<double>(sampleRate_)
+                : 1.0;
+            framesD = std::clamp(framesD, 1.0, static_cast<double>(maxFrames - 1));
+            bus.delay.delaySamples = static_cast<int>(framesD);
+        } else {
+            bus.delay.delaySamples = 0;
+        }
+        float fb = bus.delayParams.feedback.load(std::memory_order_relaxed);
+        bus.delay.feedback = std::isfinite(fb) ? std::clamp(fb, 0.0f, 0.998f) : 0.0f;
+        float mix = bus.delayParams.mix.load(std::memory_order_relaxed);
+        bus.delay.mix = std::isfinite(mix) ? std::clamp(mix, 0.0f, 1.0f) : 0.5f;
     }
     if (bus.delay.enabled) {
         bus.delay.processStereo(buf, numFrames);
@@ -300,7 +309,7 @@ bool Engine::setBusConvolutionImpulse(int busId, int clipId)
             // Copy the frames under the media lock so a concurrent deleteClip
             // cannot free them mid-read; the FFT work happens outside it.
             std::lock_guard<std::mutex> lock(mediaWriteMutex_);
-            AudioClip* clip = findClip(clipId);
+            auto clip = findClip(clipId);
             if (!clip || clip->streaming || clip->numFrames() <= 0) return false;
             channels = clip->channels;
             ir = clip->samples;
@@ -310,7 +319,7 @@ bool Engine::setBusConvolutionImpulse(int busId, int clipId)
         if (!conv) return false;
     }
     std::lock_guard<std::mutex> lock(busWriteMutex_);
-    Bus* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return false;
     bus->convolver.store(std::move(conv));
     bus->convolutionClipId.store(clipId >= 0 ? clipId : -1, std::memory_order_relaxed);
@@ -319,31 +328,31 @@ bool Engine::setBusConvolutionImpulse(int busId, int clipId)
 
 int Engine::getBusConvolutionImpulse(int busId) const
 {
-    auto* b = findBus(busId);
+    auto b = findBus(busId);
     return b ? b->convolutionClipId.load(std::memory_order_relaxed) : -1;
 }
 
 void Engine::setBusConvolutionMix(int busId, float mix)
 {
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         b->convolutionMix.store(std::clamp(mix, 0.0f, 1.0f), std::memory_order_relaxed);
 }
 
 float Engine::getBusConvolutionMix(int busId) const
 {
-    auto* b = findBus(busId);
+    auto b = findBus(busId);
     return b ? b->convolutionMix.load(std::memory_order_relaxed) : 1.0f;
 }
 
 void Engine::setBusConvolutionEnabled(int busId, bool enabled)
 {
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         b->convolutionEnabled.store(enabled, std::memory_order_relaxed);
 }
 
 bool Engine::getBusConvolutionEnabled(int busId) const
 {
-    auto* b = findBus(busId);
+    auto b = findBus(busId);
     return b ? b->convolutionEnabled.load(std::memory_order_relaxed) : false;
 }
 

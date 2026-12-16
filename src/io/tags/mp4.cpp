@@ -110,13 +110,15 @@ void parseSampleEntry(const Box& e, Mp4AudioInfo& info)
     if (version == 1) childAt += 16;                      // QuickTime sound description v1
     else if (version == 2) childAt += 36;
     if (childAt > e.size) return;
-    auto scan = [&](auto&& self, const uint8_t* cb, size_t cn) -> void {
+    constexpr int kMaxBoxDepth = 32;
+    auto scan = [&](auto&& self, const uint8_t* cb, size_t cn, int depth) -> void {
+        if (depth >= kMaxBoxDepth) return;
         eachBox(cb, cn, [&](const Box& c) {
             if (c.type == fourcc("esds")) parseEsds(c.body, c.size, info);
-            else if (c.type == fourcc("wave")) self(self, c.body, c.size);   // QuickTime wraps esds in 'wave'
+            else if (c.type == fourcc("wave")) self(self, c.body, c.size, depth + 1);   // QuickTime wraps esds in 'wave'
         });
     };
-    scan(scan, b + childAt, e.size - childAt);
+    scan(scan, b + childAt, e.size - childAt, 0);
 }
 
 void parseTrak(const Box& trak, Track& tr)
@@ -272,17 +274,19 @@ bool readMp4Info(ByteSource& src, Mp4AudioInfo& info, AudioTags* tags)
     bool moov = false;
     uint64_t mdat = 0;
     for (int guard = 0; guard < 4096 && o + 8 <= src.size(); ++guard) {
-        if (src.read(o, head, 16) < 8) break;
+        const size_t got = src.read(o, head, 16);
+        if (got < 8) break;
         uint64_t size = be32(head);
         const uint32_t type = be32(head + 4);
         uint64_t hdr = 8;
         if (size == 1) {
+            if (got < 16) break;
             size = be64(head + 8);
             hdr = 16;
         } else if (size == 0) {
             size = src.size() - o;
         }
-        if (size < hdr) break;
+        if (size < hdr || size > src.size() - o) break;
         if (type == fourcc("moov") && !moov) {
             if (size - hdr > kMaxMoov) return false;
             const std::vector<uint8_t> b = src.read(o + hdr, static_cast<size_t>(size - hdr));

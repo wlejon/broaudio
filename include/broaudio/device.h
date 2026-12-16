@@ -153,6 +153,8 @@ public:
     virtual void stop() = 0;
     virtual AudioStreamInfo info() const = 0;
     virtual AudioStreamStats stats() const = 0;
+    // Lock-free, allocation-free latency estimate safe to call from the RT audio thread.
+    virtual double latencySeconds() const noexcept { return 0.0; }
 };
 
 class AudioBackend {

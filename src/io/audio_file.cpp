@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -49,9 +50,27 @@ namespace broaudio {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+// Sane cap for whole-file in-memory decode (~1 GiB of float32 samples).
+static constexpr uint64_t kMaxDecodedSamples = 256ull * 1024ull * 1024ull;
+static constexpr unsigned int kMaxAudioChannels = 64u;
+
+static bool validDecodedShape(uint64_t frames, unsigned int channels)
+{
+    if (channels == 0 || channels > kMaxAudioChannels || frames == 0) return false;
+    if (frames > kMaxDecodedSamples / channels) return false;
+    if (frames > static_cast<uint64_t>(std::numeric_limits<int>::max())) return false;
+    return true;
+}
+
 static AudioFileData makeResult(float* data, drwav_uint64 frames, unsigned int channels, unsigned int sampleRate)
 {
-    if (!data || frames == 0) return {};
+    if (!data) return {};
+    if (!validDecodedShape(frames, channels)) {
+        drwav_free(data, nullptr);
+        AudioFileData err;
+        err.error = "audio file exceeds maximum decoded size or channel count";
+        return err;
+    }
 
     AudioFileData result;
     result.channels = static_cast<int>(channels);
@@ -101,7 +120,13 @@ static AudioFileData loadFlac(const char* path)
     unsigned int channels, sampleRate;
     drflac_uint64 totalFrames;
     float* data = drflac_open_file_and_read_pcm_frames_f32(path, &channels, &sampleRate, &totalFrames, nullptr);
-    if (!data || totalFrames == 0) return {};
+    if (!data) return {};
+    if (!validDecodedShape(totalFrames, channels)) {
+        drflac_free(data, nullptr);
+        AudioFileData err;
+        err.error = "FLAC file exceeds maximum decoded size or channel count";
+        return err;
+    }
 
     AudioFileData result;
     result.channels = static_cast<int>(channels);
@@ -117,7 +142,13 @@ static AudioFileData loadFlacMemory(const uint8_t* data, size_t size)
     unsigned int channels, sampleRate;
     drflac_uint64 totalFrames;
     float* pcm = drflac_open_memory_and_read_pcm_frames_f32(data, size, &channels, &sampleRate, &totalFrames, nullptr);
-    if (!pcm || totalFrames == 0) return {};
+    if (!pcm) return {};
+    if (!validDecodedShape(totalFrames, channels)) {
+        drflac_free(pcm, nullptr);
+        AudioFileData err;
+        err.error = "FLAC file exceeds maximum decoded size or channel count";
+        return err;
+    }
 
     AudioFileData result;
     result.channels = static_cast<int>(channels);
@@ -137,7 +168,13 @@ static AudioFileData loadMp3(const char* path)
     drmp3_config config;
     drmp3_uint64 totalFrames;
     float* data = drmp3_open_file_and_read_pcm_frames_f32(path, &config, &totalFrames, nullptr);
-    if (!data || totalFrames == 0) return {};
+    if (!data) return {};
+    if (!validDecodedShape(totalFrames, config.channels)) {
+        drmp3_free(data, nullptr);
+        AudioFileData err;
+        err.error = "MP3 file exceeds maximum decoded size or channel count";
+        return err;
+    }
 
     AudioFileData result;
     result.channels = static_cast<int>(config.channels);
@@ -153,7 +190,13 @@ static AudioFileData loadMp3Memory(const uint8_t* data, size_t size)
     drmp3_config config;
     drmp3_uint64 totalFrames;
     float* pcm = drmp3_open_memory_and_read_pcm_frames_f32(data, size, &config, &totalFrames, nullptr);
-    if (!pcm || totalFrames == 0) return {};
+    if (!pcm) return {};
+    if (!validDecodedShape(totalFrames, config.channels)) {
+        drmp3_free(pcm, nullptr);
+        AudioFileData err;
+        err.error = "MP3 file exceeds maximum decoded size or channel count";
+        return err;
+    }
 
     AudioFileData result;
     result.channels = static_cast<int>(config.channels);
@@ -208,9 +251,19 @@ static AudioFileData decodeVorbis(stb_vorbis* v)
     }
 
     const int channels = info.channels;
+    if (channels > static_cast<int>(kMaxAudioChannels)) {
+        stb_vorbis_close(v);
+        result.error = "Ogg Vorbis file has too many channels";
+        return result;
+    }
+    const uint64_t maxFrames = std::min<uint64_t>(
+        kMaxDecodedSamples / static_cast<uint64_t>(channels),
+        static_cast<uint64_t>(std::numeric_limits<int>::max()));
     const unsigned int totalFrames = stb_vorbis_stream_length_in_samples(v);
-    if (totalFrames > 0)
-        result.samples.reserve(static_cast<size_t>(totalFrames) * channels);
+    if (totalFrames > 0) {
+        const uint64_t reserveFrames = std::min<uint64_t>(totalFrames, maxFrames);
+        result.samples.reserve(static_cast<size_t>(reserveFrames) * static_cast<size_t>(channels));
+    }
 
     std::vector<float> chunk(static_cast<size_t>(4096) * channels);
     uint64_t frames = 0;
@@ -218,6 +271,12 @@ static AudioFileData decodeVorbis(stb_vorbis* v)
         int got = stb_vorbis_get_samples_float_interleaved(
             v, channels, chunk.data(), static_cast<int>(chunk.size()));
         if (got <= 0) break;
+        if (static_cast<uint64_t>(got) > maxFrames - frames) {
+            stb_vorbis_close(v);
+            result.samples.clear();
+            result.error = "Ogg Vorbis file exceeds maximum decoded size";
+            return result;
+        }
         result.samples.insert(result.samples.end(), chunk.begin(),
                               chunk.begin() + static_cast<size_t>(got) * channels);
         frames += static_cast<uint64_t>(got);
@@ -277,14 +336,28 @@ static AudioFileData decodeOpus(OggOpusDecoder& dec, bool opened, const std::str
         return result;
     }
     const int channels = dec.channels();
-    if (dec.totalFrames() > 0)
-        result.samples.reserve(static_cast<size_t>(dec.totalFrames()) * channels);
+    if (channels <= 0 || channels > static_cast<int>(kMaxAudioChannels)) {
+        result.error = "corrupt Ogg Opus file (invalid channel count)";
+        return result;
+    }
+    const uint64_t maxFrames = std::min<uint64_t>(
+        kMaxDecodedSamples / static_cast<uint64_t>(channels),
+        static_cast<uint64_t>(std::numeric_limits<int>::max()));
+    if (dec.totalFrames() > 0) {
+        const uint64_t reserveFrames = std::min<uint64_t>(dec.totalFrames(), maxFrames);
+        result.samples.reserve(static_cast<size_t>(reserveFrames) * static_cast<size_t>(channels));
+    }
 
     std::vector<float> chunk(static_cast<size_t>(4096) * channels);
     uint64_t frames = 0;
     for (;;) {
         int got = dec.readFrames(chunk.data(), 4096);
         if (got <= 0) break;
+        if (static_cast<uint64_t>(got) > maxFrames - frames) {
+            result.samples.clear();
+            result.error = "Ogg Opus file exceeds maximum decoded size";
+            return result;
+        }
         result.samples.insert(result.samples.end(), chunk.begin(),
                               chunk.begin() + static_cast<size_t>(got) * channels);
         frames += static_cast<uint64_t>(got);
@@ -330,6 +403,10 @@ static AudioFileData decodeMp4(Mp4AacDecoder& dec, bool opened, const std::strin
         return result;
     }
     const int channels = dec.channels();
+    if (!validDecodedShape(dec.totalFrames(), static_cast<unsigned int>(std::max(channels, 0)))) {
+        result.error = "MP4 file exceeds maximum decoded size or channel count";
+        return result;
+    }
     result.samples.resize(static_cast<size_t>(dec.totalFrames()) * channels);
     uint64_t frames = 0;
     while (frames < dec.totalFrames()) {

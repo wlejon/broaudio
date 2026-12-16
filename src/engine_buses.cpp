@@ -15,11 +15,12 @@ namespace broaudio {
 // Bus management — RCU for the list, atomics for parameters
 // ---------------------------------------------------------------------------
 
-Bus* Engine::findBus(int busId) const
+std::shared_ptr<Bus> Engine::findBus(int busId) const
 {
+    RcuDomain::ReadScope rcuScope(rcu_);
     auto currentBuses = buses_.load();
     for (auto& b : *currentBuses) {
-        if (b->id == busId) return b.get();
+        if (b->id == busId) return b;
     }
     return nullptr;
 }
@@ -52,15 +53,18 @@ void Engine::deleteBus(int busId)
     std::lock_guard<std::mutex> lock(busWriteMutex_);
 
     // Reroute any voices/clips on this bus to master
-    auto currentVoices = voices_.load();
-    for (auto& v : *currentVoices) {
-        if (v->busId.load(std::memory_order_relaxed) == busId)
-            v->busId.store(MASTER_BUS_ID, std::memory_order_relaxed);
-    }
-    auto currentPlaybacks = playbacks_.load();
-    for (auto& pb : *currentPlaybacks) {
-        if (pb->busId.load(std::memory_order_relaxed) == busId)
-            pb->busId.store(MASTER_BUS_ID, std::memory_order_relaxed);
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        auto currentVoices = voices_.load();
+        for (auto& v : *currentVoices) {
+            if (v->busId.load(std::memory_order_relaxed) == busId)
+                v->busId.store(MASTER_BUS_ID, std::memory_order_relaxed);
+        }
+        auto currentPlaybacks = playbacks_.load();
+        for (auto& pb : *currentPlaybacks) {
+            if (pb->busId.load(std::memory_order_relaxed) == busId)
+                pb->busId.store(MASTER_BUS_ID, std::memory_order_relaxed);
+        }
     }
 
     auto current = buses_.load();
@@ -84,7 +88,7 @@ std::vector<float> Engine::processEffectsOffline(int busId, const float* monoInp
     // their snapshots pinned for the duration.
     RcuDomain::ReadScope rcuScope(rcu_);
 
-    auto* srcBus = findBus(busId);
+    auto srcBus = findBus(busId);
     if (!srcBus || numSamples <= 0) return {};
 
     static constexpr int CHUNK = 1024;
@@ -161,18 +165,25 @@ std::vector<float> Engine::processEffectsOffline(int busId, const float* monoInp
     // Add extra samples for effect tails (delay, reverb)
     float delaySec = temp.delayParams.time.load(std::memory_order_relaxed);
     float delayFb = temp.delayParams.feedback.load(std::memory_order_relaxed);
+    delaySec = std::isfinite(delaySec) ? std::clamp(delaySec, 0.0f, 10.0f) : 0.0f;
+    delayFb = std::isfinite(delayFb) ? std::clamp(delayFb, 0.0f, 0.998f) : 0.0f;
     bool hasDelay = temp.delayParams.enabled.load(std::memory_order_relaxed);
     bool hasReverb = temp.reverbParams.enabled.load(std::memory_order_relaxed);
-    int tailSamples = 0;
+    const int64_t maxTail = static_cast<int64_t>(sampleRate_) * 10;
+    int64_t tailSamples64 = 0;
     if (hasDelay) {
         // Approximate delay tail based on feedback decay
-        int repeats = delayFb > 0.01f ? static_cast<int>(std::log(0.001f) / std::log(delayFb)) : 0;
-        tailSamples = std::max(tailSamples, static_cast<int>(delaySec * sampleRate_) * repeats);
+        int64_t repeats = delayFb > 0.01f ? static_cast<int64_t>(std::log(0.001f) / std::log(delayFb)) : 0;
+        if (repeats < 0) repeats = 0;
+        const int64_t delayFrames = static_cast<int64_t>(delaySec * static_cast<float>(sampleRate_));
+        const int64_t delayTail = (delayFrames > 0 && repeats > maxTail / delayFrames)
+            ? maxTail : (delayFrames * repeats);
+        tailSamples64 = std::max(tailSamples64, delayTail);
     }
     if (hasReverb) {
-        tailSamples = std::max(tailSamples, sampleRate_ * 3); // ~3s reverb tail
+        tailSamples64 = std::max(tailSamples64, static_cast<int64_t>(sampleRate_) * 3); // ~3s reverb tail
     }
-    tailSamples = std::min(tailSamples, sampleRate_ * 10); // cap at 10s
+    int tailSamples = static_cast<int>(std::min(tailSamples64, maxTail)); // cap at 10s
 
     int totalSamples = numSamples + tailSamples;
     std::vector<float> output(totalSamples);
@@ -209,14 +220,14 @@ void Engine::setBusGain(int busId, float gain, float rampSeconds)
 {
     if (!std::isfinite(gain)) return;
     const float safeRamp = (std::isfinite(rampSeconds) && rampSeconds > 0.0f) ? rampSeconds : 0.0f;
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         b->gainRamp.set(b->gain, std::clamp(gain, 0.0f, 2.0f), safeRamp);
 }
 
 void Engine::setBusPan(int busId, float pan)
 {
     if (!std::isfinite(pan)) return;
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         b->pan.store(std::clamp(pan, -1.0f, 1.0f), std::memory_order_relaxed);
 }
 
@@ -225,7 +236,7 @@ void Engine::setBusSolo(int busId, bool solo)
     // busWriteMutex_ serialises the flag flip with deleteBus so soloCount_
     // can never leak a count for a bus that was concurrently removed.
     std::lock_guard<std::mutex> lock(busWriteMutex_);
-    if (auto* b = findBus(busId)) {
+    if (auto b = findBus(busId)) {
         bool prev = b->soloed.exchange(solo, std::memory_order_relaxed);
         if (prev != solo)
             soloCount_.fetch_add(solo ? 1 : -1, std::memory_order_relaxed);
@@ -234,7 +245,7 @@ void Engine::setBusSolo(int busId, bool solo)
 
 bool Engine::getBusSolo(int busId) const
 {
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         return b->soloed.load(std::memory_order_relaxed);
     return false;
 }
@@ -279,27 +290,27 @@ bool Engine::busAudibleUnderSolo(const BusList& buses, const Bus& bus) const
 
 float Engine::getBusGain(int busId) const
 {
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         return b->gain.load(std::memory_order_relaxed);
     return 1.0f;
 }
 
 float Engine::getBusPan(int busId) const
 {
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         return b->pan.load(std::memory_order_relaxed);
     return 0.0f;
 }
 
 void Engine::setBusMuted(int busId, bool muted)
 {
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         b->muted.store(muted, std::memory_order_relaxed);
 }
 
 bool Engine::getBusMuted(int busId) const
 {
-    if (auto* b = findBus(busId))
+    if (auto b = findBus(busId))
         return b->muted.load(std::memory_order_relaxed);
     return false;
 }
@@ -308,7 +319,7 @@ bool Engine::getBusMuted(int busId) const
 
 int Engine::allocateBusFilterSlot(int busId)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return -1;
     for (int i = 0; i < Bus::MAX_FILTERS; i++) {
         bool expected = false;
@@ -322,7 +333,7 @@ int Engine::allocateBusFilterSlot(int busId)
 
 void Engine::releaseBusFilterSlot(int busId, int slot)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return;
     bus->filterParams[slot].enabled.store(false, std::memory_order_relaxed);
     bus->filterParams[slot].version.fetch_add(1, std::memory_order_release);
@@ -332,7 +343,7 @@ void Engine::releaseBusFilterSlot(int busId, int slot)
 
 void Engine::setBusFilterEnabled(int busId, int slot, bool enabled)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return;
     bus->filterParams[slot].enabled.store(enabled, std::memory_order_relaxed);
     bus->filterParams[slot].version.fetch_add(1, std::memory_order_release);
@@ -341,7 +352,7 @@ void Engine::setBusFilterEnabled(int busId, int slot, bool enabled)
 
 void Engine::setBusFilterType(int busId, int slot, BiquadFilter::Type type)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return;
     bus->filterParams[slot].type.store(static_cast<int>(type), std::memory_order_relaxed);
     bus->filterParams[slot].version.fetch_add(1, std::memory_order_release);
@@ -350,7 +361,7 @@ void Engine::setBusFilterType(int busId, int slot, BiquadFilter::Type type)
 void Engine::setBusFilterFrequency(int busId, int slot, float freq)
 {
     if (!std::isfinite(freq)) return;
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return;
     bus->filterParams[slot].frequency.store(std::clamp(freq, 20.0f, 20000.0f), std::memory_order_relaxed);
     bus->filterParams[slot].version.fetch_add(1, std::memory_order_release);
@@ -359,7 +370,7 @@ void Engine::setBusFilterFrequency(int busId, int slot, float freq)
 void Engine::setBusFilterQ(int busId, int slot, float q)
 {
     if (!std::isfinite(q)) return;
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return;
     bus->filterParams[slot].Q.store(std::clamp(q, 0.1f, 30.0f), std::memory_order_relaxed);
     bus->filterParams[slot].version.fetch_add(1, std::memory_order_release);
@@ -368,38 +379,38 @@ void Engine::setBusFilterQ(int busId, int slot, float q)
 void Engine::setBusFilterGain(int busId, int slot, float gainDB)
 {
     if (!std::isfinite(gainDB)) return;
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return;
     bus->filterParams[slot].gainDB.store(std::clamp(gainDB, -40.0f, 40.0f), std::memory_order_relaxed);
     bus->filterParams[slot].version.fetch_add(1, std::memory_order_release);
 }
 
 bool Engine::getBusFilterEnabled(int busId, int slot) const {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return false;
     return bus->filterParams[slot].enabled.load(std::memory_order_relaxed);
 }
 
 BiquadFilter::Type Engine::getBusFilterType(int busId, int slot) const {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return BiquadFilter::Type::Lowpass;
     return static_cast<BiquadFilter::Type>(bus->filterParams[slot].type.load(std::memory_order_relaxed));
 }
 
 float Engine::getBusFilterFrequency(int busId, int slot) const {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return 1000.0f;
     return bus->filterParams[slot].frequency.load(std::memory_order_relaxed);
 }
 
 float Engine::getBusFilterQ(int busId, int slot) const {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return 1.0f;
     return bus->filterParams[slot].Q.load(std::memory_order_relaxed);
 }
 
 float Engine::getBusFilterGain(int busId, int slot) const {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || slot < 0 || slot >= Bus::MAX_FILTERS) return 0.0f;
     return bus->filterParams[slot].gainDB.load(std::memory_order_relaxed);
 }

@@ -147,6 +147,11 @@ public:
     void stop() override;
     AudioStreamInfo info() const override;
     AudioStreamStats stats() const override;
+    double latencySeconds() const noexcept override
+    {
+        return latencySeconds_.load(std::memory_order_relaxed);
+    }
+    double refreshLatency() const;
 
     uint32_t nodeId() const { return nodeId_.load(std::memory_order_relaxed); }
     AudioDirection direction() const { return cfg_.direction; }
@@ -185,6 +190,7 @@ private:
     std::atomic<uint64_t> maxCallbackNs_{0};
     std::atomic<uint64_t> quantumDuration_{0};   // ticks at quantumRateDenom_ (num is 1)
     std::atomic<uint32_t> quantumRateDenom_{0};
+    mutable std::atomic<double> latencySeconds_{0.0};
 };
 
 class PwBackend final : public AudioBackend {
@@ -554,6 +560,7 @@ void PwBackend::pollEvents(const AudioDeviceEventFn& fn)
         streams = streams_;
     }
     for (PwStream* s : streams) {
+        s->refreshLatency();
         auto [dev, desc] = linkedDevice(*s);
         if (dev.empty() || dev == s->lastDevice) continue;
         const bool first = s->lastDevice.empty();
@@ -636,6 +643,10 @@ bool PwStream::open(std::string* error)
     if (res < 0) {
         if (error) *error = std::string("pw_stream_connect: ") + spa_strerror(res);
         return false;
+    }
+    if (cfg_.sampleRate > 0) {
+        latencySeconds_.store(static_cast<double>(period) / static_cast<double>(cfg_.sampleRate),
+                              std::memory_order_relaxed);
     }
     return true;
 }
@@ -730,8 +741,12 @@ void PwStream::onProcess(void* data)
         self->lastPos_ = c.position;
         self->lastDur_ = c.duration;
         self->quantumDuration_.store(c.duration, std::memory_order_relaxed);
-        self->quantumRateDenom_.store(c.rate.num ? c.rate.denom / c.rate.num : 0,
-                                      std::memory_order_relaxed);
+        const uint32_t graphRate = c.rate.num ? c.rate.denom / c.rate.num : 0;
+        self->quantumRateDenom_.store(graphRate, std::memory_order_relaxed);
+        if (c.duration && graphRate && self->latencySeconds_.load(std::memory_order_relaxed) <= 0.0) {
+            self->latencySeconds_.store(static_cast<double>(c.duration) / static_cast<double>(graphRate),
+                                        std::memory_order_relaxed);
+        }
     }
 
     pw_buffer* b = pw_stream_dequeue_buffer(self->stream_);
@@ -771,20 +786,16 @@ void PwStream::onProcess(void* data)
         self->maxCallbackNs_.store(ns, std::memory_order_relaxed);
 }
 
-AudioStreamInfo PwStream::info() const
+double PwStream::refreshLatency() const
 {
-    AudioStreamInfo out;
-    out.sampleRate = cfg_.sampleRate;
-    out.channels = cfg_.channels;
-
     const uint64_t dur = quantumDuration_.load(std::memory_order_relaxed);
     const uint32_t graphRate = quantumRateDenom_.load(std::memory_order_relaxed);
     double periodSec = 0.0;
     if (dur && graphRate) {
         periodSec = static_cast<double>(dur) / graphRate;
-        out.periodFrames = static_cast<int>(periodSec * cfg_.sampleRate + 0.5);
     }
 
+    double lat = periodSec;
     pw_time t;
     std::memset(&t, 0, sizeof(t));
     if (stream_ && pw_stream_get_time_n(stream_, &t, sizeof(t)) == 0 && t.rate.denom) {
@@ -793,10 +804,28 @@ AudioStreamInfo PwStream::info() const
         const double stride = sizeof(float) * cfg_.channels;
         const double bufferedSec = (static_cast<double>(t.buffered) +
                                     static_cast<double>(t.queued) / stride) / cfg_.sampleRate;
-        out.latencySeconds = periodSec + delaySec + bufferedSec;
-    } else if (periodSec > 0) {
-        out.latencySeconds = periodSec;
+        lat = periodSec + delaySec + bufferedSec;
     }
+    if (lat > 0.0) {
+        latencySeconds_.store(lat, std::memory_order_relaxed);
+    }
+    return lat;
+}
+
+AudioStreamInfo PwStream::info() const
+{
+    AudioStreamInfo out;
+    out.sampleRate = cfg_.sampleRate;
+    out.channels = cfg_.channels;
+
+    const uint64_t dur = quantumDuration_.load(std::memory_order_relaxed);
+    const uint32_t graphRate = quantumRateDenom_.load(std::memory_order_relaxed);
+    if (dur && graphRate) {
+        const double periodSec = static_cast<double>(dur) / graphRate;
+        out.periodFrames = static_cast<int>(periodSec * cfg_.sampleRate + 0.5);
+    }
+
+    out.latencySeconds = refreshLatency();
 
     auto dev = backend_->linkedDevice(*this);
     out.deviceName = dev.second;

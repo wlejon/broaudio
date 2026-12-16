@@ -20,7 +20,7 @@ inline float clampFinite(float v, float lo, float hi, float fallback) {
 
 void Engine::setBusDelayEnabled(int busId, bool enabled)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->delayParams.enabled.store(enabled, std::memory_order_relaxed);
     bus->delayParams.version.fetch_add(1, std::memory_order_release);
@@ -28,7 +28,7 @@ void Engine::setBusDelayEnabled(int busId, bool enabled)
 
 void Engine::setBusDelayTime(int busId, float seconds)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->delayParams.time.store(clampFinite(seconds, 0.001f, 2.0f, 0.3f), std::memory_order_relaxed);
     bus->delayParams.version.fetch_add(1, std::memory_order_release);
@@ -36,7 +36,7 @@ void Engine::setBusDelayTime(int busId, float seconds)
 
 void Engine::setBusDelayFeedback(int busId, float fb)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->delayParams.feedback.store(clampFinite(fb, 0.0f, 0.95f, 0.0f), std::memory_order_relaxed);
     bus->delayParams.version.fetch_add(1, std::memory_order_release);
@@ -44,29 +44,29 @@ void Engine::setBusDelayFeedback(int busId, float fb)
 
 void Engine::setBusDelayMix(int busId, float mix)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->delayParams.mix.store(clampFinite(mix, 0.0f, 1.0f, 0.5f), std::memory_order_relaxed);
     bus->delayParams.version.fetch_add(1, std::memory_order_release);
 }
 
 bool Engine::getBusDelayEnabled(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->delayParams.enabled.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->delayParams.enabled.load(std::memory_order_relaxed);
     return false;
 }
 
 float Engine::getBusDelayTime(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->delayParams.time.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->delayParams.time.load(std::memory_order_relaxed);
     return 0.3f;
 }
 
 float Engine::getBusDelayFeedback(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->delayParams.feedback.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->delayParams.feedback.load(std::memory_order_relaxed);
     return 0.3f;
 }
 
 float Engine::getBusDelayMix(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->delayParams.mix.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->delayParams.mix.load(std::memory_order_relaxed);
     return 0.5f;
 }
 
@@ -74,7 +74,7 @@ float Engine::getBusDelayMix(int busId) const {
 
 void Engine::setBusCompressorEnabled(int busId, bool enabled)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->compressorParams.enabled.store(enabled, std::memory_order_relaxed);
     bus->compressorParams.version.fetch_add(1, std::memory_order_release);
@@ -82,7 +82,7 @@ void Engine::setBusCompressorEnabled(int busId, bool enabled)
 
 void Engine::setBusCompressorThreshold(int busId, float threshold)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->compressorParams.threshold.store(clampFinite(threshold, 0.0f, 1.0f, 0.7f), std::memory_order_relaxed);
     bus->compressorParams.version.fetch_add(1, std::memory_order_release);
@@ -90,7 +90,7 @@ void Engine::setBusCompressorThreshold(int busId, float threshold)
 
 void Engine::setBusCompressorRatio(int busId, float ratio)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->compressorParams.ratio.store(clampFinite(ratio, 1.0f, 20.0f, 4.0f), std::memory_order_relaxed);
     bus->compressorParams.version.fetch_add(1, std::memory_order_release);
@@ -98,7 +98,7 @@ void Engine::setBusCompressorRatio(int busId, float ratio)
 
 void Engine::setBusCompressorAttack(int busId, float ms)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->compressorParams.attackMs.store(clampFinite(ms, 0.1f, 100.0f, 1.0f), std::memory_order_relaxed);
     bus->compressorParams.version.fetch_add(1, std::memory_order_release);
@@ -106,39 +106,39 @@ void Engine::setBusCompressorAttack(int busId, float ms)
 
 void Engine::setBusCompressorRelease(int busId, float ms)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->compressorParams.releaseMs.store(clampFinite(ms, 1.0f, 1000.0f, 100.0f), std::memory_order_relaxed);
     bus->compressorParams.version.fetch_add(1, std::memory_order_release);
 }
 
 bool Engine::getBusCompressorEnabled(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->compressorParams.enabled.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->compressorParams.enabled.load(std::memory_order_relaxed);
     return false;
 }
 
 float Engine::getBusCompressorThreshold(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->compressorParams.threshold.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->compressorParams.threshold.load(std::memory_order_relaxed);
     return 0.7f;
 }
 
 float Engine::getBusCompressorRatio(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->compressorParams.ratio.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->compressorParams.ratio.load(std::memory_order_relaxed);
     return 4.0f;
 }
 
 float Engine::getBusCompressorAttack(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->compressorParams.attackMs.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->compressorParams.attackMs.load(std::memory_order_relaxed);
     return 1.0f;
 }
 
 float Engine::getBusCompressorRelease(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->compressorParams.releaseMs.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->compressorParams.releaseMs.load(std::memory_order_relaxed);
     return 100.0f;
 }
 
 int Engine::getBusCompressorSidechain(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->compressorParams.sidechainBusId.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->compressorParams.sidechainBusId.load(std::memory_order_relaxed);
     return -1;
 }
 
@@ -146,7 +146,7 @@ int Engine::getBusCompressorSidechain(int busId) const {
 
 void Engine::setBusReverbEnabled(int busId, bool enabled)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->reverbParams.enabled.store(enabled, std::memory_order_relaxed);
     bus->reverbParams.version.fetch_add(1, std::memory_order_release);
@@ -154,7 +154,7 @@ void Engine::setBusReverbEnabled(int busId, bool enabled)
 
 void Engine::setBusReverbRoomSize(int busId, float size)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->reverbParams.roomSize.store(clampFinite(size, 0.0f, 1.0f, 0.85f), std::memory_order_relaxed);
     bus->reverbParams.version.fetch_add(1, std::memory_order_release);
@@ -162,7 +162,7 @@ void Engine::setBusReverbRoomSize(int busId, float size)
 
 void Engine::setBusReverbDamping(int busId, float damping)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->reverbParams.damping.store(clampFinite(damping, 0.0f, 1.0f, 0.5f), std::memory_order_relaxed);
     bus->reverbParams.version.fetch_add(1, std::memory_order_release);
@@ -170,7 +170,7 @@ void Engine::setBusReverbDamping(int busId, float damping)
 
 void Engine::setBusReverbMix(int busId, float mix)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->reverbParams.mix.store(clampFinite(mix, 0.0f, 1.0f, 0.3f), std::memory_order_relaxed);
     bus->reverbParams.version.fetch_add(1, std::memory_order_release);
@@ -180,7 +180,7 @@ void Engine::setBusReverbMix(int busId, float mix)
 
 void Engine::setBusChorusEnabled(int busId, bool enabled)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->chorusParams.enabled.store(enabled, std::memory_order_relaxed);
     bus->chorusParams.version.fetch_add(1, std::memory_order_release);
@@ -188,7 +188,7 @@ void Engine::setBusChorusEnabled(int busId, bool enabled)
 
 void Engine::setBusChorusRate(int busId, float hz)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->chorusParams.rate.store(clampFinite(hz, 0.01f, 20.0f, 0.5f), std::memory_order_relaxed);
     bus->chorusParams.version.fetch_add(1, std::memory_order_release);
@@ -196,7 +196,7 @@ void Engine::setBusChorusRate(int busId, float hz)
 
 void Engine::setBusChorusDepth(int busId, float seconds)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->chorusParams.depth.store(clampFinite(seconds, 0.0001f, 0.05f, 0.005f), std::memory_order_relaxed);
     bus->chorusParams.version.fetch_add(1, std::memory_order_release);
@@ -204,7 +204,7 @@ void Engine::setBusChorusDepth(int busId, float seconds)
 
 void Engine::setBusChorusMix(int busId, float mix)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->chorusParams.mix.store(clampFinite(mix, 0.0f, 1.0f, 0.5f), std::memory_order_relaxed);
     bus->chorusParams.version.fetch_add(1, std::memory_order_release);
@@ -212,7 +212,7 @@ void Engine::setBusChorusMix(int busId, float mix)
 
 void Engine::setBusChorusFeedback(int busId, float fb)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->chorusParams.feedback.store(clampFinite(fb, 0.0f, 0.95f, 0.0f), std::memory_order_relaxed);
     bus->chorusParams.version.fetch_add(1, std::memory_order_release);
@@ -220,7 +220,7 @@ void Engine::setBusChorusFeedback(int busId, float fb)
 
 void Engine::setBusChorusBaseDelay(int busId, float seconds)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->chorusParams.baseDelay.store(clampFinite(seconds, 0.001f, 0.05f, 0.01f), std::memory_order_relaxed);
     bus->chorusParams.version.fetch_add(1, std::memory_order_release);
@@ -230,7 +230,7 @@ void Engine::setBusChorusBaseDelay(int busId, float seconds)
 
 void Engine::setBusDistortionEnabled(int busId, bool enabled)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->distortionParams.enabled.store(enabled, std::memory_order_relaxed);
     bus->distortionParams.version.fetch_add(1, std::memory_order_release);
@@ -239,7 +239,7 @@ void Engine::setBusDistortionEnabled(int busId, bool enabled)
 
 void Engine::setBusDistortionMode(int busId, DistortionMode mode)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->distortionParams.mode.store(static_cast<int>(mode), std::memory_order_relaxed);
     bus->distortionParams.version.fetch_add(1, std::memory_order_release);
@@ -248,7 +248,7 @@ void Engine::setBusDistortionMode(int busId, DistortionMode mode)
 
 void Engine::setBusDistortionDrive(int busId, float drive)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->distortionParams.drive.store(clampFinite(drive, 0.1f, 100.0f, 1.0f), std::memory_order_relaxed);
     bus->distortionParams.version.fetch_add(1, std::memory_order_release);
@@ -256,7 +256,7 @@ void Engine::setBusDistortionDrive(int busId, float drive)
 
 void Engine::setBusDistortionMix(int busId, float mix)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->distortionParams.mix.store(clampFinite(mix, 0.0f, 1.0f, 1.0f), std::memory_order_relaxed);
     bus->distortionParams.version.fetch_add(1, std::memory_order_release);
@@ -264,7 +264,7 @@ void Engine::setBusDistortionMix(int busId, float mix)
 
 void Engine::setBusDistortionOutputGain(int busId, float gain)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->distortionParams.outputGain.store(clampFinite(gain, 0.0f, 2.0f, 1.0f), std::memory_order_relaxed);
     bus->distortionParams.version.fetch_add(1, std::memory_order_release);
@@ -272,7 +272,7 @@ void Engine::setBusDistortionOutputGain(int busId, float gain)
 
 void Engine::setBusDistortionCrushBits(int busId, float bits)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->distortionParams.crushBits.store(clampFinite(bits, 1.0f, 16.0f, 16.0f), std::memory_order_relaxed);
     bus->distortionParams.version.fetch_add(1, std::memory_order_release);
@@ -280,7 +280,7 @@ void Engine::setBusDistortionCrushBits(int busId, float bits)
 
 void Engine::setBusDistortionCrushRate(int busId, float rate)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->distortionParams.crushRate.store(clampFinite(rate, 0.01f, 1.0f, 1.0f), std::memory_order_relaxed);
     bus->distortionParams.version.fetch_add(1, std::memory_order_release);
@@ -290,7 +290,7 @@ void Engine::setBusDistortionCrushRate(int busId, float rate)
 
 void Engine::setBusJitEnabled(int busId, bool enabled)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->jitEnabled.store(enabled, std::memory_order_relaxed);
     if (enabled) {
@@ -300,13 +300,13 @@ void Engine::setBusJitEnabled(int busId, bool enabled)
 
 bool Engine::isBusJitEnabled(int busId) const
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     return bus ? bus->jitEnabled.load(std::memory_order_relaxed) : false;
 }
 
 bool Engine::isBusJitActive(int busId) const
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     return bus ? bus->jitActive.load(std::memory_order_relaxed) : false;
 }
 
@@ -348,7 +348,7 @@ void Engine::syncBusJitTopology(Bus& bus)
 
 void Engine::setBusEqEnabled(int busId, bool enabled)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->eqParams.enabled.store(enabled, std::memory_order_relaxed);
     bus->eqParams.version.fetch_add(1, std::memory_order_release);
@@ -356,7 +356,7 @@ void Engine::setBusEqEnabled(int busId, bool enabled)
 
 void Engine::setBusEqBandGain(int busId, int band, float gainDB)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus || band < 0 || band >= Equalizer::NUM_BANDS) return;
     bus->eqParams.bandGains[band].store(clampFinite(gainDB, -12.0f, 12.0f, 0.0f), std::memory_order_relaxed);
     bus->eqParams.version.fetch_add(1, std::memory_order_release);
@@ -364,111 +364,111 @@ void Engine::setBusEqBandGain(int busId, int band, float gainDB)
 
 void Engine::setBusEqMasterGain(int busId, float gainDB)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->eqParams.masterGain.store(clampFinite(gainDB, 0.0f, 11.0f, 0.0f), std::memory_order_relaxed);
     bus->eqParams.version.fetch_add(1, std::memory_order_release);
 }
 
 bool Engine::getBusReverbEnabled(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->reverbParams.enabled.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->reverbParams.enabled.load(std::memory_order_relaxed);
     return false;
 }
 
 float Engine::getBusReverbRoomSize(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->reverbParams.roomSize.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->reverbParams.roomSize.load(std::memory_order_relaxed);
     return 0.85f;
 }
 
 float Engine::getBusReverbDamping(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->reverbParams.damping.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->reverbParams.damping.load(std::memory_order_relaxed);
     return 0.5f;
 }
 
 float Engine::getBusReverbMix(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->reverbParams.mix.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->reverbParams.mix.load(std::memory_order_relaxed);
     return 0.3f;
 }
 
 bool Engine::getBusChorusEnabled(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->chorusParams.enabled.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->chorusParams.enabled.load(std::memory_order_relaxed);
     return false;
 }
 
 float Engine::getBusChorusRate(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->chorusParams.rate.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->chorusParams.rate.load(std::memory_order_relaxed);
     return 0.5f;
 }
 
 float Engine::getBusChorusDepth(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->chorusParams.depth.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->chorusParams.depth.load(std::memory_order_relaxed);
     return 0.005f;
 }
 
 float Engine::getBusChorusMix(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->chorusParams.mix.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->chorusParams.mix.load(std::memory_order_relaxed);
     return 0.5f;
 }
 
 float Engine::getBusChorusFeedback(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->chorusParams.feedback.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->chorusParams.feedback.load(std::memory_order_relaxed);
     return 0.0f;
 }
 
 float Engine::getBusChorusBaseDelay(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->chorusParams.baseDelay.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->chorusParams.baseDelay.load(std::memory_order_relaxed);
     return 0.01f;
 }
 
 bool Engine::getBusDistortionEnabled(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->distortionParams.enabled.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->distortionParams.enabled.load(std::memory_order_relaxed);
     return false;
 }
 
 DistortionMode Engine::getBusDistortionMode(int busId) const {
-    if (auto* bus = findBus(busId)) return static_cast<DistortionMode>(bus->distortionParams.mode.load(std::memory_order_relaxed));
+    if (auto bus = findBus(busId)) return static_cast<DistortionMode>(bus->distortionParams.mode.load(std::memory_order_relaxed));
     return DistortionMode::SoftClip;
 }
 
 float Engine::getBusDistortionDrive(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->distortionParams.drive.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->distortionParams.drive.load(std::memory_order_relaxed);
     return 1.0f;
 }
 
 float Engine::getBusDistortionMix(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->distortionParams.mix.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->distortionParams.mix.load(std::memory_order_relaxed);
     return 1.0f;
 }
 
 float Engine::getBusDistortionOutputGain(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->distortionParams.outputGain.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->distortionParams.outputGain.load(std::memory_order_relaxed);
     return 1.0f;
 }
 
 float Engine::getBusDistortionCrushBits(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->distortionParams.crushBits.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->distortionParams.crushBits.load(std::memory_order_relaxed);
     return 16.0f;
 }
 
 float Engine::getBusDistortionCrushRate(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->distortionParams.crushRate.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->distortionParams.crushRate.load(std::memory_order_relaxed);
     return 1.0f;
 }
 
 bool Engine::getBusEqEnabled(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->eqParams.enabled.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->eqParams.enabled.load(std::memory_order_relaxed);
     return false;
 }
 
 float Engine::getBusEqBandGain(int busId, int band) const {
-    if (auto* bus = findBus(busId)) {
+    if (auto bus = findBus(busId)) {
         if (band >= 0 && band < Equalizer::NUM_BANDS) return bus->eqParams.bandGains[band].load(std::memory_order_relaxed);
     }
     return 0.0f;
 }
 
 float Engine::getBusEqMasterGain(int busId) const {
-    if (auto* bus = findBus(busId)) return bus->eqParams.masterGain.load(std::memory_order_relaxed);
+    if (auto bus = findBus(busId)) return bus->eqParams.masterGain.load(std::memory_order_relaxed);
     return 0.0f;
 }
 
@@ -476,7 +476,7 @@ float Engine::getBusEqMasterGain(int busId) const {
 
 void Engine::setBusCompressorSidechain(int busId, int sidechainBusId)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     bus->compressorParams.sidechainBusId.store(sidechainBusId, std::memory_order_relaxed);
     bus->compressorParams.version.fetch_add(1, std::memory_order_release);
@@ -486,25 +486,25 @@ void Engine::setBusCompressorSidechain(int busId, int sidechainBusId)
 
 float Engine::getBusPeakL(int busId) const
 {
-    if (auto* b = findBus(busId)) return b->peakL.load(std::memory_order_relaxed);
+    if (auto b = findBus(busId)) return b->peakL.load(std::memory_order_relaxed);
     return 0.0f;
 }
 
 float Engine::getBusPeakR(int busId) const
 {
-    if (auto* b = findBus(busId)) return b->peakR.load(std::memory_order_relaxed);
+    if (auto b = findBus(busId)) return b->peakR.load(std::memory_order_relaxed);
     return 0.0f;
 }
 
 float Engine::getBusRmsL(int busId) const
 {
-    if (auto* b = findBus(busId)) return b->rmsL.load(std::memory_order_relaxed);
+    if (auto b = findBus(busId)) return b->rmsL.load(std::memory_order_relaxed);
     return 0.0f;
 }
 
 float Engine::getBusRmsR(int busId) const
 {
-    if (auto* b = findBus(busId)) return b->rmsR.load(std::memory_order_relaxed);
+    if (auto b = findBus(busId)) return b->rmsR.load(std::memory_order_relaxed);
     return 0.0f;
 }
 
@@ -532,7 +532,7 @@ void Engine::scheduleNoteOff(int voiceId, double when)
 
 void Engine::setBusEffectOrder(int busId, const EffectSlot* order, int count)
 {
-    auto* bus = findBus(busId);
+    auto bus = findBus(busId);
     if (!bus) return;
     int n = std::clamp(count, 0, Bus::NUM_EFFECT_SLOTS);
     bool named[Bus::NUM_EFFECT_SLOTS] = {};
@@ -553,19 +553,19 @@ void Engine::setBusEffectOrder(int busId, const EffectSlot* order, int count)
 
 void Engine::setVoiceBus(int voiceId, int busId)
 {
-    if (auto* v = findVoice(voiceId))
+    if (auto v = findVoice(voiceId))
         v->busId.store(busId, std::memory_order_relaxed);
 }
 
 void Engine::setPlaybackBus(int instanceId, int busId)
 {
-    if (auto* pb = findPlayback(instanceId))
+    if (auto pb = findPlayback(instanceId))
         pb->busId.store(busId, std::memory_order_relaxed);
 }
 
 void Engine::setVoiceSend(int voiceId, int sendBusId, float amount)
 {
-    if (auto* v = findVoice(voiceId)) {
+    if (auto v = findVoice(voiceId)) {
         v->sendBusId.store(sendBusId, std::memory_order_relaxed);
         v->sendAmount.store(clampFinite(amount, 0.0f, 1.0f, 0.0f), std::memory_order_relaxed);
     }
@@ -573,7 +573,7 @@ void Engine::setVoiceSend(int voiceId, int sendBusId, float amount)
 
 void Engine::setPlaybackSend(int instanceId, int sendBusId, float amount, float rampSeconds)
 {
-    if (auto* pb = findPlayback(instanceId)) {
+    if (auto pb = findPlayback(instanceId)) {
         pb->sendBusId.store(sendBusId, std::memory_order_relaxed);
         const float safeRamp = (std::isfinite(rampSeconds) && rampSeconds > 0.0f) ? rampSeconds : 0.0f;
         pb->sendRamp.set(pb->sendAmount, clampFinite(amount, 0.0f, 1.0f, 0.0f), safeRamp);
@@ -582,7 +582,7 @@ void Engine::setPlaybackSend(int instanceId, int sendBusId, float amount, float 
 
 void Engine::setBusSend(int busId, int sendBusId, float amount)
 {
-    if (auto* b = findBus(busId)) {
+    if (auto b = findBus(busId)) {
         b->sendBusId.store(sendBusId, std::memory_order_relaxed);
         b->sendAmount.store(clampFinite(amount, 0.0f, 1.0f, 0.0f), std::memory_order_relaxed);
     }

@@ -96,7 +96,7 @@ void Engine::setSpatialAirAbsorptionStrength(float strength)
 
 void Engine::setPlaybackSpatialAirAbsorption(int instanceId, bool enabled, bool waitForTable)
 {
-    auto* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return;
     if (enabled) {
         if (waitForTable) ensureAirTable();
@@ -151,10 +151,10 @@ void Engine::setSpatialMaxPropagationDelay(float seconds)
 void Engine::setPlaybackSpatialPropagationDelay(int instanceId, bool enabled)
 {
     std::lock_guard<std::mutex> lock(mediaWriteMutex_);
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return;
     if (enabled) {
-        AudioClip* clip = findClip(pb->clipId);
+        auto clip = findClip(pb->clipId);
         ensureDelayBuffer(*pb, clip ? clip->channels : 1);
     }
     pb->propagationDelay.store(enabled, std::memory_order_release);
@@ -162,7 +162,7 @@ void Engine::setPlaybackSpatialPropagationDelay(int instanceId, bool enabled)
 
 void Engine::resetPlaybackSpatialState(int instanceId, bool clearSynthState)
 {
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return;
     if (clearSynthState && pb->synth) {
         pb->synth->requestStateClear();
@@ -173,11 +173,11 @@ void Engine::resetPlaybackSpatialState(int instanceId, bool clearSynthState)
 void Engine::setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTap* taps, int count)
 {
     std::lock_guard<std::mutex> lock(mediaWriteMutex_);
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return;
     const int clamped = (taps && count > 0) ? std::min(count, kMaxEarlyReflections) : 0;
     if (clamped > 0) {
-        AudioClip* clip = findClip(pb->clipId);
+        auto clip = findClip(pb->clipId);
         ensureDelayBuffer(*pb, clip ? clip->channels : 1);
         pb->propagationDelay.store(true, std::memory_order_release);
     }
@@ -190,7 +190,7 @@ void Engine::setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTa
 
 void Engine::setPlaybackSpatialHrtf(int instanceId, int mode)
 {
-    ClipPlayback* pb = findPlayback(instanceId);
+    auto pb = findPlayback(instanceId);
     if (!pb) return;
     const int8_t clamped = mode < 0 ? static_cast<int8_t>(-1)
                                     : (mode > 0 ? static_cast<int8_t>(1) : static_cast<int8_t>(0));

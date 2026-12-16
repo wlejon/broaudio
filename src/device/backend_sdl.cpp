@@ -75,6 +75,7 @@ public:
             if (error) *error = SDL_GetError();
             return false;
         }
+        refreshLatency();
         return true;
     }
 
@@ -112,6 +113,7 @@ public:
                 }
             }
             out.latencySeconds = lat;
+            latencySeconds_.store(lat, std::memory_order_relaxed);
             out.periodFrames = static_cast<int>(
                 static_cast<double>(devFrames) * cfg_.sampleRate / devSpec.freq + 0.5);
         }
@@ -119,6 +121,34 @@ public:
             if (const char* n = SDL_GetAudioDeviceName(dev)) out.deviceName = n;
         }
         return out;
+    }
+
+    double latencySeconds() const noexcept override
+    {
+        return latencySeconds_.load(std::memory_order_relaxed);
+    }
+
+    void refreshLatency() const
+    {
+        if (!stream_) return;
+        SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(stream_);
+        SDL_AudioSpec devSpec{};
+        int devFrames = 0;
+        double lat = cfg_.sampleRate > 0
+            ? static_cast<double>(cfg_.periodFrames) / static_cast<double>(cfg_.sampleRate)
+            : 0.0;
+        if (dev != 0 && SDL_GetAudioDeviceFormat(dev, &devSpec, &devFrames)
+            && devFrames > 0 && devSpec.freq > 0) {
+            lat = static_cast<double>(devFrames) / static_cast<double>(devSpec.freq);
+            const int frameBytes = cfg_.channels * static_cast<int>(sizeof(float));
+            if (frameBytes > 0 && cfg_.sampleRate > 0) {
+                const int queuedBytes = SDL_GetAudioStreamQueued(stream_);
+                if (queuedBytes > 0) {
+                    lat += static_cast<double>(queuedBytes / frameBytes) / static_cast<double>(cfg_.sampleRate);
+                }
+            }
+        }
+        latencySeconds_.store(lat, std::memory_order_relaxed);
     }
 
     AudioStreamStats stats() const override
@@ -188,6 +218,7 @@ private:
     std::atomic<uint64_t> callbacks_{0};
     std::atomic<uint64_t> frames_{0};
     std::atomic<uint64_t> maxCallbackNs_{0};
+    mutable std::atomic<double> latencySeconds_{0.0};
 };
 
 class SdlBackend final : public AudioBackend {
@@ -255,6 +286,7 @@ public:
         // migrated by SDL and never land here.
         std::lock_guard<std::mutex> lock(streamsMutex_);
         for (SdlStream* s : streams_) {
+            s->refreshLatency();
             if (!s->specificDevice() || s->lostReported) continue;
             auto& set = known_[s->direction() == AudioDirection::Playback ? 0 : 1];
             if (set.count(std::to_string(s->specificDevice())) == 0) {

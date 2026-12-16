@@ -36,11 +36,12 @@ void Engine::setDelayMix(float m) { setBusDelayMix(MASTER_BUS_ID, m); }
 // Voice management — RCU for the list, atomics for parameters
 // ---------------------------------------------------------------------------
 
-Voice* Engine::findVoice(int id)
+std::shared_ptr<Voice> Engine::findVoice(int id)
 {
+    RcuDomain::ReadScope rcuScope(rcu_);
     auto currentVoices = voices_.load();
     for (auto& v : *currentVoices) {
-        if (v->id == id) return v.get();
+        if (v->id == id) return v;
     }
     return nullptr;
 }
@@ -95,13 +96,14 @@ void Engine::removeVoice(int id)
 
 void Engine::setWaveform(int id, Waveform wf)
 {
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->waveform.store(wf, std::memory_order_relaxed);
 }
 
 void Engine::setVoiceWavetable(int id, std::shared_ptr<const WavetableBank> bank)
 {
-    if (auto* v = findVoice(id)) {
+    std::lock_guard<std::mutex> lock(voiceWriteMutex_);
+    if (auto v = findVoice(id)) {
         v->waveform.store(Waveform::Wavetable, std::memory_order_relaxed);
         v->wavetable.store(std::move(bank), std::memory_order_release);
     }
@@ -110,28 +112,28 @@ void Engine::setVoiceWavetable(int id, std::shared_ptr<const WavetableBank> bank
 void Engine::setFrequency(int id, float freq)
 {
     if (!std::isfinite(freq)) return;
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->frequency.store(std::clamp(freq, 0.0f, 100000.0f), std::memory_order_relaxed);
 }
 
 void Engine::setGain(int id, float gain)
 {
     if (!std::isfinite(gain)) return;
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->gain.store(std::max(0.0f, gain), std::memory_order_relaxed);
 }
 
 void Engine::setVoicePan(int id, float pan)
 {
     if (!std::isfinite(pan)) return;
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->pan.store(std::clamp(pan, -1.0f, 1.0f), std::memory_order_relaxed);
 }
 
 void Engine::setVoicePitchBend(int id, float semitones)
 {
     if (!std::isfinite(semitones)) return;
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->pitchBend.store(semitones, std::memory_order_relaxed);
 }
 
@@ -161,7 +163,7 @@ void Engine::setLimiterRelease(float releaseMs)
 void Engine::setAttackTime(int id, float seconds)
 {
     if (!std::isfinite(seconds)) return;
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->attackRate.store(seconds > 0.0001f ? 1.0f / (seconds * static_cast<float>(sampleRate_)) : 1.0f,
                            std::memory_order_relaxed);
 }
@@ -169,7 +171,7 @@ void Engine::setAttackTime(int id, float seconds)
 void Engine::setDecayTime(int id, float seconds)
 {
     if (!std::isfinite(seconds)) return;
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->decayCoeff.store(seconds > 0.0001f
             ? std::exp(-3.0f / (seconds * static_cast<float>(sampleRate_)))
             : 0.0f, std::memory_order_relaxed);
@@ -178,14 +180,14 @@ void Engine::setDecayTime(int id, float seconds)
 void Engine::setSustainLevel(int id, float level)
 {
     if (!std::isfinite(level)) return;
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->sustainLevel.store(std::clamp(level, 0.0f, 1.0f), std::memory_order_relaxed);
 }
 
 void Engine::setReleaseTime(int id, float seconds)
 {
     if (!std::isfinite(seconds)) return;
-    if (auto* v = findVoice(id))
+    if (auto v = findVoice(id))
         v->releaseCoeff.store(seconds > 0.0001f
             ? std::exp(-3.0f / (seconds * static_cast<float>(sampleRate_)))
             : 0.0f, std::memory_order_relaxed);
@@ -193,7 +195,7 @@ void Engine::setReleaseTime(int id, float seconds)
 
 void Engine::setVoiceFilterEnabled(int id, bool enabled)
 {
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->filterEnabled.store(enabled, std::memory_order_relaxed);
         v->filterVersion.fetch_add(1, std::memory_order_release);
     }
@@ -201,7 +203,7 @@ void Engine::setVoiceFilterEnabled(int id, bool enabled)
 
 void Engine::setVoiceFilterType(int id, BiquadFilter::Type type)
 {
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->filterType.store(static_cast<int>(type), std::memory_order_relaxed);
         v->filterVersion.fetch_add(1, std::memory_order_release);
     }
@@ -210,7 +212,7 @@ void Engine::setVoiceFilterType(int id, BiquadFilter::Type type)
 void Engine::setVoiceFilterFrequency(int id, float freq)
 {
     if (!std::isfinite(freq)) return;
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->filterFrequency.store(std::clamp(freq, 20.0f, 20000.0f), std::memory_order_relaxed);
         v->filterVersion.fetch_add(1, std::memory_order_release);
     }
@@ -219,7 +221,7 @@ void Engine::setVoiceFilterFrequency(int id, float freq)
 void Engine::setVoiceFilterQ(int id, float q)
 {
     if (!std::isfinite(q)) return;
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->filterQ.store(std::clamp(q, 0.1f, 30.0f), std::memory_order_relaxed);
         v->filterVersion.fetch_add(1, std::memory_order_release);
     }
@@ -227,7 +229,7 @@ void Engine::setVoiceFilterQ(int id, float q)
 
 void Engine::setVoiceUnisonCount(int id, int count)
 {
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->unisonCount.store(std::clamp(count, 1, Voice::MAX_UNISON), std::memory_order_relaxed);
         v->unisonVersion.fetch_add(1, std::memory_order_release);
     }
@@ -236,7 +238,7 @@ void Engine::setVoiceUnisonCount(int id, int count)
 void Engine::setVoiceUnisonDetune(int id, float semitones)
 {
     if (!std::isfinite(semitones)) return;
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->unisonDetune.store(std::clamp(semitones, 0.0f, 2.0f), std::memory_order_relaxed);
         v->unisonVersion.fetch_add(1, std::memory_order_release);
     }
@@ -245,7 +247,7 @@ void Engine::setVoiceUnisonDetune(int id, float semitones)
 void Engine::setVoiceUnisonStereoWidth(int id, float width)
 {
     if (!std::isfinite(width)) return;
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->unisonStereoWidth.store(std::clamp(width, 0.0f, 1.0f), std::memory_order_relaxed);
         v->unisonVersion.fetch_add(1, std::memory_order_release);
     }
@@ -253,7 +255,7 @@ void Engine::setVoiceUnisonStereoWidth(int id, float width)
 
 void Engine::setVoiceNote(int id, int noteNumber, float velocity)
 {
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->modState.reset(noteNumber, velocity);
         v->modState.resetSyncedPhases(modMatrix_.lfoParamsArray());
     }
@@ -261,21 +263,21 @@ void Engine::setVoiceNote(int id, int noteNumber, float velocity)
 
 void Engine::setVoicePersistent(int id, bool persistent)
 {
-    if (auto* v = findVoice(id)) {
+    if (auto v = findVoice(id)) {
         v->persistent.store(persistent, std::memory_order_relaxed);
     }
 }
 
 void Engine::startVoice(int id, double when)
 {
-    if (auto* v = findVoice(id)) v->markStart(when);
+    if (auto v = findVoice(id)) v->markStart(when);
 }
 
 void Engine::stopVoice(int id, double when)
 {
     if (when > currentTime()) {
         scheduleNoteOff(id, when);
-    } else if (auto* v = findVoice(id)) {
+    } else if (auto v = findVoice(id)) {
         v->markRelease();
     }
 }
@@ -321,13 +323,14 @@ void Engine::setDopplerFactor(float factor)
 
 float Engine::getPlaybackDopplerRatio(int instanceId) const
 {
-    if (auto* pb = findPlayback(instanceId))
+    if (auto pb = findPlayback(instanceId))
         return pb->spatial.lastDopplerRatio.load(std::memory_order_relaxed);
     return 1.0f;
 }
 
 float Engine::getVoiceDopplerRatio(int voiceId) const
 {
+    RcuDomain::ReadScope rcuScope(rcu_);
     auto currentVoices = voices_.load();
     for (auto& v : *currentVoices) {
         if (v->id == voiceId)
@@ -376,22 +379,22 @@ static void setSpatialRolloff(SpatialSource& s, float r) { if (std::isfinite(r))
 static void setSpatialDistanceModel(SpatialSource& s, DistanceModel m) { s.distanceModel.store(static_cast<int>(m), std::memory_order_relaxed); }
 static void setSpatialOcclusion(SpatialSource& s, float occ) { if (std::isfinite(occ)) s.occlusion.store(std::clamp(occ, 0.0f, 1.0f), std::memory_order_relaxed); }
 
-void Engine::setVoiceSpatialEnabled(int id, bool enabled) { if (auto* v = findVoice(id)) setSpatialEnabled(v->spatial, enabled); }
-void Engine::setVoiceSpatialPosition(int id, float x, float y, float z) { if (auto* v = findVoice(id)) setSpatialPosition(v->spatial, x, y, z); }
-void Engine::setVoiceSpatialVelocity(int id, float x, float y, float z) { if (auto* v = findVoice(id)) setSpatialVelocity(v->spatial, x, y, z); }
-void Engine::setVoiceSpatialRefDistance(int id, float d) { if (auto* v = findVoice(id)) setSpatialRefDistance(v->spatial, d); }
-void Engine::setVoiceSpatialMaxDistance(int id, float d) { if (auto* v = findVoice(id)) setSpatialMaxDistance(v->spatial, d); }
-void Engine::setVoiceSpatialRolloff(int id, float r) { if (auto* v = findVoice(id)) setSpatialRolloff(v->spatial, r); }
-void Engine::setVoiceSpatialDistanceModel(int id, DistanceModel m) { if (auto* v = findVoice(id)) setSpatialDistanceModel(v->spatial, m); }
-void Engine::setVoiceSpatialOcclusion(int id, float occ) { if (auto* v = findVoice(id)) setSpatialOcclusion(v->spatial, occ); }
+void Engine::setVoiceSpatialEnabled(int id, bool enabled) { if (auto v = findVoice(id)) setSpatialEnabled(v->spatial, enabled); }
+void Engine::setVoiceSpatialPosition(int id, float x, float y, float z) { if (auto v = findVoice(id)) setSpatialPosition(v->spatial, x, y, z); }
+void Engine::setVoiceSpatialVelocity(int id, float x, float y, float z) { if (auto v = findVoice(id)) setSpatialVelocity(v->spatial, x, y, z); }
+void Engine::setVoiceSpatialRefDistance(int id, float d) { if (auto v = findVoice(id)) setSpatialRefDistance(v->spatial, d); }
+void Engine::setVoiceSpatialMaxDistance(int id, float d) { if (auto v = findVoice(id)) setSpatialMaxDistance(v->spatial, d); }
+void Engine::setVoiceSpatialRolloff(int id, float r) { if (auto v = findVoice(id)) setSpatialRolloff(v->spatial, r); }
+void Engine::setVoiceSpatialDistanceModel(int id, DistanceModel m) { if (auto v = findVoice(id)) setSpatialDistanceModel(v->spatial, m); }
+void Engine::setVoiceSpatialOcclusion(int id, float occ) { if (auto v = findVoice(id)) setSpatialOcclusion(v->spatial, occ); }
 
-void Engine::setPlaybackSpatialEnabled(int id, bool enabled) { if (auto* pb = findPlayback(id)) setSpatialEnabled(pb->spatial, enabled); }
-void Engine::setPlaybackSpatialPosition(int id, float x, float y, float z) { if (auto* pb = findPlayback(id)) setSpatialPosition(pb->spatial, x, y, z); }
-void Engine::setPlaybackSpatialVelocity(int id, float x, float y, float z) { if (auto* pb = findPlayback(id)) setSpatialVelocity(pb->spatial, x, y, z); }
-void Engine::setPlaybackSpatialRefDistance(int id, float d) { if (auto* pb = findPlayback(id)) setSpatialRefDistance(pb->spatial, d); }
-void Engine::setPlaybackSpatialMaxDistance(int id, float d) { if (auto* pb = findPlayback(id)) setSpatialMaxDistance(pb->spatial, d); }
-void Engine::setPlaybackSpatialRolloff(int id, float r) { if (auto* pb = findPlayback(id)) setSpatialRolloff(pb->spatial, r); }
-void Engine::setPlaybackSpatialDistanceModel(int id, DistanceModel m) { if (auto* pb = findPlayback(id)) setSpatialDistanceModel(pb->spatial, m); }
-void Engine::setPlaybackSpatialOcclusion(int id, float occ) { if (auto* pb = findPlayback(id)) setSpatialOcclusion(pb->spatial, occ); }
+void Engine::setPlaybackSpatialEnabled(int id, bool enabled) { if (auto pb = findPlayback(id)) setSpatialEnabled(pb->spatial, enabled); }
+void Engine::setPlaybackSpatialPosition(int id, float x, float y, float z) { if (auto pb = findPlayback(id)) setSpatialPosition(pb->spatial, x, y, z); }
+void Engine::setPlaybackSpatialVelocity(int id, float x, float y, float z) { if (auto pb = findPlayback(id)) setSpatialVelocity(pb->spatial, x, y, z); }
+void Engine::setPlaybackSpatialRefDistance(int id, float d) { if (auto pb = findPlayback(id)) setSpatialRefDistance(pb->spatial, d); }
+void Engine::setPlaybackSpatialMaxDistance(int id, float d) { if (auto pb = findPlayback(id)) setSpatialMaxDistance(pb->spatial, d); }
+void Engine::setPlaybackSpatialRolloff(int id, float r) { if (auto pb = findPlayback(id)) setSpatialRolloff(pb->spatial, r); }
+void Engine::setPlaybackSpatialDistanceModel(int id, DistanceModel m) { if (auto pb = findPlayback(id)) setSpatialDistanceModel(pb->spatial, m); }
+void Engine::setPlaybackSpatialOcclusion(int id, float occ) { if (auto pb = findPlayback(id)) setSpatialOcclusion(pb->spatial, occ); }
 
 } // namespace broaudio

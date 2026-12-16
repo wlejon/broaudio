@@ -181,7 +181,7 @@ bool Engine::reopenDevice()
 
 double Engine::outputLatencySeconds() const
 {
-    return outStream_ ? outStream_->info().latencySeconds : 0.0;
+    return outStream_ ? outStream_->latencySeconds() : 0.0;
 }
 
 double Engine::limiterLookaheadSeconds() const
@@ -266,7 +266,7 @@ void Engine::resetLimiterStats()
 
 double Engine::inputLatencySeconds() const
 {
-    return micStream_ ? micStream_->info().latencySeconds : 0.0;
+    return micStream_ ? micStream_->latencySeconds() : 0.0;
 }
 
 const char* Engine::audioBackendName() const

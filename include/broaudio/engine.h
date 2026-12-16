@@ -105,7 +105,7 @@ public:
     static constexpr int MASTER_BUS_ID = 0;
 
     /// Master bus mapping table helper: bus 0 is master
-    Bus* masterBus() const { return findBus(MASTER_BUS_ID); }
+    Bus* masterBus() const { return findBus(MASTER_BUS_ID).get(); }
 
     int createBus();                               // returns bus id, feeds into master
     void deleteBus(int busId);                     // cannot delete master
@@ -802,7 +802,7 @@ private:
 
     // RCU reclamation domain — must be declared before any AtomicSharedPtr
     // member so the slots can bind to it in their initializers.
-    RcuDomain rcu_;
+    mutable RcuDomain rcu_;
 
     // RCU voice list
     AtomicSharedPtr<const VoiceList> voices_{rcu_, std::make_shared<const VoiceList>()};
@@ -812,7 +812,7 @@ private:
     std::atomic<bool> voiceCleanupNeeded_{false};
     void reapFinishedVoicesLocked();
 
-    Voice* findVoice(int id);
+    std::shared_ptr<Voice> findVoice(int id);
 
     // RCU clip list
     AtomicSharedPtr<const ClipList> clips_{rcu_, std::make_shared<const ClipList>()};
@@ -824,8 +824,8 @@ private:
     int nextClipId_ = 1;
     int nextPlaybackId_ = 1;
 
-    AudioClip* findClip(int clipId) const;
-    ClipPlayback* findPlayback(int instanceId) const;
+    std::shared_ptr<AudioClip> findClip(int clipId) const;
+    std::shared_ptr<ClipPlayback> findPlayback(int instanceId) const;
 
     // Create a streaming clip + persistent playback pair (shared by
     // createStream and createStreamFromFile). Returns the playback id.
@@ -847,7 +847,7 @@ private:
     std::mutex busWriteMutex_;
     int nextBusId_ = 1;   // 0 is reserved for master
 
-    Bus* findBus(int busId) const;
+    std::shared_ptr<Bus> findBus(int busId) const;
 
     // JIT compilation service and topology sync
     JitCompiler jitCompiler_;

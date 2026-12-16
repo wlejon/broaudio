@@ -52,14 +52,14 @@ int Engine::playSynth(std::shared_ptr<const SynthGraph> graph, const SynthPlayOp
 
 void Engine::releaseSynth(int instanceId)
 {
-    if (ClipPlayback* pb = findPlayback(instanceId)) {
+    if (auto pb = findPlayback(instanceId)) {
         if (pb->synth) pb->synth->release();
     }
 }
 
 bool Engine::exciteSynth(int instanceId, const SynthExcitation& ev)
 {
-    if (ClipPlayback* pb = findPlayback(instanceId)) {
+    if (auto pb = findPlayback(instanceId)) {
         if (pb->synth) return pb->synth->pushExcitation(ev);
     }
     return false;
@@ -67,7 +67,7 @@ bool Engine::exciteSynth(int instanceId, const SynthExcitation& ev)
 
 bool Engine::seedSynthEnergy(int instanceId, uint8_t channel, float energy)
 {
-    if (ClipPlayback* pb = findPlayback(instanceId)) {
+    if (auto pb = findPlayback(instanceId)) {
         if (pb->synth) return pb->synth->seedEnergy(channel, energy);
     }
     return false;
@@ -75,7 +75,7 @@ bool Engine::seedSynthEnergy(int instanceId, uint8_t channel, float energy)
 
 bool Engine::reconfigureSynth(int instanceId, const SynthTrigger& trigger)
 {
-    if (ClipPlayback* pb = findPlayback(instanceId)) {
+    if (auto pb = findPlayback(instanceId)) {
         if (pb->synth) {
             pb->synth->reconfigure(trigger);
             return true;

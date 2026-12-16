@@ -42,16 +42,49 @@ std::string resolveAudioPath(const std::string& path) {
     return r ? r(path) : path;
 }
 
+std::filesystem::path canonicalizeForAccess(const std::filesystem::path& input) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path cur = fs::absolute(input, ec);
+    if (ec) cur = input;
+    for (int hop = 0; hop < 40; ++hop) {
+        fs::path resolved;
+        bool restarted = false;
+        for (auto it = cur.begin(); it != cur.end(); ++it) {
+            const fs::path& comp = *it;
+            if (comp == "." || comp.empty()) continue;
+            if (comp == "..") {
+                if (resolved.has_relative_path()) resolved = resolved.parent_path();
+                continue;
+            }
+            resolved /= comp;
+            if (!resolved.has_relative_path()) continue;
+            ec.clear();
+            const fs::file_status st = fs::symlink_status(resolved, ec);
+            if (!ec && fs::is_symlink(st)) {
+                const fs::path target = fs::read_symlink(resolved, ec);
+                if (!ec) {
+                    fs::path next = target.is_absolute() ? target : (resolved.parent_path() / target);
+                    ++it;
+                    for (; it != cur.end(); ++it) next /= *it;
+                    cur = std::move(next);
+                    restarted = true;
+                    break;
+                }
+            }
+        }
+        if (!restarted) return resolved.empty() ? cur.lexically_normal() : resolved.lexically_normal();
+    }
+    return cur.lexically_normal();
+}
+
 AudioPath ask(std::string resolved, ev::AccessKind kind) {
     AudioPath out;
     out.resolved = std::move(resolved);
     if (!ev::accessGateActive()) return out;
     namespace fs = std::filesystem;
     fs::path p(std::u8string(out.resolved.begin(), out.resolved.end()));
-    std::error_code ec;
-    fs::path abs = fs::absolute(p, ec);
-    if (ec) abs = p;
-    const std::u8string u8 = abs.lexically_normal().u8string();
+    const std::u8string u8 = canonicalizeForAccess(p).u8string();
     out.subject.assign(u8.begin(), u8.end());
     out.refusal = ev::checkAccess(kind, out.subject);
     return out;

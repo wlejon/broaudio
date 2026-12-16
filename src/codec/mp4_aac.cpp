@@ -20,6 +20,10 @@ bool looksLikeMp4(const uint8_t* head, size_t size)
 
 namespace {
 
+constexpr uint32_t kMaxMp4Packets = 16u * 1024u * 1024u;
+constexpr uint32_t kMaxAacPacketBytes = 1u * 1024u * 1024u;
+constexpr uint64_t kMaxSilenceFallbackFrames = 65536u;
+
 struct Packet {
     uint64_t offset = 0;
     uint32_t size = 0;
@@ -87,6 +91,10 @@ struct Mp4AacDecoder::Impl {
             return fail("corrupt MP4 file (no AAC configuration or no samples)");
         }
         const MP4D_track_t& tr = mp4.track[track];
+        if (tr.sample_count > kMaxMp4Packets) {
+            MP4D_close(&mp4);
+            return fail("MP4 audio track exceeds maximum packet count");
+        }
         std::vector<uint8_t> asc(tr.dsi, tr.dsi + tr.dsi_bytes);
         timescale = tr.timescale ? tr.timescale : info.mediaTimescale;
         packets.reserve(tr.sample_count);
@@ -95,6 +103,10 @@ struct Mp4AacDecoder::Impl {
             unsigned bytes = 0, ts = 0, dur = 0;
             const MP4D_file_offset_t off = MP4D_frame_offset(&mp4, static_cast<unsigned>(track), s, &bytes, &ts, &dur);
             if (!bytes) continue;
+            if (bytes > kMaxAacPacketBytes) {
+                MP4D_close(&mp4);
+                return fail("corrupt MP4 file (AAC packet exceeds maximum size)");
+            }
             packets.push_back(Packet{static_cast<uint64_t>(off), bytes, t});
             t += dur ? dur : 1024;
         }
@@ -173,7 +185,9 @@ struct Mp4AacDecoder::Impl {
             const size_t i = next++;
             if (!loadPacket(i) || !dec->decode(buf.data(), buf.size(), pcm) || pcm.empty()) {
                 const uint64_t end = i + 1 < packets.size() ? packets[i + 1].time : endTime;
-                const uint64_t frames = toFrames(end) - toFrames(packets[i].time);
+                const uint64_t f0 = toFrames(packets[i].time);
+                const uint64_t f1 = toFrames(end);
+                const uint64_t frames = f1 > f0 ? std::min<uint64_t>(f1 - f0, kMaxSilenceFallbackFrames) : 0;
                 pcm.assign(static_cast<size_t>(frames) * channels, 0.0f);
             }
         }

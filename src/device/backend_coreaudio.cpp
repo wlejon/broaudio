@@ -184,6 +184,10 @@ public:
         return out;
     }
 
+    double latencySeconds() const noexcept override {
+        return latencySeconds_.load(std::memory_order_relaxed);
+    }
+
     AudioStreamStats stats() const override {
         AudioStreamStats s;
         s.callbacks = callbacks_.load(std::memory_order_relaxed);

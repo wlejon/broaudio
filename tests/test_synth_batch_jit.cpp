@@ -6,6 +6,7 @@
 #include "broaudio/engine.h"
 #include "broaudio/synth/synth_graph.h"
 #include "../src/synth/synth_batch_jit.h"
+#include <brass/target/host_cpu.hpp>
 
 #include <chrono>
 #include <cmath>
@@ -67,6 +68,12 @@ void test_eight_lane_parity()
     const bool compiled = graph->precompile();
     std::printf("test_synth_batch_jit: compiled=%d\n", compiled ? 1 : 0);
     if (!compiled) return; // Build without JIT backend
+    // The 8-lane batch kernel is AVX2 code (synth_batch_jit.cpp); elsewhere
+    // (arm64) no batch is built and every voice renders alone.
+    if (!brass::host_has_avx2()) {
+        std::printf("test_synth_batch_jit: no AVX2 on this host, no batch kernel to test\n");
+        return;
+    }
 
     constexpr int kFs = 48000;
     constexpr int kLanes = 8;
@@ -203,7 +210,7 @@ void test_engine_live_batching_and_throughput()
     for (int b = 0; b < 4; ++b) eng.renderBlock(kBlock);
     const uint64_t b1 = broaudio::batchedSynthVoiceBlocks();
     std::printf("Engine live batched voice-blocks: %llu\n", static_cast<unsigned long long>(b1 - b0));
-    CHECK(b1 > b0);
+    CHECK(b1 > b0 || !brass::host_has_avx2());  // no batch kernel without AVX2
     eng.shutdown();
 }
 

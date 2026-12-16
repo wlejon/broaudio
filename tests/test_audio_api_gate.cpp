@@ -42,11 +42,12 @@ std::string utf8(const fs::path& p) {
     return std::string(u.begin(), u.end());
 }
 
-// The path as the gate is handed it.
-// As the gate is asked: canonical, symlinks resolved (on macOS the temp
-// directory is under /var, a link to /private/var).
+// The path as the gate is handed it. main() roots every path at the
+// canonical temp directory, so no link (macOS's /var, a link to
+// /private/var) or Windows short name (RUNNER~1) is left for the gate's
+// link resolution to change.
 std::string gatePath(const fs::path& p) {
-    return utf8(fs::weakly_canonical(fs::absolute(p)));
+    return utf8(fs::absolute(p).lexically_normal());
 }
 
 std::string jsStr(const fs::path& p) {
@@ -99,7 +100,7 @@ std::string refusal(const fs::path& p) {
 int main() {
     std::cout << "Running broaudio API access-gate test..." << std::endl;
 
-    const fs::path root = fs::temp_directory_path() / "broaudio_api_gate";
+    const fs::path root = fs::weakly_canonical(fs::temp_directory_path()) / "broaudio_api_gate";
     const fs::path ok = root / "ok";
     const fs::path hidden = root / "hidden";
     std::error_code ec;

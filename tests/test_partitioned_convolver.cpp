@@ -178,8 +178,10 @@ TEST(three_second_stereo_tail_cost) {
                 runMs * 1000.0 / (seconds * sr / 128.0));
     // A generous ceiling that still catches an accidental O(N^2) path.
 #if defined(BROAUDIO_COVERAGE_BUILD) || defined(__COVERAGE__)
-    // Coverage instrumentation slows the loop (measured ~0.30 of real time in CI).
-    ASSERT_LT(runMs / (seconds * 1000.0), 0.50);
+    // Coverage instrumentation at -O0 slows the loop (0.30 to 0.51 of real
+    // time on CI runners); a direct convolution of this IR is many times
+    // real time even optimized, so real time still catches it.
+    ASSERT_LT(runMs / (seconds * 1000.0), 1.0);
 #else
     ASSERT_LT(runMs / (seconds * 1000.0), 0.25);
 #endif

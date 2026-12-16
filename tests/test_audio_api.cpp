@@ -18,6 +18,11 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace ev = bronze::embed;
 using Value = bronze::Value;
@@ -330,7 +335,12 @@ static void test_ear_script() {
     std::cout << "[4/4] bro.ear via bronze eval..." << std::endl;
 
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "broaudio_test_ear";
+#ifdef _WIN32
+    const long long pid = static_cast<long long>(_getpid());
+#else
+    const long long pid = static_cast<long long>(getpid());
+#endif
+    const fs::path dir = fs::temp_directory_path() / ("broaudio_test_ear_" + std::to_string(pid));
     fs::create_directories(dir);
     const std::string wavPath = (dir / "tone.wav").generic_string();
     const std::string pngPath = (dir / "pair.png").generic_string();

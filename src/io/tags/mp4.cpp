@@ -342,7 +342,7 @@ bool readMp4(ByteSource& src, AudioTags& t)
         t.duration = double(info.movieDuration) / info.movieTimescale;
 
     if (info.avgBitrate) t.bitrate = static_cast<int>(std::min<uint32_t>(info.avgBitrate, 0x7fffffff));
-    else if (t.duration > 0 && info.mdatBytes) t.bitrate = static_cast<int>(double(info.mdatBytes) * 8 / t.duration + 0.5);
+    else if (t.duration > 0 && info.mdatBytes) t.bitrate = clampBitrate(double(info.mdatBytes), t.duration);
     return true;
 }
 

@@ -105,7 +105,7 @@ bool readMp3(ByteSource& src, AudioTags& t)
             if (frames) {
                 t.duration = double(frames) * h.samples / h.sampleRate;
                 const double b2 = bytes ? double(bytes) : double(audio);
-                if (t.duration > 0) t.bitrate = static_cast<int>(b2 * 8 / t.duration + 0.5);
+                if (t.duration > 0) t.bitrate = clampBitrate(b2, t.duration);
                 return true;
             }
         }
@@ -116,7 +116,7 @@ bool readMp3(ByteSource& src, AudioTags& t)
         const uint32_t frames = be32(f + 36 + 14);
         if (frames) {
             t.duration = double(frames) * h.samples / h.sampleRate;
-            if (t.duration > 0) t.bitrate = static_cast<int>(double(bytes ? bytes : audio) * 8 / t.duration + 0.5);
+            if (t.duration > 0) t.bitrate = clampBitrate(double(bytes ? bytes : audio), t.duration);
             return true;
         }
     }
@@ -162,7 +162,7 @@ bool readMp3(ByteSource& src, AudioTags& t)
     }
     if (samples) {
         t.duration = double(samples) / h.sampleRate;
-        t.bitrate = static_cast<int>(double(bytes) * 8 / t.duration + 0.5);
+        t.bitrate = clampBitrate(double(bytes), t.duration);
     }
     return true;
 }

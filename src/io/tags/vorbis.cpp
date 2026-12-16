@@ -164,10 +164,10 @@ bool readFlac(ByteSource& src, AudioTags& t)
         if (last) break;
     }
     fillEmpty(t, id3);
-    if (t.sampleRate && total) {
+    if (t.sampleRate > 0 && total) {
         t.duration = double(total) / t.sampleRate;
         const uint64_t audio = src.size() > o ? src.size() - o : 0;
-        t.bitrate = static_cast<int>(double(audio) * 8 / t.duration + 0.5);
+        t.bitrate = clampBitrate(double(audio), t.duration);
     }
     return true;
 }

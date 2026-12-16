@@ -124,9 +124,9 @@ bool readOgg(ByteSource& src, AudioTags& t)
             readVorbisComments(c.data() + 8, c.size() - 8, t);
     }
     const uint64_t g = lastGranule(src, serial);
-    if (g && t.sampleRate) {
+    if (g && t.sampleRate > 0) {
         t.duration = double(g > preskip ? g - preskip : 0) / t.sampleRate;
-        if (t.duration > 0) t.bitrate = static_cast<int>(double(src.size()) * 8 / t.duration + 0.5);
+        if (t.duration > 0) t.bitrate = clampBitrate(double(src.size()), t.duration);
     }
     return true;
 }

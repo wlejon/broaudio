@@ -98,6 +98,8 @@ target_include_directories(test_reference_box PRIVATE ${PROJECT_SOURCE_DIR}/src)
 # Real-device measurement tool (latency, xruns, device events); not a test.
 add_executable(audio_device_probe audio_device_probe.cpp)
 target_link_libraries(audio_device_probe PRIVATE broaudio)
+add_executable(audio_loopback_probe audio_loopback_probe.cpp)
+target_link_libraries(audio_loopback_probe PRIVATE broaudio)
 
 # JIT audio bus pipeline test (requires Brass JIT backend)
 if(BROAUDIO_HAS_JIT)

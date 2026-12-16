@@ -179,6 +179,11 @@ public:
         latencySeconds_.store(
             streamLatencySec_ + static_cast<double>(bufferFrames_) / static_cast<double>(cfg_.sampleRate),
             std::memory_order_relaxed);
+        // (Where an output's delay comes from: this stream's buffer, and what
+        // the Windows audio engine and the endpoint add, as Windows says.)
+        log(LogLevel::Info, "broaudio: wasapi buffer %u frames (%.1f ms), period %.1f ms (min %.1f), stream latency %.1f ms",
+            bufFrames, 1000.0 * bufFrames / cfg_.sampleRate, defPeriod * 1e-4, minPeriod * 1e-4,
+            1000.0 * streamLatencySec_);
         return true;
     }
 

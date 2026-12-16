@@ -453,7 +453,9 @@ void Engine::sourceStream(ClipPlayback* pb, AudioClip* clip, float rate, int num
             underruns++;
         }
     }
-    pb->playPos.store(rf, std::memory_order_relaxed);
+    // Release pairs with FileStreamRunner::step()'s acquire load of playPos so
+    // the producer cannot overwrite ring slots until this block's reads finish.
+    pb->playPos.store(rf, std::memory_order_release);
     if (underruns > 0)
         clip->streamUnderrunFrames.fetch_add(static_cast<uint64_t>(underruns),
                                              std::memory_order_relaxed);

@@ -178,7 +178,9 @@ bool FileStreamRunner::step()
     const uint64_t cap = static_cast<uint64_t>(clip_->ringFrames);
 
     uint64_t wf = clip_->writeFrames.load(std::memory_order_relaxed);
-    uint64_t rf = playback_->playPos.load(std::memory_order_relaxed);
+    // Acquire pairs with Engine::sourceStream()'s release store of playPos so
+    // ring slot writes happen-after the mixer has finished reading those slots.
+    uint64_t rf = playback_->playPos.load(std::memory_order_acquire);
     uint64_t buffered = wf > rf ? wf - rf : 0;
     uint64_t space = cap > buffered ? cap - buffered : 0;
 

@@ -925,8 +925,16 @@ private:
     std::atomic<bool> micCapturing_{false};
     std::atomic<double> outputLatencyOffsetSec_{0.0};
     // Seq-lock playout clock snapshot published after each rendered chunk.
+    // Atomic fields make concurrent seqlock reads/writes C++20 data-race-free.
+    struct AtomicPlayoutClock {
+        std::atomic<uint64_t> samplePos{0};
+        std::atomic<int> sampleRate{44100};
+        std::atomic<double> steadyTimeMs{0.0};
+        std::atomic<double> totalLatencySeconds{0.0};
+        std::atomic<bool> realtime{false};
+    };
     mutable std::atomic<uint32_t> clockSeq_{0};
-    PlayoutClockSnapshot clockSnap_{};
+    AtomicPlayoutClock clockSnap_{};
     void publishPlayoutClock(bool realtime) noexcept;
 
     AnalysisBuffer outputBuffer_{16384};

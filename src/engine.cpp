@@ -212,12 +212,13 @@ void Engine::publishPlayoutClock(bool realtime) noexcept
     const uint64_t samples = samplesGenerated_.load(std::memory_order_relaxed);
     const double totalLat = totalPlayoutLatencySeconds();
     const uint32_t seq = clockSeq_.load(std::memory_order_relaxed);
-    clockSeq_.store(seq + 1, std::memory_order_release);
-    clockSnap_.samplePos = samples;
-    clockSnap_.sampleRate = sampleRate_;
-    clockSnap_.steadyTimeMs = nowMs;
-    clockSnap_.totalLatencySeconds = totalLat;
-    clockSnap_.realtime = realtime;
+    clockSeq_.store(seq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    clockSnap_.samplePos.store(samples, std::memory_order_relaxed);
+    clockSnap_.sampleRate.store(sampleRate_, std::memory_order_relaxed);
+    clockSnap_.steadyTimeMs.store(nowMs, std::memory_order_relaxed);
+    clockSnap_.totalLatencySeconds.store(totalLat, std::memory_order_relaxed);
+    clockSnap_.realtime.store(realtime, std::memory_order_relaxed);
     clockSeq_.store(seq + 2, std::memory_order_release);
 }
 
@@ -227,8 +228,13 @@ PlayoutClockSnapshot Engine::playoutClockSnapshot() const
     for (int attempt = 0; attempt < 8; ++attempt) {
         const uint32_t s1 = clockSeq_.load(std::memory_order_acquire);
         if (s1 & 1u) continue;
-        snap = clockSnap_;
-        const uint32_t s2 = clockSeq_.load(std::memory_order_acquire);
+        snap.samplePos = clockSnap_.samplePos.load(std::memory_order_relaxed);
+        snap.sampleRate = clockSnap_.sampleRate.load(std::memory_order_relaxed);
+        snap.steadyTimeMs = clockSnap_.steadyTimeMs.load(std::memory_order_relaxed);
+        snap.totalLatencySeconds = clockSnap_.totalLatencySeconds.load(std::memory_order_relaxed);
+        snap.realtime = clockSnap_.realtime.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = clockSeq_.load(std::memory_order_relaxed);
         if (s1 == s2) {
             if (s1 == 0) {
                 snap.samplePos = samplesGenerated_.load(std::memory_order_relaxed);

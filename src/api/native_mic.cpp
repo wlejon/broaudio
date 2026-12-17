@@ -549,10 +549,23 @@ void installMic() {
             return ev::throwError("bro.mic.start: addMicTap failed");
         }
 
+        bool opened = true;
         if (live && !e->isMicCapturing()) {
-            e->startMicCapture();
+            opened = e->startMicCapture();
         }
         ms.active = true;
+        // No microphone could be opened (no capture device, or an audio backend
+        // without capture, as headless has): the tap stays for feed(), and
+        // onError hears why, so a live source does not wait in silence.
+        if (!opened && ev::isFunction(ms.onError.get())) {
+            const char* backend = e->audioBackendName();
+            ev::Persistent onError{ms.onError.get()};
+            ev::Persistent err{ev::newAccessError(std::string("bro.mic.start: no microphone could be opened (audio backend: ") +
+                                                      (backend ? backend : "none") + ")",
+                                                  "ENODEV")};
+            Value arg = err.get();
+            ev::call(onError.get(), ev::undefined(), std::span<const Value>(&arg, 1));
+        }
         return ev::undefined();
     });
 

@@ -1,6 +1,7 @@
 // `bro.ear`: offline analysis of a finished clip (include/broaudio/ear/ear.h)
 // for scripts that judge a sound from numbers and pictures: measure(),
-// transcribe(), compare() and spectrogram(); fit() (host_audio_ear_fit.cpp)
+// transcribe(), compare() and spectrogram(), and load() for the decoded
+// samples themselves; fit() (host_audio_ear_fit.cpp)
 // searches a SynthGraph's parameters against them.
 //
 // A clip argument is any of
@@ -288,6 +289,25 @@ Value transcribeFn(Value, std::span<const Value> a) {
     return r.get();
 }
 
+// load(clip, opts?): the clip as the analyses see it, mono at its own rate.
+// The one decoder a Worker has (AudioContext lives on the main thread only).
+Value loadFn(Value, std::span<const Value> a) {
+    if (a.empty()) return ev::throwTypeError("bro.ear.load(clip, opts?): clip is required");
+    ev::Persistent clip(a[0]);
+    ev::Persistent opts(a.size() > 1 ? a[1] : ev::undefined());
+    ClipArg c;
+    if (!readClip(clip.get(), optRate(opts.get()), "bro.ear.load", c)) return ev::undefined();
+    ObjectBuilder r;
+    {
+        ev::Persistent arr(makeFloat32Array(c.clip.samples));
+        r.set("samples", arr.get());
+    }
+    r.set("sampleRate", static_cast<double>(c.clip.sampleRate));
+    r.set("channels", 1.0);
+    r.set("duration", c.clip.duration());
+    return r.get();
+}
+
 Value compareFn(Value, std::span<const Value> a) {
     if (a.size() < 2) return ev::throwTypeError("bro.ear.compare(clip, reference, opts?): two clips are required");
     ev::Persistent clip(a[0]);
@@ -503,6 +523,7 @@ void installEar() {
     ObjectBuilder earObj = ev::isObject(earVal) ? ObjectBuilder(earVal) : ObjectBuilder();
     earObj.def("measure", 2, measureFn);
     earObj.def("transcribe", 2, transcribeFn);
+    earObj.def("load", 2, loadFn);
     earObj.def("compare", 3, compareFn);
     earObj.def("spectrogram", 2, spectrogramFn);
     registerEarFit(earObj);

@@ -819,6 +819,7 @@ Value launchClipLoad(const std::string& resolvedPath);
 // Join every outstanding job without touching JS (shutdownAudio).
 void shutdownAsyncJobs();
 void shutdownActiveMic();
+void shutdownActiveLoopback();
 // Wavetable bank registry helpers
 std::shared_ptr<broaudio::WavetableBank> findWavetable(int id);
 int registerWavetable(std::shared_ptr<broaudio::WavetableBank> bank);

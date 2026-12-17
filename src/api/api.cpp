@@ -41,6 +41,7 @@ void shutdownAudio() {
     // Background clip loads hold the engine pointer: join them before the
     // engine they decode into goes away.
     shutdownActiveMic();
+    shutdownActiveLoopback();
     shutdownAsyncJobs();
     shutdownLiveParams();
     if (s_defaultEngine) {

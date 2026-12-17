@@ -6,6 +6,7 @@
 
 #include <broaudio/capture_gate.h>
 #include <broaudio/engine.h>
+#include <broaudio/loopback_capture.h>
 #include <broaudio/mic_tap.h>
 
 #include <algorithm>
@@ -165,7 +166,64 @@ MicState& micState() {
     return *m;
 }
 
+// The capture thread's staging for bro.loopback: the OS hands buffers of its
+// own size; this cuts them into chunkFrames-long chunks for the ring. Touched
+// only by the capture thread, sized before the capture starts.
+struct LoopbackChunker {
+    explicit LoopbackChunker(int frames) : buf(static_cast<size_t>(frames), 0.0f) {}
+    std::vector<float> buf;
+    size_t fill = 0;
+    void push(MicSession& sess, const float* s, int n) {
+        while (n > 0) {
+            const size_t take = std::min(buf.size() - fill, static_cast<size_t>(n));
+            std::copy(s, s + take, buf.data() + fill);
+            fill += take;
+            s += take;
+            n -= static_cast<int>(take);
+            if (fill == buf.size()) {
+                sess.write(buf.data(), static_cast<int>(fill));
+                fill = 0;
+            }
+        }
+    }
+};
+
+// bro.loopback: what the machine plays (its mix, or one app's), as bro.mic
+// delivers the microphone, alongside it.
+struct LoopbackState {
+    MicState mic;
+    std::unique_ptr<broaudio::LoopbackCapture> cap;
+    int rate = 0;
+};
+
+LoopbackState& loopbackState() {
+    static auto* l = new LoopbackState();
+    return *l;
+}
+
 } // namespace
+
+void shutdownActiveLoopback() {
+    auto& lb = loopbackState();
+    // Joins the capture thread: no callback runs after this.
+    if (lb.cap) lb.cap->stop();
+    lb.cap.reset();
+    lb.mic.onChunk.set(ev::undefined());
+    lb.mic.onError.set(ev::undefined());
+    lb.mic.session.reset();
+    lb.mic.active = false;
+    lb.rate = 0;
+}
+
+static void revokeActiveLoopback(const std::string& refusal) {
+    auto& lb = loopbackState();
+    ev::Persistent onError{lb.mic.onError.get()};
+    shutdownActiveLoopback();
+    if (!ev::isFunction(onError.get())) return;
+    ev::Persistent err{ev::newAccessError(refusal, "EACCES")};
+    Value arg = err.get();
+    ev::call(onError.get(), ev::undefined(), std::span<const Value>(&arg, 1));
+}
 
 void shutdownActiveMic();
 
@@ -199,14 +257,10 @@ void shutdownActiveMic() {
     mic.active = false;
 }
 
-void drainMicChunks() {
-    // The host's once-per-frame call into broaudio: settle background clip
-    // loads here too (api.h tickAsyncJobs), so createClipFromFileAsync
-    // resolves without the host pumping a second thing.
-    tickAsyncJobs();
-    auto& mic = micState();
+// Hands a capture's new chunks to its onChunk (bro.mic's, or bro.loopback's).
+static void drainSession(MicState& mic) {
     if (!mic.active || !mic.session) return;
-    // Held for the whole batch: a chunk callback may stop or restart the mic.
+    // Held for the whole batch: a chunk callback may stop or restart the capture.
     std::shared_ptr<MicSession> sess = mic.session;
     uint64_t w = sess->writeCount.load(std::memory_order_acquire);
     if (w == sess->lastFired) return;
@@ -222,8 +276,8 @@ void drainMicChunks() {
     }
     std::vector<float> chunkBuf;
     for (uint64_t i = start; i < w; ++i) {
-        // A chunk callback may have called bro.mic.stop() (or restarted
-        // with a new handler): stop delivering the old batch then.
+        // A chunk callback may have called stop() (or restarted with a new
+        // handler): stop delivering the old batch then.
         if (!mic.active || mic.session != sess || !ev::isFunction(mic.onChunk.get()))
             return;
         sess->lastFired = i + 1;
@@ -245,6 +299,140 @@ void drainMicChunks() {
         Value chunkVal = o.get();
         ev::call(mic.onChunk.get(), ev::undefined(), std::span<const Value>(&chunkVal, 1));
     }
+}
+
+void drainMicChunks() {
+    // The host's once-per-frame call into broaudio: settle background clip
+    // loads here too (api.h tickAsyncJobs), so createClipFromFileAsync
+    // resolves without the host pumping a second thing.
+    tickAsyncJobs();
+    drainSession(micState());
+    drainSession(loopbackState().mic);
+}
+
+// bro.loopback: start({ source, chunkFrames, targetRate, samples, onChunk, onError }),
+// stop, isActive, supported, apps, rate, stats. Chunks as bro.mic's.
+static Value makeLoopbackApi() {
+    ObjectBuilder lb;
+
+    lb.def("start", 1, [](Value, std::span<const Value> a) -> Value {
+        if (!broaudio::LoopbackCapture::isSupported()) {
+            return ev::throwError("bro.loopback.start: this platform cannot capture what it plays");
+        }
+        int chunkFrames = 1024;
+        int targetRate = 0;
+        bool samples = false;
+        broaudio::LoopbackConfig cfg;
+        cfg.mode = broaudio::LoopbackMode::SystemOutput;
+        cfg.mono = true;
+        ev::Persistent onChunkCb;
+        ev::Persistent onErrorCb;
+        if (!a.empty() && ev::isObject(a[0])) {
+            const Value& opt = a[0];
+            Value cf = ev::getProperty(opt, "chunkFrames");
+            if (!ev::isUndefined(cf) && !ev::isObject(cf)) chunkFrames = saturateI32(ev::toDouble(cf));
+            Value tr = ev::getProperty(opt, "targetRate");
+            if (!ev::isUndefined(tr) && !ev::isObject(tr)) targetRate = saturateI32(ev::toDouble(tr));
+            Value sampV = ev::getProperty(opt, "samples");
+            if (ev::isBool(sampV)) samples = ev::toBool(sampV);
+            Value cb = ev::getProperty(opt, "onChunk");
+            if (ev::isFunction(cb)) onChunkCb.set(cb);
+            Value eb = ev::getProperty(opt, "onError");
+            if (ev::isFunction(eb)) onErrorCb.set(eb);
+            // source: 'system' (the default), or { pid, exclude } for one app's
+            // audio (or everything but it).
+            Value src = ev::getProperty(opt, "source");
+            if (ev::isObject(src)) {
+                Value pid = ev::getProperty(src, "pid");
+                if (ev::isUndefined(pid) || ev::isObject(pid) || ev::toDouble(pid) <= 0) {
+                    return ev::throwError("bro.loopback.start: source.pid must be an app's process id (bro.loopback.apps())");
+                }
+                cfg.pid = static_cast<std::uint32_t>(ev::toDouble(pid));
+                Value ex = ev::getProperty(src, "exclude");
+                cfg.mode = (ev::isBool(ex) && ev::toBool(ex)) ? broaudio::LoopbackMode::ProcessExclude
+                                                                : broaudio::LoopbackMode::ProcessInclude;
+            } else if (!ev::isUndefined(src) && !(ev::isString(src) && ev::toUtf8(src) == "system")) {
+                return ev::throwError("bro.loopback.start: source is 'system' or { pid, exclude }");
+            }
+        }
+        constexpr int kMaxChunkFrames = 1 << 20;
+        constexpr int kMaxTargetRate = 768000;
+        if (chunkFrames <= 0 || targetRate < 0) {
+            return ev::throwError("bro.loopback.start: chunkFrames must be > 0 and targetRate >= 0");
+        }
+        if (chunkFrames > kMaxChunkFrames || targetRate > kMaxTargetRate) {
+            return ev::throwRangeError("bro.loopback.start: chunkFrames must be <= " + std::to_string(kMaxChunkFrames) +
+                                       " and targetRate <= " + std::to_string(kMaxTargetRate));
+        }
+        if (std::string refused = broaudio::checkCaptureGate("bro.loopback.start"); !refused.empty()) {
+            return ev::throwError("bro.loopback.start: " + refused);
+        }
+
+        shutdownActiveLoopback();
+        auto& st = loopbackState();
+        cfg.targetRate = targetRate;
+        cfg.onRevoked = [](const std::string& refusal) { revokeActiveLoopback(refusal); };
+        auto sess = std::make_shared<MicSession>(chunkFrames, samples);
+        auto chunker = std::make_shared<LoopbackChunker>(chunkFrames);
+        auto cap = std::make_unique<broaudio::LoopbackCapture>();
+        if (!cap->start(cfg, [sess, chunker](const float* s, int n) { if (n > 0) chunker->push(*sess, s, n); })) {
+            return ev::throwError(cfg.mode == broaudio::LoopbackMode::SystemOutput
+                                      ? "bro.loopback.start: the system mix could not be opened"
+                                      : "bro.loopback.start: that app's audio could not be opened (is it still running?)");
+        }
+        st.rate = cap->sampleRate();
+        st.cap = std::move(cap);
+        st.mic.session = sess;
+        if (ev::isFunction(onChunkCb.get())) st.mic.onChunk.set(onChunkCb.get());
+        if (ev::isFunction(onErrorCb.get())) st.mic.onError.set(onErrorCb.get());
+        st.mic.active = true;
+        return ev::undefined();
+    });
+
+    lb.def("stop", 0, [](Value, std::span<const Value>) -> Value {
+        shutdownActiveLoopback();
+        return ev::undefined();
+    });
+
+    lb.def("isActive", 0, [](Value, std::span<const Value>) -> Value {
+        return ev::fromBool(loopbackState().mic.active);
+    });
+
+    lb.def("supported", 0, [](Value, std::span<const Value>) -> Value {
+        return ev::fromBool(broaudio::LoopbackCapture::isSupported());
+    });
+
+    lb.def("rate", 0, [](Value, std::span<const Value>) -> Value {
+        return ev::fromDouble(loopbackState().rate);
+    });
+
+    lb.def("apps", 0, [](Value, std::span<const Value>) -> Value {
+        auto procs = broaudio::LoopbackCapture::enumerateProcesses();
+        return hostArrayOf(procs.size(), [&](size_t i) {
+            ObjectBuilder o;
+            o.set("pid", static_cast<double>(procs[i].pid));
+            o.set("name", ev::fromUtf8(procs[i].name));
+            return o.get();
+        });
+    });
+
+    lb.def("stats", 0, [](Value, std::span<const Value>) -> Value {
+        auto& st = loopbackState();
+        if (!st.mic.active || !st.cap) return ev::null();
+        auto s = st.cap->stats();
+        const MicSession* sess = st.mic.session.get();
+        ObjectBuilder res;
+        res.set("framesDelivered", static_cast<double>(s.framesDelivered));
+        res.set("samplesDelivered", static_cast<double>(s.samplesDelivered));
+        res.set("rollingPeak", static_cast<double>(s.rollingPeak));
+        res.set("chunkCount", static_cast<double>(sess ? sess->writeCount.load(std::memory_order_acquire) : 0));
+        res.set("dropped", static_cast<double>(sess ? sess->dropped : 0));
+        res.set("chunkFrames", static_cast<double>(sess ? sess->chunkFrames : 0));
+        res.set("sampleRate", static_cast<double>(st.rate));
+        return res.get();
+    });
+
+    return lb.get();
 }
 
 void installMic() {
@@ -483,6 +671,7 @@ void installMic() {
     });
 
     broObj.set("mic", mic.get());
+    broObj.set("loopback", makeLoopbackApi());
     ev::setGlobalValue("bro", broObj.get());
 }
 

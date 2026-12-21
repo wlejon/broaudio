@@ -16,7 +16,7 @@ degradation).
 - **Unison / supersaw**: 1-8 sub-oscillators per voice with configurable detune spread and stereo
   width, gain-normalized by `1/sqrt(N)`.
 - **Declarative synthesis graphs (`SynthGraph`, `include/broaudio/synth/synth_graph.h`)**:
-  JSON-described multi-layer procedural voices with per-parameter jitter, overrides, and seamless
+  JSON-described multi-layer procedural voices with per-parameter jitter, overrides, and
   crossfaded/cycle-snapped loops (`SynthLoopOptions`), playable live via `Engine::playSynth` or
   rendered deterministically offline (`renderSynth`). Each layer shape compiles to a shared Brass
   JIT kernel bit-exact with the C++ interpreter.
@@ -52,12 +52,17 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   standalone `ConvolutionReverb` in `convolution_reverb.h`). IRs are prepared off the audio thread
   via `setBusConvolutionImpulse` and RCU-published lock-free.
 - **Verified custom DSP kernels (`VerifiedDspProcessor`, `include/broaudio/verified_dsp_kernel.h`)**:
-  compiles a statically checked JS DSP subset — or optional `brokernel` (`std::dsp`) scalar kernels
-  when `BROAUDIO_WITH_BROKERNEL=ON` — via Brass MIR + superoptimization + SMT proofs (zero-alloc,
+  compiles a statically checked JS DSP subset (or optional `brokernel` `std::dsp` scalar kernels
+  when `BROAUDIO_WITH_BROKERNEL=ON`) via Brass MIR + superoptimization + SMT proofs (zero-alloc,
   NaN/Inf-free, speaker-protection amplitude clamp) and hot-swaps native kernels onto the audio
   thread lock-free. `KernelDsp` (`include/broaudio/kernel_dsp.h`) also compiles 1D `brokernel`
   block kernels with runtime `@knob` scalars.
-- **Master limiter**: lookahead peak limiter on the master bus.
+- **Output stage (`OutputStage`, `include/broaudio/mix/output_stage.h`)**: listener-side processing
+  between the master mix and output: 5 sound groups (`Music`, `Effects`, `Voice`, `Ambience`,
+  `Interface`) with per-group volume and EQ, headphone/speaker correction EQ (up to 24 bands),
+  tone EQ, per-ear hearing compensation, stereo controls, headphone crossfeed, night mode, loudness
+  leveller, output gain, and the final lookahead peak limiter, with input/output metering and
+  spectra.
 
 ## Mixing
 
@@ -92,7 +97,7 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   audio plays click-free without per-chunk clip churn.
 - **Disk-streamed files**: `createStreamFromFile` plays large files without decoding them into RAM.
   A worker thread decodes and resamples incrementally into the same ring, with configurable ring
-  size, prebuffer, and seamless looping.
+  size, prebuffer, and gapless looping.
 - **Full playback control**: streaming instances accept every `setPlayback*` and
   `setPlaybackSpatial*` call (gain, pan, bus, sends, 3D position). Disk streams also support
   `seekPlayback`.
@@ -111,7 +116,7 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   platform AAC decoder".
 - **Tags**: `readAudioTags` / `readAudioTagsFromMemory` (`broaudio/io/audio_tags.h`) read
   title, artist, album, album artist, track/disc (of total), year, genre, the front cover, and
-  the length, rate, channels, bit rate and codec, from ID3v2.2–2.4 + ID3v1 (MP3), FLAC
+  the length, rate, channels, bit rate and codec, from ID3v2.2-2.4 + ID3v1 (MP3), FLAC
   comments and pictures, Ogg Vorbis/Opus comments, WAV LIST/INFO and id3 chunks, MP4
   `ilst` atoms, and Matroska/WebM (`Tags`/`SimpleTag`, image attachments, `Segment Info` duration,
   first audio track via `SeekHead` without reading Clusters), without decoding and without reading
@@ -179,50 +184,46 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   wake-word detectors, live ASR, and custom analyzers. `injectMicSamples` drives the same tap chain
   from synthetic audio for headless and test use.
 - **Output recording**: captures up to 60 seconds of engine output.
-- **The ear** (`include/broaudio/ear/ear.h`, `include/broaudio/ear/fit.h`, JS `bro.ear`): offline,
-  deterministic judgement and fitting of clips. `measure` reports timing (peak, attack, tail,
-  Schroeder T60), loudness (peak, RMS, BS.1770 integrated LUFS), spectral centroid and flatness,
-  tonality, and tracked partials with ring times, harmonicity and a ring score; `transcribe` lists
-  the clip's events (onsets on a 0.5 ms envelope) with each one's rise time, attack and body
-  centroids, energy above 2 kHz in the first 5 ms, energy below 200 Hz, octave-band levels, attack
-  shares and Schroeder decays, and partials, plus a one-line text per event; `compare` scores a
-  clip against a reference (loudness-normalised, onset-aligned, rate-matched) by envelope, spectrum
-  and tonality; `spectrogram` renders clips on shared axes into RGBA with a built-in font and PNG
-  writer; `ear::fit` optimizes `SynthGraph` parameters with deterministic multi-threaded IPOP CMA-ES
-  against reference clips, measurement/band targets, or an external scorer. `check`
-  (`include/broaudio/ear/check.h`) compares one event of a clip with one of a reference, feature by
-  feature from their transcripts, each difference scaled by a rough audibility threshold.
-  `include/broaudio/ear/hearing.h` (JS `bro.ear.loudness`, `bro.ear.cochleagram`) holds the
-  standard hearing models: Zwicker loudness per ISO 532-1 (stationary and time-varying: sone, phon,
-  specific loudness over Bark, the loudness envelope, Nmax, N5, per-event peaks with rise and fall
-  times), DIN 45692 sharpness in acum, both at a declared full-scale level, and a cochleagram that
-  draws specific loudness over Bark and time with the loudness envelope under each clip.
-- **The impact reference** (`include/broaudio/reference/impact.h`, JS `bro.ear.reference`): what a
-  solid sphere dropped onto a floor sounds like, from physics. Elastic-plastic contact (Hertz, then
-  Thornton past the limiting contact pressure, so restitution is predicted) integrated at a
-  sub-microsecond step with the sphere's rigid motion and its exact spheroidal modes (Lamb's
-  frequency equation); the exact radiation of the rigid stop and of each mode (spherical Hankel
-  series), the floor as a rigid mirror. It returns the pressure at an observer with its rigid and
-  modal parts, the contact force, each contact and mode, the Hertz closed forms and notes on what
-  was assumed. A handbook material table (granite, concrete, steel, glass, oak, aluminium, brick,
-  marble, rubber) supplies the constants. `include/broaudio/reference/bank.h` keeps many drops with
-  random physics as labels plus features (an onset-aligned grid of critical-band energies over 16
-  log-spaced frames, and the absolute level): a clip read against the bank gets its nearest drops'
-  physics with spreads and a misfit, and each label gets an identifiability score (how much drops
-  that sound alike agree on it). `include/broaudio/reference/chain.h` hears a drop the way a
-  recording of a game's mix would: distance and air, early reflections and a reverb tail, pan, head
-  shadow or HRTF mixed to mono, EQ, other impacts and noise, a limiter or clip, 44.1/48 kHz and
-  16-bit, drawn at random; a heard bank holds drops through such chains.
-  `broaudio_reference_bank` generates (clean and heard), scores and reads banks and renders a drop
-  through a chain. `include/broaudio/reference/reader.h` (JS `bro.ear.readImpact`) is a small
-  network trained on clean and heard banks that reads a clip's features as a drop's physics with
-  80% intervals and a misfit percentile.
-  `include/broaudio/reference/box.h` (JS `shape: 'box'`) is the drop reference for rectangular solids
-  (blocks, beams, slabs, panes) landing flat, on an edge or on a corner: free-free modes by 27-node
-  finite elements (one octant, eight parity classes, shift-invert block Lanczos), a 6-DOF body
-  touching the floor through Thornton caps at its corners and along its edges, bouncing and rocking
-  under gravity, and radiation that blends the compact monopole and dipole (potential flow by
-  panels) at low ka with the baffled Rayleigh integral over the faces facing the observer at high ka.
+- **The ear** (`include/broaudio/ear/`, JS `bro.ear`): offline, deterministic clip analysis and
+  parameter fitting:
+  - `measure` (`ear.h`): timing (peak, attack, tail, Schroeder T60), loudness (peak, RMS, BS.1770
+    integrated LUFS), spectral centroid/flatness, tonality, and tracked partials with ring times,
+    harmonicity, and ring score.
+  - `transcribe` (`ear.h`): event list on a 0.5 ms onset envelope (rise time, attack/body centroids,
+    `>2 kHz` early energy, `<200 Hz` energy, octave-band levels, Schroeder decays, partials, and a
+    one-line summary per event).
+  - `compare` (`ear.h`) and `check` (`check.h`): loudness-normalized, onset-aligned, rate-matched
+    comparison by envelope, spectrum, and tonality, plus per-event feature-by-feature diff scaled by
+    audibility thresholds.
+  - `cues` (`cues.h`): perceptual impact cues (partial loss factor for material class, narrow/broad
+    resonances and formants, onset pitch glide, bounce timing vs. level physics).
+  - `hearing` (`hearing.h`, JS `bro.ear.loudness`, `bro.ear.cochleagram`): ISO 532-1 Zwicker
+    loudness (stationary and time-varying sone/phon, specific loudness over Bark, Nmax, N5, event
+    peaks), DIN 45692 sharpness (acum), and cochleagram rendering.
+  - `spatial` (`spatial.h`, JS `bro.ear.spatial`): stereo/binaural ITD, ILD, IACC, Woodworth
+    spherical-head azimuth estimation, and ITD-aligned Mid/Side timbre metrics.
+  - `quality` (`quality.h`, JS `bro.ear.quality`): signal-only fault detection (clipping, flat-top
+    runs, clicks, DC offset), periodicity/HNR, fold-back aliasing detection, band balance,
+    roughness, and plain-text verdicts.
+  - `decompose` (`decompose.h`, JS `bro.ear.decompose`): splits a sound into harmonic and noise
+    parts and synthesizes a matching `SynthGraph`, scored by ISO 532-1 explained specific loudness.
+  - `spectrogram` (`ear.h`): renders clips on shared axes to RGBA/PNG with a built-in font.
+  - `ear::fit` (`fit.h`, JS `bro.ear.fit`): deterministic multi-threaded IPOP CMA-ES optimization
+    of `SynthGraph` parameters against reference clips, measurement/band targets, or an external
+    scorer.
+- **Physical impact reference** (`include/broaudio/reference/`, JS `bro.ear.reference`,
+  `bro.ear.readImpact`):
+  - **Sphere drops (`impact.h`)**: elastic-plastic Hertz/Thornton contact integrated at sub-microsecond
+    steps with rigid motion, Lamb spheroidal modes, spherical Hankel radiation, rigid-floor mirror,
+    and a handbook material table (granite, concrete, steel, glass, oak, aluminium, brick, marble,
+    rubber).
+  - **Box drops (`box.h`, JS `shape: 'box'`)**: rectangular solids (blocks, beams, slabs, panes)
+    landing flat, on an edge, or on a corner using 27-node FEM free-free modes, 6-DOF Thornton
+    corner/edge contact, and blended low-ka compact / high-ka baffled Rayleigh radiation.
+  - **Banks, recording chains, and reader (`bank.h`, `chain.h`, `reader.h`)**: random-physics drop
+    banks with onset-aligned critical-band features, randomized mix/recording chains (distance, air,
+    reverb, pan/HRTF, EQ, noise, limiter, quantization), the `broaudio_reference_bank` CLI tool, and
+    the trained `readImpact` network (80% intervals and misfit percentile).
 
 ## System-audio capture
 
@@ -245,8 +246,10 @@ resampled to a target rate.
   pipeline (voices, clips, bus FX, mix, limiter, metering, recording) on the calling thread.
 - **Master pause**: `setMasterPaused` suspends the output clock. The graph stops advancing and
   resumes exactly where it left off rather than muting.
-- **Output latency**: `outputLatencySeconds()` estimates device-buffer latency. It is a lower
-  bound; OS mixer and DAC latency are not visible.
+- **Latency and playout clock**: `outputLatencySeconds()` and `inputLatencySeconds()` report
+  backend latency estimates; `totalPlayoutLatencySeconds()` adds limiter lookahead and user-set
+  AV-sync offset (`setOutputLatencyOffsetSeconds`); `playoutClockSnapshot()` correlates generated
+  samples with `steady_clock`.
 - **Sample-accurate events**: `scheduleNoteOn` and `scheduleNoteOff` dispatch inside the audio
   callback at a given engine time.
 - **Offline effects**: `processEffectsOffline` runs mono samples through a clone of a bus's effect

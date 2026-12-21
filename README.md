@@ -4,13 +4,9 @@
 [![CodeQL](https://github.com/wlejon/broaudio/actions/workflows/codeql.yml/badge.svg)](https://github.com/wlejon/broaudio/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A real-time audio engine library in C++20 with a lock-free, audio-thread-safe design. It covers
-synthesis (oscillators, wavetables, declarative `SynthGraph` voices, and physical modal/FEM impact
-reference synthesis), sample playback, streaming sources, effects (including partitioned
-convolution reverb and SMT-verified custom DSP kernels), physical spatial audio (occlusion,
-ISO 9613-1 air absorption, propagation delay), MIDI, audio-file decode/encode and tag reading
-(including Matroska/WebM), offline measurement, `ear::fit` parameter search and
-`bro.ear.readImpact`, system-audio capture, and a hierarchical mixing bus.
+Real-time C++20 audio engine library with a lock-free, audio-thread-safe design.
+
+Capabilities include synthesis (oscillators, wavetables, declarative `SynthGraph` voices, physical modal/FEM impact synthesis), sample and disk-stream playback, bus effects (including partitioned convolution reverb and SMT-verified custom DSP kernels), listener `OutputStage` processing, 3D spatial audio (occlusion, ISO 9613-1 air absorption, propagation delay), MIDI, file decode/encode and tag reading, offline `bro.ear` analysis and `ear::fit` parameter search, system-audio capture, and hierarchical mixing buses.
 
 `broaudio` is part of the [bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md): [bro](https://github.com/wlejon/bro) exposes it as `AudioContext` / `OfflineAudioContext`, `SynthGraph`, `bro.mic`, and `bro.ear` via `src/api/` (`broaudio_api`), and [brosoundml](https://github.com/wlejon/brosoundml) builds on it.
 
@@ -93,7 +89,7 @@ See [docs/building.md](docs/building.md) for options, optional dependencies, and
 | `src/api/` | The bronze JavaScript binding (`broaudio_api`) |
 | `tools/` | `broaudio_reference_bank` CLI tool (gated by `BROAUDIO_TOOLS`) |
 | `data/` | `impact_reader.bin` default weights for `bro.ear.readImpact` |
-| `tests/` | One executable per test, registered with CTest (including `audio_device_probe` and `_gcstress` API runs) |
+| `tests/` | One executable per test, registered with CTest (plus `audio_device_probe`, `audio_loopback_probe`, and `_gcstress` API runs) |
 | `third_party/` | Vendored dr_libs, stb_vorbis, minimp4 (CC0), nlohmann |
 | `cmake/bro_deps.cmake` | The ecosystem's dependency helper (`bro_dependency`) |
 | `scripts/` | `coverage.ps1`, the Windows coverage report |

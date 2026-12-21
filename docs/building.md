@@ -4,11 +4,12 @@
 
 - C++20 compiler (MSVC 2022, GCC 12+, Clang 15+)
 - CMake 3.24+
-- SDL3: a consumer's target, else an installed package (`find_package`), else the pinned SDL,
-  built static in the tree. Linked PRIVATE: it is the device backend on Windows and macOS (and
-  the Linux fallback) and the streaming resampler, but no public header includes it.
-- Linux, optional: `libpipewire-0.3` (pkg-config) for the native PipeWire device backend. Without
-  it the build is SDL-only.
+- SDL3: resolved from a consumer target, an installed package (`find_package(SDL3)`), or the pinned
+  commit built static in the tree. Linked `PRIVATE`: it provides the cross-platform fallback device
+  backend and streaming resampler, and no public header includes it.
+- Native device backends: WASAPI (`avrt`) on Windows and CoreAudio (`AudioToolbox`, `CoreAudio`) on
+  macOS are always enabled. On Linux, `libpipewire-0.3` (pkg-config) is optional for the native
+  PipeWire backend; without it, Linux uses SDL3.
 
 Everything else is a dependency declared in `CMakeLists.txt` and resolved by
 `cmake/bro_deps.cmake`: an existing target in the build, else a working tree beside the
@@ -47,7 +48,8 @@ If the consumer provides `SDL3::SDL3` or `SDL3::SDL3-static`, `bromath::bromath`
 | `BROAUDIO_PIPEWIRE` | `ON` | Native PipeWire device backend on Linux when `libpipewire-0.3` is found. Defines `BROAUDIO_HAS_PIPEWIRE` (private). |
 | `BROAUDIO_WITH_BROKERNEL` | `OFF` | Enable `brokernel` (`std::dsp`) DSP kernel support via `KernelDsp` and `compileVerifiedBrokernelDsp`. Defines `BROAUDIO_HAS_BROKERNEL=1`. |
 | `BROAUDIO_COVERAGE` | `OFF` | Instrument `broaudio` for gcov coverage (`--coverage -fprofile-update=atomic -O0 -g -UNDEBUG`, GCC/Clang top-level builds only). |
-| `BROAUDIO_TESTS` | `ON` | Build the test suite and `audio_device_probe` (standalone builds only). |
+| `BROAUDIO_TOOLS` | `ON` | Build the `broaudio_reference_bank` CLI tool (standalone builds only). |
+| `BROAUDIO_TESTS` | `ON` | Build the test suite, `audio_device_probe`, and `audio_loopback_probe` (standalone builds only). |
 
 If MIDI or Opus dependencies are missing, the option auto-disables with a status message rather
 than failing the configure.
@@ -62,13 +64,14 @@ cmake --build build
 ctest --test-dir build
 ```
 
-Set `SDL_AUDIODRIVER=dummy` (or `BROAUDIO_BACKEND=null`) to run without an audio device. That is
-what CI does. Any `SDL_AUDIODRIVER` setting selects the SDL backend, so it keeps meaning what it
-always did; `BROAUDIO_BACKEND=pipewire|sdl|null` picks a backend explicitly.
+Set `SDL_AUDIODRIVER=dummy` (or `BROAUDIO_BACKEND=null`) to run without an audio device (this is
+what CI does). Any `SDL_AUDIODRIVER` setting selects the SDL backend; `BROAUDIO_BACKEND` accepts
+`auto`, `pipewire` (`pw`), `wasapi`, `coreaudio` (`ca`), `sdl`, or `null` (`dummy`/`none`).
 
-`audio_device_probe` (built with the tests, not registered with CTest) opens a real device and
-prints, once a second, the backend, device, period, output and input latency, callback and xrun
-counts, and any device events: `audio_device_probe --seconds 60 --mic --list`.
+`audio_device_probe` and `audio_loopback_probe` (built with the tests, not registered with CTest)
+open real devices for live diagnostics. For example, `audio_device_probe --seconds 60 --mic --list`
+prints backend, device, period, output/input latency, callback/xrun counts, and device events once
+per second.
 
 ## Coverage
 

@@ -4,9 +4,9 @@
 
 `broaudio` is a C++20 hard-realtime static audio engine library consumed standalone or via `add_subdirectory` (by `bro`, `brosoundml`, etc.). Keep changes general-purpose in the library rather than adding consumer workarounds. `Engine` (`include/broaudio/engine.h`) is the primary entry point.
 
-- `broaudio_api` (`src/api/`) owns the Bronze JavaScript binding (`AudioContext`, `OfflineAudioContext`, `SynthGraph`, `bro.ear`).
+- `broaudio_api` (`src/api/`) owns the Bronze JavaScript binding (`AudioContext`, `OfflineAudioContext`, `SynthGraph`, `bro.mic`, `bro.ear`).
 - `broaudio_codecs` isolates vendored single-header decoders (`dr_libs`, `stb_vorbis`, `minimp4`) in a separate static target so CodeQL can pre-build them out of the Security tab.
-- SDL3 and PipeWire headers are private and confined strictly to `src/device/` (`backend_sdl.cpp`, `backend_pipewire.cpp`, `stream_resampler.cpp`) and `src/log.cpp` — never include them in public headers.
+- Device backend headers (PipeWire, WASAPI, CoreAudio, SDL3) are private and confined strictly to `src/device/` and `src/log.cpp` (SDL). Never include them in public headers.
 
 ## Build & Test
 
@@ -25,12 +25,12 @@ $env:SDL_AUDIODRIVER="dummy"; ctest --test-dir build -C Release --output-on-fail
 ```
 
 - Set `SDL_AUDIODRIVER=dummy` (or `BROAUDIO_BACKEND=null`) when running tests without an audio device.
-- `audio_device_probe` is built with tests (not registered with CTest) for live device diagnostics.
+- `audio_device_probe` and `audio_loopback_probe` are built with tests (not registered with CTest) for live device and loopback diagnostics.
 - Tests use the header-only harness in `tests/test_harness.h`; add new tests to `BROAUDIO_TESTS` in `tests/CMakeLists.txt` and prefer `initHeadless()` + `renderBlock()`.
 
 ## CMake Targets & Options
 
-**Targets:** `broaudio_codecs`, `broaudio`, `broaudio_api`, `audio_device_probe`, plus per-file test executables (and `broaudio_test_api*` + `_gcstress` when `BRASS_HOST_BACKEND` is enabled).
+**Targets:** `broaudio_codecs`, `broaudio`, `broaudio_api`, `broaudio_reference_bank`, `audio_device_probe`, `audio_loopback_probe`, plus per-file test executables (and `broaudio_test_api*` + `_gcstress` when `BRASS_HOST_BACKEND` is enabled).
 
 | Option | Default | Notes |
 |---|---|---|
@@ -39,23 +39,28 @@ $env:SDL_AUDIODRIVER="dummy"; ctest --test-dir build -C Release --output-on-fail
 | `BROAUDIO_PIPEWIRE` | `ON` | Native Linux PipeWire backend via `libpipewire-0.3` (`BROAUDIO_HAS_PIPEWIRE`); degrades to SDL3. |
 | `BROAUDIO_WITH_BROKERNEL` | `OFF` | Optional `brokernel` (`std::dsp`) DSP kernels via `KernelDsp` (`BROAUDIO_HAS_BROKERNEL`). |
 | `BROAUDIO_COVERAGE` | `OFF` | GCC/Clang `--coverage -O0` instrumentation (top-level builds only). |
-| `BROAUDIO_TESTS` | `ON` | Build tests and `audio_device_probe` (top-level builds only). |
+| `BROAUDIO_TOOLS` | `ON` | Build `broaudio_reference_bank` CLI tool (top-level builds only). |
+| `BROAUDIO_TESTS` | `ON` | Build tests, `audio_device_probe`, and `audio_loopback_probe` (top-level builds only). |
 
 ## Directory Map
 
 | Path | Contents |
 |---|---|
 | `include/broaudio/` | Public C++ headers (mirrors `src/`); headers carry per-call threading/clamping contracts |
-| `src/device/` | Device abstraction (`device.cpp`, `backend_pipewire.cpp`, `backend_sdl.cpp`, `backend_null.cpp`, `stream_resampler.cpp`) |
+| `src/device/` | Device abstraction (`device.cpp`, `backend_pipewire.cpp`, `backend_wasapi.cpp`, `backend_coreaudio.cpp`, `backend_sdl.cpp`, `backend_null.cpp`, `stream_resampler.cpp`) |
 | `src/dsp/`, `src/dsp/jit/` | Effects, `PartitionedConvolver`, `ConvolutionReverb`, Brass JIT bus pipelines |
+| `src/mix/` | `OutputStage` (sound groups, listener EQ, hearing compensation, crossfeed, night mode, leveller, limiter) |
 | `src/spatial/` | 3D listener, ISO 9613-1 air absorption, per-voice chain, `voice_jit` Brass kernels |
 | `src/synth/` | Oscillators, wavetable, voice allocator, declarative `SynthGraph` + interpreter + Brass JIT |
-| `src/ear/` | Offline audio measurement, comparison, spectrogram PNGs, and `ear::fit` (IPOP CMA-ES) |
+| `src/ear/` | Offline audio analysis (`measure`, `transcribe`, `compare`, `check`, `cues`, `hearing`, `spatial`, `quality`, `decompose`), spectrograms, and `ear::fit` (IPOP CMA-ES) |
+| `src/reference/` | Physical sphere/box impact synthesis, banks, recording chains, and `readImpact` network |
 | `src/io/`, `src/codec/` | File/stream decode, tag readers (incl. Matroska/WebM), `broaudio_codecs` TUs, platform AAC |
 | `src/loopback/` | Platform system-audio capture (WASAPI, CoreAudio, PulseAudio, null) |
 | `src/api/` | Bronze JS binding (`broaudio_api`) |
+| `tools/` | `broaudio_reference_bank` CLI (`reference_bank.cpp`) |
+| `data/` | `impact_reader.bin` default weights for `bro.ear.readImpact` |
 | `third_party/` | Vendored `dr_libs`, `stb_vorbis`, `minimp4`, `nlohmann` |
-| `tests/` | Standalone test executables + `test_harness.h` + `audio_device_probe.cpp` |
+| `tests/` | Standalone test executables + `test_harness.h` + `audio_device_probe.cpp` + `audio_loopback_probe.cpp` |
 
 ## Load-Bearing Invariants
 

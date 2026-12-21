@@ -7,29 +7,30 @@ Voices / SynthGraph ──┐
 Clips               ──┤──▶ [Per-voice chain: source → air → delay → gain/pan → head+occlusion]
 Streams             ──┤                                       │
 Mic                 ──┘                                       ▼
-                                               Bus (child) ──▶ Bus (master) ──▶ Limiter ──▶ Output
-                                                   │                │
-                                                FX chain         FX chain
-                                      (filter/delay/comp/chorus/reverb/EQ/dist/convolution
-                                                  + VerifiedDspProcessor)
+                                               Bus (child) ──▶ Bus (master) ──▶ OutputStage ──▶ Output
+                                                   │                │               │
+                                                FX chain         FX chain     (sound groups, EQ,
+                                      (filter/delay/comp/chorus/reverb/EQ/     hearing, crossfeed,
+                                       dist/convolution + VerifiedDsp)         night/leveller, limiter)
 ```
 
-Buses form a hierarchy under the master bus. Each bus runs its own 8-slot FX chain (filter, delay,
-compressor, chorus, reverb, equalizer, distortion, and partitioned convolution reverb), whose order
-is set by `setBusEffectOrder`, plus an optional lock-free `VerifiedDspProcessor` custom DSP stage,
-and can send to any other bus. When Brass JIT is available, active bus FX chains, per-voice spatial
-chains (`voice_jit`), and `SynthGraph` layers compile to native kernels off the audio thread and
-swap in lock-free while preserving bit-exact parity with the C++ reference paths. The master bus
-feeds a lookahead limiter before output.
+Buses form a hierarchy under the master bus. Each bus runs an 8-slot FX chain (filter, delay,
+compressor, chorus, reverb, equalizer, distortion, partitioned convolution reverb) in an order set
+by `setBusEffectOrder`, plus an optional lock-free `VerifiedDspProcessor` custom DSP stage, and can
+send to any other bus. When Brass JIT is available, active bus FX chains, per-voice spatial chains
+(`voice_jit`), and `SynthGraph` layers compile to native kernels off the audio thread and swap in
+lock-free with bit-exact parity against the C++ reference paths. The master bus feeds `OutputStage`
+(sound groups, listener EQ, hearing compensation, stereo/crossfeed, night mode, loudness leveller,
+and final lookahead limiter) before output.
 
 ## Threading model
 
 The audio callback is hard-realtime. It never locks, allocates, does I/O, or blocks. Scratch
 buffers are pre-allocated. Two mechanisms carry data across the boundary.
 
-**RCU snapshots.** Voice, clip, playback, and bus lists — along with compiled JIT pipelines,
+**RCU snapshots.** Voice, clip, playback, and bus lists (along with compiled JIT pipelines,
 `AirFilterTable` tables, `PartitionedConvolver` IRs, propagation delay buffers, and retired
-`VerifiedDspProcessor` kernels — live in `AtomicSharedPtr` (`atomic_shared_ptr.h`) over an
+`VerifiedDspProcessor` kernels) live in `AtomicSharedPtr` (`atomic_shared_ptr.h`) over an
 `RcuDomain` (`rcu.h`, QSBR). The main thread publishes a new object or list and retires the old one;
 the audio thread reads through a wait-free `ReadScope`. Reclamation runs from `Engine::update()`,
 which callers must tick from a non-audio thread.

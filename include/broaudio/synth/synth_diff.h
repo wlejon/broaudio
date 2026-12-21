@@ -25,6 +25,9 @@ struct SynthDiffOptions {
     std::vector<SynthOfflineExcitation> excitations;
     // Maximum frames per MIR VJP sub-block chunk (does not change forward samples).
     int chunkFrames = 256;
+    // Differentiate every layer the way a layer without a compiled VJP is: central
+    // differences of the whole render, one pair per parameter (a cross-check of the VJP).
+    bool finiteDifference = false;
 };
 
 struct SynthDiffTape;
@@ -33,7 +36,9 @@ struct SynthDiffTape;
 // samples into `outAudio` and capturing minimal per-chunk state for exact
 // reverse-mode differentiation. Returns nullptr on invalid inputs (setting `outErr`).
 // `outUsedMirVjp` is set to true when every layer's backward path uses compiled
-// Brass MIR VJP kernels (false when a layer uses comb delay buffers or JIT is off).
+// Brass MIR VJP kernels (false when a layer's VJP did not compile, JIT is off, or
+// `finiteDifference` is set). Those layers' parameters are differentiated by central
+// differences of the whole render.
 std::shared_ptr<SynthDiffTape> renderSynthForwardForDiff(
     const std::shared_ptr<const SynthGraph>& graph,
     const SynthDiffOptions& options,

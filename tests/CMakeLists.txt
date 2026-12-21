@@ -81,6 +81,7 @@ set(BROAUDIO_TESTS
     test_synth_engine
     test_synth_graph_cost
     test_synth_verify
+    test_synth_diff
     test_verified_dsp_kernel
 )
 

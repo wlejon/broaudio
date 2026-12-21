@@ -495,7 +495,7 @@ std::shared_ptr<SynthDiffTape> renderSynthForwardForDiff(
         lrec.ki = lr.ki;
         lrec.bufSizes.resize(plan.bufCount);
         for (int bi = 0; bi < plan.bufCount; ++bi) lrec.bufSizes[bi] = lr.bufMem[bi].size();
-        lrec.vjp = getOrCompileLayerVjp(plan, maxChunk);
+        lrec.vjp = options.finiteDifference ? nullptr : getOrCompileLayerVjp(plan, maxChunk);
         if (!lrec.vjp || !lrec.vjp->ok) tape->allMirVjp = false;
 
         // Track envelope entry state per segment for exact glue differentiation.
@@ -622,56 +622,32 @@ bool backwardSynthDiff(
     const double fs = static_cast<double>(tape.sampleRate);
     std::vector<double> dParam(P, 0.0);
 
+    // Parameters of layers the MIR VJP could not compile (ring-buffer comb delays): their
+    // gradient is a central difference of the whole render, taken once after the loop. It holds
+    // every layer's part, so it replaces what the VJP layers add for the same parameter.
+    std::vector<int> fdParams;
+    auto addFd = [&](int p) {
+        if (p >= 0 && std::find(fdParams.begin(), fdParams.end(), p) == fdParams.end()) fdParams.push_back(p);
+    };
+
     for (size_t li = 0; li < tape.layers.size(); ++li) {
         const LayerData& L = gd.layers[li];
         const LayerPlan& plan = L.shape->plan;
         const LayerTapeRecord& lrec = tape.layers[li];
 
         if (!lrec.vjp || !lrec.vjp->ok) {
-            // Fallback for layers with ring-buffer comb delays: central FD over parameters
-            // referenced by this layer (keeps comb graphs differentiable without failing).
-            std::vector<int> layerParams;
-            auto addP = [&](int p) {
-                if (p >= 0 && std::find(layerParams.begin(), layerParams.end(), p) == layerParams.end())
-                    layerParams.push_back(p);
-            };
-            addP(L.gain);
-            for (const auto& [ki, p] : L.feeds) addP(p);
+            addFd(L.gain);
+            for (const auto& [ki, p] : L.feeds) addFd(p);
             for (const auto& r : L.res) {
-                addP(r.freq);
-                for (const auto& md : r.modes) { addP(md.ratio); addP(md.decay); addP(md.gain); }
+                addFd(r.freq);
+                for (const auto& md : r.modes) { addFd(md.ratio); addFd(md.decay); addFd(md.gain); }
             }
-            for (const auto& c : L.combs) { addP(c.freq); addP(c.feedback); addP(c.damp); }
+            for (const auto& c : L.combs) { addFd(c.freq); addFd(c.feedback); addFd(c.damp); }
             for (const auto& e : L.envs) {
-                addP(e.start);
-                for (const auto& sd : e.segs) { addP(sd.level); }
+                addFd(e.start);
+                for (const auto& sd : e.segs) { addFd(sd.level); addFd(sd.time); }
             }
-            for (const auto& ex : L.excites) { addP(ex.attack); addP(ex.decay); }
-
-            auto dotLayer = [&](int pIdx, float pVal) -> double {
-                SynthDiffOptions opt2 = tape.options;
-                opt2.trigger.overrides.clear();
-                for (size_t k = 0; k < P; ++k) {
-                    float v = (static_cast<int>(k) == pIdx) ? pVal : tape.resolvedValues[k];
-                    opt2.trigger.overrides.emplace_back(static_cast<int>(k), v);
-                }
-                opt2.trigger.jitter = false;
-                std::vector<float> aOut;
-                renderSynthForwardForDiff(tape.graph, opt2, aOut);
-                double dot = 0.0;
-                for (int s = 0; s < tape.numSamples; ++s) dot += static_cast<double>(aOut[s]) * dAudioPad[s];
-                return dot;
-            };
-            for (int pi : layerParams) {
-                if (tape.clampedMask[pi]) continue;
-                const float v0 = tape.resolvedValues[pi];
-                const float eps = std::max(1e-4f, std::abs(v0) * 1e-3f);
-                const float vp = std::min(gd.params[pi].hi, v0 + eps);
-                const float vm = std::max(gd.params[pi].lo, v0 - eps);
-                if (vp - vm > 1e-7f) {
-                    dParam[pi] += (dotLayer(pi, vp) - dotLayer(pi, vm)) / static_cast<double>(vp - vm);
-                }
-            }
+            for (const auto& ex : L.excites) { addFd(ex.attack); addFd(ex.decay); }
             continue;
         }
 
@@ -864,6 +840,34 @@ bool backwardSynthDiff(
                 const double eAtt = std::exp(-kLn1000 / (attSec * fs));
                 dParam[ex.attack] += dKTotal[nd.kBase + 1] * (-eAtt * (kLn1000 / (attSec * attSec * fs)));
             }
+        }
+    }
+
+    if (!fdParams.empty()) {
+        auto dotRender = [&](int pIdx, float pVal) -> double {
+            SynthDiffOptions opt2 = tape.options;
+            opt2.trigger.overrides.clear();
+            for (size_t k = 0; k < P; ++k) {
+                float v = (static_cast<int>(k) == pIdx) ? pVal : tape.resolvedValues[k];
+                opt2.trigger.overrides.emplace_back(static_cast<int>(k), v);
+            }
+            opt2.trigger.jitter = false;
+            std::vector<float> aOut;
+            renderSynthForwardForDiff(tape.graph, opt2, aOut);
+            double dot = 0.0;
+            const size_t n = std::min(aOut.size(), static_cast<size_t>(tape.numSamples));
+            for (size_t s = 0; s < n; ++s) dot += static_cast<double>(aOut[s]) * dAudioPad[s];
+            return dot;
+        };
+        for (int pi : fdParams) {
+            if (tape.clampedMask[pi]) continue;
+            const float v0 = tape.resolvedValues[pi];
+            const float eps = std::max(1e-4f, std::abs(v0) * 1e-3f);
+            const float vp = std::min(gd.params[pi].hi, v0 + eps);
+            const float vm = std::max(gd.params[pi].lo, v0 - eps);
+            dParam[pi] = vp - vm > 1e-7f
+                ? (dotRender(pi, vp) - dotRender(pi, vm)) / static_cast<double>(vp - vm)
+                : 0.0;
         }
     }
 

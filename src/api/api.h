@@ -1,11 +1,18 @@
 #pragma once
 
 #include "broaudio/engine.h"
+#include "broaudio/synth/synth_graph.h"
 
 #include <functional>
+#include <memory>
 #include <string>
 
+namespace bronze { class Value; }
+
 namespace broaudio::api {
+
+/// Unwrap a JS `SynthGraph` instance, plain descriptor object, or JSON string.
+std::shared_ptr<const broaudio::SynthGraph> synthGraphFromValue(bronze::Value v);
 
 /// Mount Web Audio API constructors and globals (AudioContext, AudioNode, GainNode,
 /// OscillatorNode, BiquadFilterNode, AnalyserNode, AudioBuffer, PannerNode, DelayNode, etc.)

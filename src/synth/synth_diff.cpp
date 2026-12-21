@@ -1,6 +1,6 @@
 // Differentiable SynthGraph forward capture + Brass MIR VJP reverse-mode backward.
 //
-// Each layer shape without ring-buffer delay lines (`bufCount == 0`) compiles a
+// Every layer shape (including stateful comb delay ring buffers) compiles a
 // dedicated reverse-mode VJP kernel via `brass::build_vjp` directly over the
 // exact same `synthdsp::prepNode` / `synthdsp::layerFrame` MIR as `synth_jit.cpp`,
 // cached process-wide by `plan.key`.
@@ -53,6 +53,8 @@ struct SynthAdVjpCall {
     float* gradFWordsIn = nullptr;
     const float* gradOut = nullptr;
     const float* gradFWordsOut = nullptr;
+    float* const* bufs = nullptr;
+    float* const* gradBufs = nullptr;
 };
 
 using SynthAdVjpThunkFn = void (*)(const SynthAdVjpCall* call, int32_t n);
@@ -151,15 +153,11 @@ constexpr int32_t adOff(size_t o) { return static_cast<int32_t>(o); }
 std::shared_ptr<const CompiledSynthVjp> compileLayerVjp(const LayerPlan& plan, int maxChunkFrames)
 {
     auto res = std::make_shared<CompiledSynthVjp>();
-    if (plan.bufCount > 0) {
-        res->error = "layer has delay ring buffers";
-        return res;
-    }
 
     auto mod = std::make_unique<Module>("synth_layer_ad");
     mod->set_allow_fp_reassociation(false);
 
-    // Primal signature (11 params):
+    // Primal signature (11 + bufCount params):
     //   0: ptr k          (active)
     //   1: ptr fWordsIn   (active)
     //   2: ptr ki
@@ -168,11 +166,14 @@ std::shared_ptr<const CompiledSynthVjp> compileLayerVjp(const LayerPlan& plan, i
     //   8: ptr out        (output_ptr)
     //   9: ptr fWordsOut  (output_ptr)
     //  10: i32 n
+    //  11..11+bufCount-1: ptr buf_0..buf_{B-1} (active mutable delay rings)
+    constexpr size_t kBufParamBase = 11;
     std::vector<Type> pTypes = {
         Type::ptr(), Type::ptr(), Type::ptr(), Type::ptr(),
         Type::ptr(), Type::ptr(), Type::ptr(), Type::ptr(),
         Type::ptr(), Type::ptr(), Type::i32()
     };
+    for (int b = 0; b < plan.bufCount; ++b) pTypes.push_back(Type::ptr());
     Function* fn = mod->create_function("synth_ad_primal", Type::void_type(), pTypes);
     {
         brass::codegen::AudioKernelBuilder kb(*mod, fn);
@@ -199,6 +200,8 @@ std::shared_ptr<const CompiledSynthVjp> compileLayerVjp(const LayerPlan& plan, i
             cx.kiv.resize(plan.kiCount);
             for (int i = 0; i < plan.kiCount; ++i) cx.kiv[i] = {b.build_load(Type::i32(), kip, 4 * i)};
         }
+        cx.bufv.resize(plan.bufCount);
+        for (int bi = 0; bi < plan.bufCount; ++bi) cx.bufv[bi] = ps[kBufParamBase + static_cast<size_t>(bi)];
         for (int c = 0; c < kSynthExciteChannels; ++c) cx.exv[c] = ps[4 + c];
 
         cx.fw.resize(plan.words);
@@ -241,12 +244,17 @@ std::shared_ptr<const CompiledSynthVjp> compileLayerVjp(const LayerPlan& plan, i
     brass::AdConfig cfg;
     cfg.active_params = {0};
     if (plan.words > 0) cfg.active_params.push_back(1);
+    for (int bi = 0; bi < plan.bufCount; ++bi) {
+        cfg.active_params.push_back(kBufParamBase + static_cast<size_t>(bi));
+    }
     cfg.output_ptr_params = {8};
     if (plan.words > 0) cfg.output_ptr_params.push_back(9);
     // A `for (i = 0; i < n; ++i)` loop enters its header `n + 1` times (n body
     // iterations plus 1 exit iteration carrying final state to `fWordsOut`).
     cfg.max_loop_tape_iters = static_cast<uint32_t>(std::max(maxChunkFrames, 64) + 4);
-    cfg.checkpoint_slots = 16;
+    // Disable checkpoint replay when mutable ring buffers are present so each
+    // chunk runs forward once on its exact entry snapshot and tapes all reads.
+    cfg.checkpoint_slots = plan.bufCount > 0 ? 0 : 16;
     cfg.checkpoint_segment_len = 16;
     cfg.nan_safe_guards = true;
     cfg.prune_dead_primal = true;
@@ -279,8 +287,10 @@ std::shared_ptr<const CompiledSynthVjp> compileLayerVjp(const LayerPlan& plan, i
         tb.position_at_end(e);
 
         auto ldPtr = [&](size_t offset) -> Value* { return tb.build_load(Type::ptr(), cPtr, adOff(offset)); };
+        Value* bufsArr = plan.bufCount > 0 ? ldPtr(offsetof(SynthAdVjpCall, bufs)) : nullptr;
+        Value* gradBufsArr = plan.bufCount > 0 ? ldPtr(offsetof(SynthAdVjpCall, gradBufs)) : nullptr;
         std::vector<Value*> cargs;
-        cargs.reserve(11 + shadowIndices.size());
+        cargs.reserve(kBufParamBase + static_cast<size_t>(plan.bufCount) + shadowIndices.size());
         cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, k)));
         cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, fWordsIn)));
         cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, ki)));
@@ -290,13 +300,21 @@ std::shared_ptr<const CompiledSynthVjp> compileLayerVjp(const LayerPlan& plan, i
         cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, outScratch)));
         cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, fWordsOutScratch)));
         cargs.push_back(nArg);
+        for (int bi = 0; bi < plan.bufCount; ++bi) {
+            cargs.push_back(tb.build_load(Type::ptr(), bufsArr, static_cast<int32_t>(bi * sizeof(float*))));
+        }
 
         for (size_t idx : shadowIndices) {
             if (idx == 0) cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, gradK)));
             else if (idx == 1) cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, gradFWordsIn)));
             else if (idx == 8) cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, gradOut)));
             else if (idx == 9) cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, gradFWordsOut)));
-            else cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, gradK)));
+            else if (idx >= kBufParamBase && idx < kBufParamBase + static_cast<size_t>(plan.bufCount)) {
+                const size_t bi = idx - kBufParamBase;
+                cargs.push_back(tb.build_load(Type::ptr(), gradBufsArr, static_cast<int32_t>(bi * sizeof(float*))));
+            } else {
+                cargs.push_back(ldPtr(offsetof(SynthAdVjpCall, gradK)));
+            }
         }
         tb.build_call(vjpRes.diff_fn->name(), Type::void_type(), cargs);
         tb.build_ret_void();
@@ -384,12 +402,14 @@ struct LayerChunkRecord {
     std::vector<float> k;
     std::vector<float> fWordsIn;
     std::vector<int32_t> iWordsIn;
+    std::vector<std::vector<float>> bufsIn;
     std::vector<EnvChunkMeta> envMeta;
 };
 
 struct LayerTapeRecord {
     int layerIdx = 0;
     std::vector<int32_t> ki;
+    std::vector<size_t> bufSizes;
     std::shared_ptr<const CompiledSynthVjp> vjp;
     std::vector<LayerChunkRecord> chunks;
 };
@@ -473,6 +493,8 @@ std::shared_ptr<SynthDiffTape> renderSynthForwardForDiff(
         LayerTapeRecord& lrec = tape->layers[li];
         lrec.layerIdx = static_cast<int>(li);
         lrec.ki = lr.ki;
+        lrec.bufSizes.resize(plan.bufCount);
+        for (int bi = 0; bi < plan.bufCount; ++bi) lrec.bufSizes[bi] = lr.bufMem[bi].size();
         lrec.vjp = getOrCompileLayerVjp(plan, maxChunk);
         if (!lrec.vjp || !lrec.vjp->ok) tape->allMirVjp = false;
 
@@ -553,6 +575,7 @@ std::shared_ptr<SynthDiffTape> renderSynthForwardForDiff(
                 if (plan.wordIsInt[w]) rec.iWordsIn[w] = static_cast<int32_t>(lr.words[w]);
                 else rec.fWordsIn[w] = wordToFloat(lr.words[w]);
             }
+            if (plan.bufCount > 0) rec.bufsIn = lr.bufMem;
             rec.envMeta = std::move(envMeta);
             lrec.chunks.push_back(std::move(rec));
 
@@ -659,6 +682,16 @@ bool backwardSynthDiff(
         std::vector<float> outScratch(std::max(tape.options.chunkFrames, 256), 0.0f);
         std::vector<float> fwOutScratch(std::max(plan.words, 1), 0.0f);
         std::vector<float> dummyZero(1, 0.0f);
+        std::vector<std::vector<float>> bufWork(plan.bufCount);
+        std::vector<std::vector<float>> gradBufs(plan.bufCount);
+        std::vector<float*> bufWorkPtrs(plan.bufCount, nullptr);
+        std::vector<float*> gradBufPtrs(plan.bufCount, nullptr);
+        for (int bi = 0; bi < plan.bufCount; ++bi) {
+            bufWork[bi].assign(lrec.bufSizes[bi], 0.0f);
+            gradBufs[bi].assign(lrec.bufSizes[bi], 0.0f);
+            bufWorkPtrs[bi] = bufWork[bi].data();
+            gradBufPtrs[bi] = gradBufs[bi].data();
+        }
 
         // Accumulated envelope segment (m, c) adjoints across chunks within the same segment.
         std::vector<double> envDmAcc(L.envs.size(), 0.0);
@@ -669,6 +702,10 @@ bool backwardSynthDiff(
             if (static_cast<int>(outScratch.size()) < rec.len) outScratch.resize(rec.len);
             std::fill(dKChunk.begin(), dKChunk.end(), 0.0f);
             std::fill(dFWordsIn.begin(), dFWordsIn.end(), 0.0f);
+            for (int bi = 0; bi < plan.bufCount; ++bi) {
+                std::memcpy(bufWork[bi].data(), rec.bufsIn[bi].data(),
+                            bufWork[bi].size() * sizeof(float));
+            }
 
             SynthAdVjpCall call;
             call.k = rec.k.data();
@@ -684,6 +721,8 @@ bool backwardSynthDiff(
             call.gradFWordsIn = dFWordsIn.data();
             call.gradOut = dAudioPad.data() + rec.startSample;
             call.gradFWordsOut = dFWords.data();
+            call.bufs = plan.bufCount > 0 ? bufWorkPtrs.data() : nullptr;
+            call.gradBufs = plan.bufCount > 0 ? gradBufPtrs.data() : nullptr;
 
             lrec.vjp->thunk(&call, rec.len);
 
@@ -800,6 +839,17 @@ bool backwardSynthDiff(
                     dParam[md.decay] += drr * drr_dDecay;
                 }
             }
+        }
+
+        for (const CombDef& c : L.combs) {
+            const NodePlan& nd = plan.nodes[c.node];
+            const double combFreq = static_cast<double>(tape.resolvedValues[c.freq]);
+            const double D = fs / std::max(1.0, combFreq);
+            if (c.freq >= 0 && combFreq > 1.0 && D > 2.0 && D < 262144.0) {
+                dParam[c.freq] += static_cast<double>(dKTotal[nd.kBase]) * (-fs / (combFreq * combFreq));
+            }
+            if (c.feedback >= 0) dParam[c.feedback] += static_cast<double>(dKTotal[nd.kBase + 1]);
+            if (c.damp >= 0) dParam[c.damp] -= static_cast<double>(dKTotal[nd.kBase + 2]);
         }
 
         for (const ExciteDef& ex : L.excites) {

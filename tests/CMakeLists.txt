@@ -96,6 +96,7 @@ foreach(test ${BROAUDIO_TESTS})
 endforeach()
 # The box reference's tests reach its internal radiation and panel solver.
 target_include_directories(test_reference_box PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(test_verified_dsp_kernel PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
 # Real-device measurement tool (latency, xruns, device events); not a test.
 add_executable(audio_device_probe audio_device_probe.cpp)

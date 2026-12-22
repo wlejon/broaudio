@@ -1,6 +1,9 @@
 #include "test_harness.h"
 #include "broaudio/verified_dsp_kernel.h"
 #include "broaudio/engine.h"
+#if BROAUDIO_HAS_JIT
+#include "verified_dsp_math.h"
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -267,15 +270,127 @@ TEST(verified_dsp_rcu_reclaims_hot_swapped_jit_kernels)
     ASSERT_EQ(proc.hotSwapCount(), 104u);
     ASSERT_EQ(proc.reclaimRetiredKernels(), 0u);
 
-    // At most the 2 ping-pong slots may still retain a kernel; all earlier
+    // Only the single active snapshot may still retain a kernel; all retired
     // hot-swapped JIT kernels must have been reclaimed by RcuDomain.
     size_t aliveCount = 0;
     for (const auto& wp : weakKeepAlives) {
         if (!wp.expired()) ++aliveCount;
     }
-    ASSERT_TRUE(aliveCount <= 2);
+    ASSERT_TRUE(aliveCount <= 1);
     ASSERT_TRUE(weakKeepAlives.size() >= 50);
     ASSERT_TRUE(weakKeepAlives.front().expired());
+    PASS();
+}
+
+static float rawClampFnA(float s, float, float, float) { return (s > 0.5f) ? 0.5f : ((s < -0.5f) ? -0.5f : s); }
+static float rawClampFnB(float s, float, float, float) { return (s > 0.25f) ? 0.25f : ((s < -0.25f) ? -0.25f : s); }
+
+TEST(verified_dsp_concurrent_rapid_hotswap_and_speaker_safety_negatives)
+{
+    // 1. Rapid multi-swap stress while an audio thread continuously holds ReadScope:
+    //    regression for the 2-slot ping-pong in-place overwrite UAF bug.
+    VerifiedDspProcessor proc;
+    VerifiedDspCompileOptions fastOpts;
+    fastOpts.enableSuperopt = false;
+    ASSERT_TRUE(proc.compileAndInstall("(sample) => sample * 0.5", fastOpts));
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> badSample{false};
+    std::atomic<uint64_t> callbacks{0};
+    std::thread audioThread([&]() {
+        float inBuf[64], outBuf[64];
+        for (int i = 0; i < 64; ++i) inBuf[i] = 0.8f;
+        while (!stop.load(std::memory_order_relaxed)) {
+            proc.processBlock(inBuf, outBuf, 64, 0.0, 48000.0);
+            for (int i = 0; i < 64; ++i) {
+                if (!std::isfinite(outBuf[i]) || outBuf[i] < -1.0f || outBuf[i] > 1.0f) {
+                    badSample.store(true, std::memory_order_relaxed);
+                }
+            }
+            callbacks.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    for (int i = 0; i < 40; ++i) {
+        if (i % 5 == 0) {
+            proc.setRawFunction((i % 10 == 0) ? rawClampFnA : rawClampFnB, true);
+        } else {
+            std::string src = "(sample) => sample * " + std::to_string(0.05f + 0.01f * static_cast<float>(i));
+            ASSERT_TRUE(proc.hotSwap(src, fastOpts));
+        }
+    }
+    while (callbacks.load(std::memory_order_relaxed) < 10) std::this_thread::yield();
+    stop.store(true, std::memory_order_relaxed);
+    audioThread.join();
+
+    ASSERT_TRUE(!badSample.load());
+    ASSERT_EQ(proc.reclaimRetiredKernels(), 0u);
+
+    // 1b. setRawFunction must clear verification flags, and setRawFunction(nullptr) must passthrough cleanly.
+    ASSERT_TRUE(proc.compileAndInstall("(sample) => sample * 0.5", fastOpts));
+    ASSERT_TRUE(proc.isVerified() && proc.isZeroAllocProven() && proc.isNanSafeProven() && proc.isMirEquivProven());
+    proc.setRawFunction(rawClampFnA, true);
+    ASSERT_TRUE(!proc.isVerified() && !proc.isZeroAllocProven() && !proc.isNanSafeProven() && !proc.isMirEquivProven());
+    ASSERT_TRUE(proc.kernelName().empty() && proc.currentSource().empty());
+    ASSERT_NEAR(proc.evalSample(0.9f, 0.0f), 0.5f, 1e-6f);
+    proc.setRawFunction(nullptr, true);
+    ASSERT_TRUE(proc.activeFunction() == nullptr);
+    ASSERT_NEAR(proc.evalSample(0.42f, 0.0f), 0.42f, 1e-6f);
+    ASSERT_EQ(proc.reclaimRetiredKernels(), 0u);
+
+    // 2. Direct negative/multi-block tests on certified dspmath::proveSpeakerProtectionSafety
+    {
+        brass::Module mod("speaker_neg_mod");
+        // Unprotected `sample / 0.0` (returns Inf/NaN) MUST be rejected.
+        brass::Function* badFn = mod.create_function(
+            "bad_div0", brass::Type::f32(),
+            {brass::Type::f32(), brass::Type::f32(), brass::Type::f32(), brass::Type::f32()});
+        brass::Builder b(mod);
+        b.set_function(badFn);
+        brass::BasicBlock* bb = b.append_block("entry");
+        brass::Value* s = b.add_block_param(bb, brass::Type::f32());
+        b.add_block_param(bb, brass::Type::f32());
+        b.add_block_param(bb, brass::Type::f32());
+        b.add_block_param(bb, brass::Type::f32());
+        b.position_at_end(bb);
+        b.build_ret(b.build_sdiv(s, b.build_fconst_f32(0.0f)));
+        ASSERT_TRUE(!dspmath::proveSpeakerProtectionSafety(*badFn, 1.0f));
+
+        // Safe constant kernel MUST reject invalid maxAmp (0, -1, NaN, +Inf) and accept +1.0f.
+        brass::Function* safeFn = mod.create_function(
+            "safe_const", brass::Type::f32(),
+            {brass::Type::f32(), brass::Type::f32(), brass::Type::f32(), brass::Type::f32()});
+        b.set_function(safeFn);
+        brass::BasicBlock* sbb = b.append_block("entry");
+        for (int p = 0; p < 4; ++p) b.add_block_param(sbb, brass::Type::f32());
+        b.position_at_end(sbb);
+        b.build_ret(b.build_fconst_f32(0.5f));
+        ASSERT_TRUE(dspmath::proveSpeakerProtectionSafety(*safeFn, 1.0f));
+        ASSERT_TRUE(!dspmath::proveSpeakerProtectionSafety(*safeFn, 0.25f));
+        ASSERT_TRUE(!dspmath::proveSpeakerProtectionSafety(*safeFn, 0.0f));
+        ASSERT_TRUE(!dspmath::proveSpeakerProtectionSafety(*safeFn, -1.0f));
+        ASSERT_TRUE(!dspmath::proveSpeakerProtectionSafety(*safeFn, std::numeric_limits<float>::quiet_NaN()));
+        ASSERT_TRUE(!dspmath::proveSpeakerProtectionSafety(*safeFn, std::numeric_limits<float>::infinity()));
+
+        // Multi-block branching kernel: safe when both exits are in [-1, 1], unsafe when one exit exceeds bound.
+        brass::Function* mbBad = mod.create_function(
+            "multi_block_bad", brass::Type::f32(),
+            {brass::Type::f32(), brass::Type::f32(), brass::Type::f32(), brass::Type::f32()});
+        b.set_function(mbBad);
+        brass::BasicBlock* mb0 = b.append_block("entry");
+        brass::BasicBlock* mb1 = b.append_block("hi");
+        brass::BasicBlock* mb2 = b.append_block("lo");
+        brass::Value* ms = b.add_block_param(mb0, brass::Type::f32());
+        for (int p = 0; p < 3; ++p) b.add_block_param(mb0, brass::Type::f32());
+        b.position_at_end(mb0);
+        b.build_br_if(b.build_sgt(ms, b.build_fconst_f32(0.0f)), mb1, mb2);
+        b.position_at_end(mb1);
+        b.build_ret(b.build_fconst_f32(0.5f));
+        b.position_at_end(mb2);
+        b.build_ret(b.build_fconst_f32(2.0f)); // Violates maxAmp=1.0f on second exit!
+        ASSERT_TRUE(!dspmath::proveSpeakerProtectionSafety(*mbBad, 1.0f));
+        ASSERT_TRUE(dspmath::proveSpeakerProtectionSafety(*mbBad, 2.5f));
+    }
     PASS();
 }
 

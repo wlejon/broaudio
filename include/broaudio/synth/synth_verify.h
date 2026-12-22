@@ -2,7 +2,8 @@
 
 // Formal verification & differential parity suite for broaudio's SynthGraph,
 // DSP Bus JIT (JitBusPipeline), and Spatial Voice JIT kernels using brass's
-// SMT/CDCL bitvector equivalence verifier (brass::verify::verify_mir_equivalence),
+// LRAT-certified SMT/CDCL bitvector equivalence verifier
+// (brass::verify::verify_mir_equivalence_certified + zero-SAT certificate recheck),
 // SMT guard elimination (brass::run_smt_guard_elimination), and MIR superoptimizer
 // (brass::run_mir_superopt).
 
@@ -28,11 +29,14 @@ struct SynthShape;
 
 // Result of optimizing a MIR function with brass::run_smt_guard_elimination +
 // brass::run_mir_superopt and proving Unopt MIR == Superopt MIR via
-// brass::verify::verify_mir_equivalence.
+// LRAT-certified brass::verify::verify_mir_equivalence_certified + zero-SAT recheck.
 struct SynthMirVerifyResult {
     bool proven = false;
+    bool certified = false;
+    bool rechecked = false;
     uint32_t guards_eliminated = 0;
     uint32_t superopt_rewrites = 0;
+    uint64_t proof_steps_checked = 0;
     std::string diagnostic;
 };
 
@@ -81,12 +85,14 @@ struct SynthParityResult {
 };
 
 // Lower any Opcode::fma_f32 / Opcode::fma_f64 instructions in `fn` to explicit
-// mul + add instructions so brass::verify::verify_mir_equivalence can symbolically
-// execute the function.
+// mul + add instructions so brass's certified MIR equivalence verifier can
+// symbolically execute the function.
 void lower_fma_for_verification(brass::Function& fn, brass::Module& mod);
 
 // Clone `fn`, run brass::run_smt_guard_elimination and brass::run_mir_superopt,
-// and formally prove Unopt MIR == Superopt MIR with brass::verify::verify_mir_equivalence.
+// and formally prove Unopt MIR == Superopt MIR with LRAT-certified
+// brass::verify::verify_mir_equivalence_certified (+ loop k-induction fallback)
+// and zero-SAT certificate recheck.
 SynthMirVerifyResult optimize_and_verify_mir(brass::Function& fn,
                                              brass::Module& mod,
                                              uint32_t loop_unroll_bound = 2);
@@ -113,7 +119,8 @@ SynthMirVerifyResult verify_voice_kernel_mir_equivalence(const VoiceJitTopology&
 
 // Prove that every FDiv / IDiv / FSqrt and constant in a MIR function is guarded
 // against division by zero, +-Inf denominators, NaN constants, and negative sqrt
-// inputs using IEEE-754 interval analysis + brass::verify::verify_mir_equivalence.
+// inputs using sound IEEE-754 interval analysis + LRAT-certified brass SMT/CDCL
+// proofs with zero-SAT certificate recheck.
 SynthNanSafetyResult verify_mir_nan_safety(const brass::Function& fn);
 
 // Prove NaN / div-by-zero / sqrt safety for a SynthShape's layer kernel.

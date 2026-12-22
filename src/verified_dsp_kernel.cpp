@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <new>
 #include <utility>
 
 namespace broaudio {
@@ -41,7 +42,7 @@ CustomDspKernel compileVerifiedDspKernel(
 
     if (opts.enableSuperopt) {
         SynthMirVerifyResult vres = optimize_and_verify_mir(*fn, mod);
-        if (!vres.proven) {
+        if (!vres.proven || !vres.certified || !vres.rechecked) {
             result.errorMessage = "SMT equivalence verification failed: " + vres.diagnostic;
             return result;
         }
@@ -50,8 +51,15 @@ CustomDspKernel compileVerifiedDspKernel(
         brass::verify::EquivOptions eqOpts;
         eqOpts.check_memory = false;
         eqOpts.check_guards = false;
-        auto selfEq = brass::verify::verify_mir_equivalence(*fn, *fn, eqOpts);
-        result.mirEquivProven = (selfEq.status == brass::verify::EquivStatus::ProvenEquivalent);
+        bool rechecked = false;
+        std::string recheckErr;
+        auto cert = dspmath::proveMirEquivCertifiedWithRecheck(*fn, *fn, eqOpts, rechecked, &recheckErr);
+        result.mirEquivProven = cert.is_equivalent() && cert.independently_verified && rechecked;
+        if (!result.mirEquivProven) {
+            result.errorMessage = "Certified MIR equivalence verification failed: " +
+                                  (!recheckErr.empty() ? recheckErr : cert.equiv.diagnostic);
+            return result;
+        }
     }
 
     result.nanSafeProven = dspmath::proveSpeakerProtectionSafety(*fn, result.maxAmp);
@@ -103,6 +111,8 @@ VerifiedDspProcessor::VerifiedDspProcessor() {
 }
 
 VerifiedDspProcessor::~VerifiedDspProcessor() {
+    const CustomDspKernel* cur = activeKernel_.exchange(nullptr, std::memory_order_acq_rel);
+    delete cur;
     rcu_.reclaim();
 }
 
@@ -136,34 +146,37 @@ bool VerifiedDspProcessor::hotSwap(
     return installKernel(std::move(kernel), true);
 }
 
+namespace {
+void deleteKernelSnapshot(void* p) noexcept {
+    delete static_cast<CustomDspKernel*>(p);
+}
+} // namespace
+
 bool VerifiedDspProcessor::installKernel(CustomDspKernel k, bool isHotSwap) {
     if (!k.valid || !k.fn) return false;
 
     std::lock_guard<std::mutex> lock(controlMutex_);
-    const uint32_t cur = activeIdx_.load(std::memory_order_relaxed);
-    const uint32_t next = (cur + 1u) & 1u;
-    CustomDspKernel displaced = std::move(kernels_[next]);
+    auto* fresh = new CustomDspKernel(std::move(k));
 
     lastError_.clear();
-    kernelName_ = k.kernelName;
-    currentSource_ = k.source;
+    kernelName_ = fresh->kernelName;
+    currentSource_ = fresh->source;
 
-    maxAmp_.store(k.maxAmp, std::memory_order_relaxed);
-    zeroAllocProven_.store(k.zeroAllocProven, std::memory_order_release);
-    nanSafeProven_.store(k.nanSafeProven, std::memory_order_release);
-    mirEquivProven_.store(k.mirEquivProven, std::memory_order_release);
-    verified_.store(k.verified, std::memory_order_release);
+    maxAmp_.store(fresh->maxAmp, std::memory_order_relaxed);
+    zeroAllocProven_.store(fresh->zeroAllocProven, std::memory_order_release);
+    nanSafeProven_.store(fresh->nanSafeProven, std::memory_order_release);
+    mirEquivProven_.store(fresh->mirEquivProven, std::memory_order_release);
+    verified_.store(fresh->verified, std::memory_order_release);
 
-    activeFn_.store(k.fn, std::memory_order_release);
-    kernels_[next] = std::move(k);
-    activeIdx_.store(next, std::memory_order_release);
+    // Publish activeKernel_ with seq_cst (Dekker pair with ReadScope + rcu_.retire)
+    // BEFORE updating activeFn_ so no reader can observe a split snapshot.
+    const CustomDspKernel* old = activeKernel_.exchange(fresh, std::memory_order_seq_cst);
+    activeFn_.store(fresh->fn, std::memory_order_release);
     (void)isHotSwap;
     hotSwapCount_.fetch_add(1, std::memory_order_relaxed);
 
-    if (displaced.fn != nullptr || displaced.jitKeepAlive != nullptr) {
-        rcu_.retire([old = std::make_shared<CustomDspKernel>(std::move(displaced))]() mutable {
-            old.reset();
-        });
+    if (old != nullptr) {
+        rcu_.retire(const_cast<CustomDspKernel*>(old), &deleteKernelSnapshot);
     }
     rcu_.reclaim();
     return true;
@@ -175,12 +188,34 @@ std::size_t VerifiedDspProcessor::reclaimRetiredKernels() noexcept {
 }
 
 void VerifiedDspProcessor::setRawFunction(DspKernelFnPtr fn, bool recordSwap) noexcept {
-    const uint32_t idx = activeIdx_.load(std::memory_order_acquire);
-    kernels_[idx].fn = fn;
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    kernelName_.clear();
+    currentSource_.clear();
+    zeroAllocProven_.store(false, std::memory_order_release);
+    nanSafeProven_.store(false, std::memory_order_release);
+    mirEquivProven_.store(false, std::memory_order_release);
+    verified_.store(false, std::memory_order_release);
+
+    CustomDspKernel* fresh = nullptr;
+    if (fn != nullptr) {
+        fresh = new (std::nothrow) CustomDspKernel();
+        if (fresh) {
+            fresh->valid = true;
+            fresh->fn = fn;
+        }
+    }
+    // Store activeFn_ BEFORE publishing activeKernel_ (seq_cst) so any reader
+    // observing fresh==nullptr via activeKernel_.load(seq_cst) is guaranteed to
+    // see the updated activeFn_ (never a stale JIT pointer from `old`).
     DspKernelFnPtr prev = activeFn_.exchange(fn, std::memory_order_acq_rel);
+    const CustomDspKernel* old = activeKernel_.exchange(fresh, std::memory_order_seq_cst);
     if (recordSwap && prev != nullptr && prev != fn) {
         hotSwapCount_.fetch_add(1, std::memory_order_relaxed);
     }
+    if (old != nullptr) {
+        rcu_.retire(const_cast<CustomDspKernel*>(old), &deleteKernelSnapshot);
+    }
+    rcu_.reclaim();
 }
 
 void VerifiedDspProcessor::processBlock(
@@ -193,8 +228,8 @@ void VerifiedDspProcessor::processBlock(
     if (!out || numSamples == 0) return;
 
     RcuDomain::ReadScope guard(rcu_);
-    const CustomDspKernel& k = kernels_[activeIdx_.load(std::memory_order_acquire)];
-    DspKernelFnPtr fn = k.fn ? k.fn : activeFn_.load(std::memory_order_acquire);
+    const CustomDspKernel* k = activeKernel_.load(std::memory_order_seq_cst);
+    DspKernelFnPtr fn = k ? k->fn : activeFn_.load(std::memory_order_acquire);
     if (!fn) {
         if (in && in != out) {
             std::memcpy(out, in, static_cast<size_t>(numSamples) * sizeof(float));
@@ -224,8 +259,8 @@ void VerifiedDspProcessor::processStereoInterleaved(
     if (!interleavedBuf || numFrames == 0) return;
 
     RcuDomain::ReadScope guard(rcu_);
-    const CustomDspKernel& k = kernels_[activeIdx_.load(std::memory_order_acquire)];
-    DspKernelFnPtr fn = k.fn ? k.fn : activeFn_.load(std::memory_order_acquire);
+    const CustomDspKernel* k = activeKernel_.load(std::memory_order_seq_cst);
+    DspKernelFnPtr fn = k ? k->fn : activeFn_.load(std::memory_order_acquire);
     if (!fn) return;
 
     const float p0 = params_[0].load(std::memory_order_relaxed);

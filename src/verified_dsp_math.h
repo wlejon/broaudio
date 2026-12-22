@@ -12,12 +12,46 @@
 #include <brass/mir/types.hpp>
 #include <brass/verify/smt_equiv.hpp>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace broaudio::dspmath {
 
 using namespace brass;
+
+inline brass::verify::CertifiedMirEquivResult proveMirEquivCertifiedWithRecheck(
+    const Function& before,
+    const Function& after,
+    const brass::verify::EquivOptions& eqOpts,
+    bool& outRechecked,
+    std::string* outRecheckErr = nullptr) {
+    brass::verify::CertifiedMirEquivOptions copts;
+    copts.equiv_opts = eqOpts;
+    copts.prefer_lrat_only = true;
+    copts.retain_sat_proof = true;
+    auto cert = brass::verify::verify_mir_equivalence_certified(before, after, copts);
+    outRechecked = false;
+    if (cert.is_equivalent() && cert.independently_verified) {
+        outRechecked = brass::verify::verify_mir_equivalence_certificate(
+            before, after, cert, copts, outRecheckErr);
+        return cert;
+    }
+    if (!cert.equiv.is_counterexample()) {
+        auto loopCert = brass::verify::verify_mir_loop_equivalence_certified(before, after, copts);
+        if (loopCert.is_equivalent() && loopCert.independently_verified) {
+            outRechecked = brass::verify::verify_mir_loop_equivalence_certificate(
+                before, after, loopCert, copts, outRecheckErr);
+            return loopCert;
+        }
+        if (loopCert.equiv.is_counterexample()) {
+            return loopCert;
+        }
+    }
+    return cert;
+}
 
 constexpr float kS1 = 6.28318530717958648f;
 constexpr float kS3 = -41.3417022403997548f;
@@ -122,33 +156,48 @@ inline Value* emitAtan(Builder& b, Value* x) {
     return b.build_select(b.build_slt(x, b.build_fconst_f32(0.0f)), b.build_neg(folded), folded);
 }
 
-// Formally prove via Brass SMT / bitvector symbolic execution that the kernel's
-// output is guaranteed finite (not NaN/Inf) and bounded within [-maxAmp, +maxAmp].
+// Formally prove via LRAT-certified Brass SMT + zero-SAT certificate recheck
+// that every return path of `kernelFn` produces a finite IEEE-754 binary32
+// output (not NaN/Inf) bounded within [-maxAmp, +maxAmp].
 inline bool proveSpeakerProtectionSafety(const Function& kernelFn, float maxAmp) {
+    if (!std::isfinite(maxAmp) || maxAmp <= 0.0f) return false;
+    if (kernelFn.return_type() != Type::f32() || kernelFn.param_types().size() != 4) return false;
+    for (Type pt : kernelFn.param_types()) {
+        if (pt != Type::f32()) return false;
+    }
+
     Module checkMod("dsp_safety_proof");
     Function* checkFn = clone_function(kernelFn, checkMod);
     if (!checkFn || !checkFn->entry_block()) return false;
 
-    BasicBlock* entry = checkFn->entry_block();
-    Instruction* term = entry->tail();
-    if (!term || term->opcode() != Opcode::ret || term->operand_count() == 0) return false;
-    Value* retVal = term->operand(0);
+    uint32_t maxBitsU32 = 0;
+    std::memcpy(&maxBitsU32, &maxAmp, sizeof(float));
 
-    Builder b(checkMod);
-    b.set_function(checkFn);
-    b.position_before(term);
-
+    // Instrument EVERY return terminator across all blocks of `checkFn`.
     // In IEEE-754 binary32, retVal is finite (neither NaN nor +-Inf) AND
     // satisfies -maxAmp <= retVal <= +maxAmp iff its 31-bit unsigned magnitude
     // (bitcast_i32_f32(retVal) & 0x7FFFFFFF) <=u bitcast_i32_f32(maxAmp).
-    uint32_t maxBitsU32 = 0;
-    std::memcpy(&maxBitsU32, &maxAmp, sizeof(float));
-    Value* outBits = b.build_bitcast_i32_f32(retVal);
-    Value* outMag = b.build_and(outBits, b.build_iconst_i32(0x7FFFFFFF));
-    Value* badFlag = b.build_ugt(outMag, b.build_iconst_i32(static_cast<int32_t>(maxBitsU32)));
-    Value* badF32 = b.build_select(badFlag, b.build_fconst_f32(1.0f), b.build_fconst_f32(0.0f));
-    term->operands().clear();
-    term->add_operand(badF32);
+    Builder b(checkMod);
+    b.set_function(checkFn);
+    size_t retsInstrumented = 0;
+    for (BasicBlock* bb : checkFn->blocks()) {
+        if (!bb) continue;
+        Instruction* term = bb->tail();
+        if (!term || term->opcode() != Opcode::ret) continue;
+        if (term->operand_count() == 0) return false;
+        Value* retVal = term->operand(0);
+        if (!retVal || retVal->type() != Type::f32()) return false;
+
+        b.position_before(term);
+        Value* outBits = b.build_bitcast_i32_f32(retVal);
+        Value* outMag = b.build_and(outBits, b.build_iconst_i32(0x7FFFFFFF));
+        Value* badFlag = b.build_ugt(outMag, b.build_iconst_i32(static_cast<int32_t>(maxBitsU32)));
+        Value* badF32 = b.build_select(badFlag, b.build_fconst_f32(1.0f), b.build_fconst_f32(0.0f));
+        term->operands().clear();
+        term->add_operand(badF32);
+        ++retsInstrumented;
+    }
+    if (retsInstrumented == 0) return false;
 
     Function* refFn = checkMod.create_function(
         "ref_zero", Type::f32(),
@@ -165,9 +214,10 @@ inline bool proveSpeakerProtectionSafety(const Function& kernelFn, float maxAmp)
 
     brass::verify::EquivOptions eqOpts;
     eqOpts.check_memory = false;
-    eqOpts.check_guards = false;
-    auto eqRes = brass::verify::verify_mir_equivalence(*checkFn, *refFn, eqOpts);
-    return eqRes.status == brass::verify::EquivStatus::ProvenEquivalent;
+    eqOpts.check_guards = true;
+    bool rechecked = false;
+    auto cert = proveMirEquivCertifiedWithRecheck(*checkFn, *refFn, eqOpts, rechecked);
+    return cert.is_equivalent() && cert.independently_verified && rechecked;
 }
 
 } // namespace broaudio::dspmath

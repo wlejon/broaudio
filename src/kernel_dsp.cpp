@@ -207,8 +207,9 @@ CustomDspKernel compileVerifiedBrokernelDsp(
         brass::verify::EquivOptions eqOpts;
         eqOpts.check_memory = false;
         eqOpts.check_guards = false;
-        auto selfEq = brass::verify::verify_mir_equivalence(*pfn, *pfn, eqOpts);
-        result.mirEquivProven = (selfEq.status == brass::verify::EquivStatus::ProvenEquivalent);
+        bool rechecked = false;
+        auto cert = dspmath::proveMirEquivCertifiedWithRecheck(*pfn, *pfn, eqOpts, rechecked);
+        result.mirEquivProven = cert.is_equivalent() && cert.independently_verified && rechecked;
         result.nanSafeProven = dspmath::proveSpeakerProtectionSafety(*pfn, result.maxAmp);
         if (!result.mirEquivProven || !result.nanSafeProven) {
             result.errorMessage = "compileVerifiedBrokernelDsp: SMT speaker-protection proof failed";

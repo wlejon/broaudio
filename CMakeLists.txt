@@ -156,6 +156,7 @@ add_library(broaudio STATIC
     src/synth/synth_batch_jit.cpp
     src/synth/synth_diff.cpp
     src/synth_verify.cpp
+    src/synth_verify_nan.cpp
     src/verified_dsp_compiler.cpp
     src/verified_dsp_kernel.cpp
     src/clip/clip.cpp

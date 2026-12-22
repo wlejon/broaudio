@@ -97,7 +97,8 @@ public:
     // the number of retired kernels still awaiting reader completion.
     std::size_t reclaimRetiredKernels() noexcept;
 
-    // Directly swap a raw native C function pointer (lock-free).
+    // Control-plane swap to a raw native C function pointer (acquires controlMutex_,
+    // retires any previous kernel snapshot via RcuDomain, and clears verification flags).
     void setRawFunction(DspKernelFnPtr fn, bool recordSwap = true) noexcept;
 
     DspKernelFnPtr activeFunction() const noexcept {
@@ -121,8 +122,8 @@ public:
     // Evaluate a single sample using the currently active kernel and atomic params.
     float evalSample(float sample, float time = 0.0f) const noexcept {
         RcuDomain::ReadScope guard(rcu_);
-        const CustomDspKernel& k = kernels_[activeIdx_.load(std::memory_order_acquire)];
-        DspKernelFnPtr fn = k.fn ? k.fn : activeFn_.load(std::memory_order_acquire);
+        const CustomDspKernel* k = activeKernel_.load(std::memory_order_seq_cst);
+        DspKernelFnPtr fn = k ? k->fn : activeFn_.load(std::memory_order_acquire);
         if (!fn) return sample;
         float p0 = params_[0].load(std::memory_order_relaxed);
         float p1 = params_[1].load(std::memory_order_relaxed);
@@ -131,8 +132,8 @@ public:
 
     float evalSampleWithParams(float sample, float time, float p0, float p1) const noexcept {
         RcuDomain::ReadScope guard(rcu_);
-        const CustomDspKernel& k = kernels_[activeIdx_.load(std::memory_order_acquire)];
-        DspKernelFnPtr fn = k.fn ? k.fn : activeFn_.load(std::memory_order_acquire);
+        const CustomDspKernel* k = activeKernel_.load(std::memory_order_seq_cst);
+        DspKernelFnPtr fn = k ? k->fn : activeFn_.load(std::memory_order_acquire);
         if (!fn) return sample;
         return fn(sample, time, p0, p1);
     }
@@ -192,8 +193,9 @@ private:
 
     mutable std::mutex controlMutex_;
     mutable RcuDomain rcu_;
-    CustomDspKernel kernels_[2];
-    std::atomic<uint32_t> activeIdx_{0};
+    // Owned heap-allocated immutable snapshot retired through `rcu_` on every swap,
+    // preventing in-place overwrite UAF when multiple hot-swaps occur during an audio callback.
+    std::atomic<const CustomDspKernel*> activeKernel_{nullptr};
     std::string lastError_;
     std::string kernelName_;
     std::string currentSource_;

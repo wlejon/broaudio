@@ -38,6 +38,8 @@ TEST(synth_graph_mir_equivalence_all_shapes)
             std::printf("  MIR equiv failed: %s\n", res.diagnostic.c_str());
         }
         ASSERT_TRUE(res.proven);
+        ASSERT_TRUE(res.certified);
+        ASSERT_TRUE(res.rechecked);
     }
 
     // Impulse generator shapes across all 4 variants (Impulse, Rect, Hann, Decay)
@@ -51,6 +53,8 @@ TEST(synth_graph_mir_equivalence_all_shapes)
     auto imp_g = SynthGraph::fromJson(impulse_json);
     SynthMirVerifyResult imp_res = verify_synth_graph_mir_equivalence(*imp_g, 2);
     ASSERT_TRUE(imp_res.proven);
+    ASSERT_TRUE(imp_res.certified);
+    ASSERT_TRUE(imp_res.rechecked);
     PASS();
 }
 
@@ -80,6 +84,8 @@ TEST(bus_kernel_mir_equivalence_all_topologies)
                                     res.diagnostic.c_str());
                     }
                     ASSERT_TRUE(res.proven);
+                    ASSERT_TRUE(res.certified);
+                    ASSERT_TRUE(res.rechecked);
                 }
             }
         }
@@ -106,6 +112,8 @@ TEST(voice_kernel_mir_equivalence_all_topologies)
                         std::printf("  Voice MIR equiv failed: %s\n", res.diagnostic.c_str());
                     }
                     ASSERT_TRUE(res.proven);
+                    ASSERT_TRUE(res.certified);
+                    ASSERT_TRUE(res.rechecked);
                 }
             }
         }
@@ -408,6 +416,122 @@ TEST(bus_pipeline_nan_sanitization_and_foldback_parity)
     ASSERT_TRUE(std::isfinite(pipeline->state().filterStateL[0].z2));
     ASSERT_TRUE(std::isfinite(pipeline->state().filterStateR[0].z1));
     ASSERT_TRUE(std::isfinite(pipeline->state().filterStateR[0].z2));
+    PASS();
+}
+
+TEST(nan_safety_soundness_regressions)
+{
+    using namespace brass;
+
+    // 1. 1.0f / ((x - x) + 1.0f): NaN when x is Inf or NaN -> MUST be rejected!
+    {
+        Module mod("sub_self_nan");
+        Function* fn = mod.create_function("f", Type::f32(), {Type::f32()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* bb = b.append_block("entry");
+        Value* x = b.add_block_param(bb, Type::f32());
+        b.position_at_end(bb);
+        Value* denom = b.build_fadd(b.build_sub(x, x), b.build_fconst_f32(1.0f));
+        b.build_ret(b.build_sdiv(b.build_fconst_f32(1.0f), denom));
+        SynthNanSafetyResult res = verify_mir_nan_safety(*fn);
+        ASSERT_TRUE(!res.safe);
+    }
+
+    // 2. 1.0f / (fabs(x) + 1.0f) and 1.0f / (x*x + 1.0f) on unbounded x (can be NaN/Inf) -> MUST be rejected!
+    {
+        Module mod("fabs_nan");
+        Function* fn = mod.create_function("f", Type::f32(), {Type::f32()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* bb = b.append_block("entry");
+        Value* x = b.add_block_param(bb, Type::f32());
+        b.position_at_end(bb);
+        Value* denom = b.build_fadd(b.build_fabs_f32(x), b.build_fconst_f32(1.0f));
+        b.build_ret(b.build_sdiv(b.build_fconst_f32(1.0f), denom));
+        ASSERT_TRUE(!verify_mir_nan_safety(*fn).safe);
+    }
+    {
+        Module mod("sq_nan");
+        Function* fn = mod.create_function("f", Type::f32(), {Type::f32()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* bb = b.append_block("entry");
+        Value* x = b.add_block_param(bb, Type::f32());
+        b.position_at_end(bb);
+        Value* denom = b.build_fadd(b.build_mul(x, x), b.build_fconst_f32(1.0f));
+        b.build_ret(b.build_sdiv(b.build_fconst_f32(1.0f), denom));
+        ASSERT_TRUE(!verify_mir_nan_safety(*fn).safe);
+    }
+
+    // 3. sqrt(-0.0f) via neg(0.0f) is well-defined (-0.0f) -> MUST pass!
+    {
+        Module mod("sqrt_neg_zero");
+        Function* fn = mod.create_function("f", Type::f32(), {Type::f32()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* bb = b.append_block("entry");
+        b.add_block_param(bb, Type::f32());
+        b.position_at_end(bb);
+        Value* nz = b.build_neg(b.build_fconst_f32(0.0f));
+        b.build_ret(b.build_sqrt_f32(nz));
+        ASSERT_TRUE(verify_mir_nan_safety(*fn).safe);
+    }
+
+    // 4. f64 sqrt and f64 sdiv must reject negative / zero / NaN inputs without type mismatch.
+    {
+        Module mod("f64_hazards");
+        Function* fnDiv = mod.create_function("f_div64", Type::f64(), {Type::f64()});
+        Builder b(mod);
+        b.set_function(fnDiv);
+        BasicBlock* bb = b.append_block("entry");
+        Value* x = b.add_block_param(bb, Type::f64());
+        b.position_at_end(bb);
+        b.build_ret(b.build_sdiv(b.build_fconst_f64(1.0), x));
+        ASSERT_TRUE(!verify_mir_nan_safety(*fnDiv).safe);
+
+        Function* fnSqrt = mod.create_function("f_sqrt64", Type::f64(), {Type::f64()});
+        b.set_function(fnSqrt);
+        BasicBlock* sb = b.append_block("entry");
+        Value* sx = b.add_block_param(sb, Type::f64());
+        b.position_at_end(sb);
+        b.build_ret(b.build_sqrt_f64(sx));
+        ASSERT_TRUE(!verify_mir_nan_safety(*fnSqrt).safe);
+    }
+
+    // 5. Large-p RNE tie-to-even counterexample: p = 2^23 + 1 -> (p - floor(p + 0.5)) == -1.0 -> div by 0!
+    {
+        Module mod("large_p_rne");
+        Function* fn = mod.create_function("f_large_p", Type::f32(), {Type::f32()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* bb = b.append_block("entry");
+        Value* x = b.add_block_param(bb, Type::f32());
+        b.position_at_end(bb);
+        // Clamp x to [8388608.0f, 8388610.0f] so p is proven finite, yet p = 8388609.0f hits -1.0f!
+        Value* p = b.build_fmin_f32(b.build_fmax_f32(x, b.build_fconst_f32(8388608.0f)),
+                                    b.build_fconst_f32(8388610.0f));
+        Value* frac = b.build_sub(p, b.build_floor_f32(b.build_fadd(p, b.build_fconst_f32(0.5f))));
+        Value* denom = b.build_fadd(frac, b.build_fconst_f32(1.0f));
+        b.build_ret(b.build_sdiv(b.build_fconst_f32(1.0f), denom));
+        ASSERT_TRUE(!verify_mir_nan_safety(*fn).safe);
+    }
+
+    // 6. Signed i32 wraparound to 0 in integer divisor MUST be rejected!
+    {
+        Module mod("i32_wrap_div0");
+        Function* fn = mod.create_function("f_wrap", Type::i32(), {Type::i32()});
+        Builder b(mod);
+        b.set_function(fn);
+        BasicBlock* bb = b.append_block("entry");
+        Value* x = b.add_block_param(bb, Type::i32());
+        b.position_at_end(bb);
+        Value* c = b.build_iconst_i32(0x40000000);
+        Value* s1 = b.build_add(c, c);
+        Value* denom = b.build_add(s1, s1); // wraps to 0 in i32!
+        b.build_ret(b.build_sdiv(x, denom));
+        ASSERT_TRUE(!verify_mir_nan_safety(*fn).safe);
+    }
     PASS();
 }
 

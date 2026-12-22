@@ -3,8 +3,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <algorithm>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace broaudio {
@@ -13,6 +16,8 @@ namespace broaudio {
 // Ported from talkie-qt's LockFreeRingBuffer.
 template<typename T>
 class RingBuffer {
+    static_assert(std::is_trivially_copyable_v<T>,
+                  "RingBuffer<T> uses memcpy/memset and requires a trivially copyable T");
 public:
     explicit RingBuffer(size_t size)
         : size_(nextPowerOfTwo(size))
@@ -46,6 +51,7 @@ public:
         const size_t r = readIndex_.load(std::memory_order_acquire);
         size_t available = (r - w - 1) & mask_;
         size_t toWrite = std::min(count, available);
+        if (toWrite == 0) return 0;
 
         size_t firstPart = std::min(toWrite, size_ - w);
         std::memcpy(&buffer_[w], items, firstPart * sizeof(T));
@@ -61,6 +67,7 @@ public:
         const size_t w = writeIndex_.load(std::memory_order_acquire);
         size_t available = (w - r) & mask_;
         size_t toRead = std::min(count, available);
+        if (toRead == 0) return 0;
 
         size_t firstPart = std::min(toRead, size_ - r);
         std::memcpy(items, &buffer_[r], firstPart * sizeof(T));
@@ -86,13 +93,20 @@ public:
                writeIndex_.load(std::memory_order_acquire);
     }
 
+    /// Reset indices to empty. Caller must ensure no concurrent producer or
+    /// consumer is active (quiescent / stopped audio stream).
     void reset() {
-        readIndex_.store(0, std::memory_order_relaxed);
+        readIndex_.store(0, std::memory_order_release);
         writeIndex_.store(0, std::memory_order_release);
     }
 
 private:
     static size_t nextPowerOfTwo(size_t n) {
+        if (n <= 2) return 2;
+        constexpr size_t kMaxPow2 = (std::numeric_limits<size_t>::max() >> 1) + 1;
+        if (n > kMaxPow2) {
+            throw std::length_error("RingBuffer size exceeds maximum power-of-two capacity");
+        }
         n--;
         n |= n >> 1; n |= n >> 2; n |= n >> 4;
         n |= n >> 8; n |= n >> 16;

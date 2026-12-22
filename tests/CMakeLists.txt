@@ -23,6 +23,7 @@ set(BROAUDIO_TESTS
     test_chorus
     test_distortion
     test_ring_buffer
+    test_rt_protocol_formal
     test_voice_allocator
     test_effect_order
     test_unison

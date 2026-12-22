@@ -28,6 +28,13 @@ $env:SDL_AUDIODRIVER="dummy"; ctest --test-dir build -C Release --output-on-fail
 - `audio_device_probe` and `audio_loopback_probe` are built with tests (not registered with CTest) for live device and loopback diagnostics.
 - Tests use the header-only harness in `tests/test_harness.h`; add new tests to `BROAUDIO_TESTS` in `tests/CMakeLists.txt` and prefer `initHeadless()` + `renderBlock()`.
 
+## Formal Verification Gates (Agent Inner Loop)
+
+| If you touched... | Run immediately |
+|---|---|
+| `include/broaudio/rcu.h`, `src/rcu.cpp`, `include/broaudio/atomic_shared_ptr.h`, `include/broaudio/core/ring_buffer.h` (lock-free RT QSBR swap or SPSC ring buffer) | `cmake --build build --target test_rt_protocol_formal -j4 && ./build/tests/test_rt_protocol_formal` |
+| Ecosystem-wide fast formal gate | `../bro/scripts/verify-formal.sh --repo broaudio` (or `--repo all`) |
+
 ## CMake Targets & Options
 
 **Targets:** `broaudio_codecs`, `broaudio`, `broaudio_api`, `broaudio_reference_bank`, `audio_device_probe`, `audio_loopback_probe`, plus per-file test executables (and `broaudio_test_api*` + `_gcstress` when `BRASS_HOST_BACKEND` is enabled).

@@ -6,7 +6,7 @@
 #include "broaudio/device.h"
 #include "broaudio/log.h"
 #include "backends.h"
-#include "stream_resampler.h"
+#include "broaudio/dsp/stream_resampler.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN

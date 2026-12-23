@@ -194,7 +194,8 @@ add_library(broaudio STATIC
     src/device/device.cpp
     src/device/backend_sdl.cpp
     src/device/backend_null.cpp
-    src/device/stream_resampler.cpp
+    src/dsp/stream_resampler.cpp
+    src/clock_bridge.cpp
     src/rcu.cpp
     src/dsp/jit/jit_bus_builder.cpp
     src/dsp/jit/jit_bus_pipeline.cpp

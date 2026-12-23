@@ -1,5 +1,5 @@
 #include "broaudio/clip/file_stream.h"
-#include "../device/stream_resampler.h"
+#include "broaudio/dsp/stream_resampler.h"
 
 #include <algorithm>
 #include <chrono>

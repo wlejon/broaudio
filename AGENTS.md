@@ -54,10 +54,11 @@ $env:SDL_AUDIODRIVER="dummy"; ctest --test-dir build -C Release --output-on-fail
 | Path | Contents |
 |---|---|
 | `include/broaudio/` | Public C++ headers (mirrors `src/`); headers carry per-call threading/clamping contracts |
-| `src/device/` | Device abstraction (`device.cpp`, `backend_pipewire.cpp`, `backend_wasapi.cpp`, `backend_coreaudio.cpp`, `backend_sdl.cpp`, `backend_null.cpp`, `stream_resampler.cpp`) |
-| `src/dsp/`, `src/dsp/jit/` | Effects, `PartitionedConvolver`, `ConvolutionReverb`, Brass JIT bus pipelines |
+| `src/device/` | Device abstraction (`device.cpp`, `backend_pipewire.cpp`, `backend_wasapi.cpp`, `backend_coreaudio.cpp`, `backend_sdl.cpp`, `backend_null.cpp`) |
+| `src/dsp/`, `src/dsp/jit/` | Effects, `StreamResampler` (streaming, trimmable rate conversion), `PartitionedConvolver`, `ConvolutionReverb`, Brass JIT bus pipelines |
 | `src/mix/` | `OutputStage` (sound groups, listener EQ, hearing compensation, crossfeed, night mode, leveller, limiter) |
 | `src/spatial/` | 3D listener, ISO 9613-1 air absorption, per-voice chain, `voice_jit` Brass kernels |
+| `src/clock_bridge.cpp` | `ClockBridge`: audio between two clocks (devices, network) at the shortest safe delay |
 | `src/synth/` | Oscillators, wavetable, voice allocator, declarative `SynthGraph` + interpreter + Brass JIT |
 | `src/ear/` | Offline audio analysis (`measure`, `transcribe`, `compare`, `check`, `cues`, `hearing`, `spatial`, `quality`, `decompose`), spectrograms, and `ear::fit` (IPOP CMA-ES) |
 | `src/reference/` | Physical sphere/box impact synthesis, banks, recording chains, and `readImpact` network |

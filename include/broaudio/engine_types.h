@@ -36,7 +36,7 @@
 namespace broaudio {
 
 class FileStreamRunner;
-class StreamResampler;   // private (src/device/stream_resampler.h)
+class StreamResampler;   // broaudio/dsp/stream_resampler.h
 
 // Device options for Engine::init. All optional.
 struct AudioDeviceConfig {

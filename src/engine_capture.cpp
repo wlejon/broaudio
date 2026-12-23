@@ -5,7 +5,7 @@
 #include "broaudio/capture_gate.h"
 #include "broaudio/log.h"
 #include "broaudio/dsp/fft.h"
-#include "device/stream_resampler.h"
+#include "broaudio/dsp/stream_resampler.h"
 
 #include <cmath>
 #include <cstring>

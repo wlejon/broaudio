@@ -12,7 +12,7 @@
 
 namespace broaudio {
 
-class StreamResampler;   // private (src/device/stream_resampler.h)
+class StreamResampler;   // broaudio/dsp/stream_resampler.h
 
 // Disk-streamed clip source (Engine::createStreamFromFile): a cold worker
 // thread pulls PCM from an AudioFileStream, resamples to the engine rate when

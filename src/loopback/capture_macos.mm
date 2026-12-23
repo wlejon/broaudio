@@ -38,7 +38,7 @@
 #include "broaudio/capture_gate.h"
 #include "broaudio/log.h"
 
-#include "../device/stream_resampler.h"
+#include "broaudio/dsp/stream_resampler.h"
 
 #include <algorithm>
 #include <memory>

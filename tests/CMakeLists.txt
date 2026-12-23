@@ -36,6 +36,7 @@ set(BROAUDIO_TESTS
     test_signal_chain
     test_smoothing
     test_resampler
+    test_clock_bridge
     test_audio_file
     test_vorbis
     test_file_stream

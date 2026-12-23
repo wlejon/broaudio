@@ -100,5 +100,8 @@ std::unique_ptr<Endpoint> createTimerEndpoint(DeviceFlow flow, const EndpointFor
 #ifdef _WIN32
 std::unique_ptr<Driver> createWasapiDriver(std::string* error);
 #endif
+#ifdef __APPLE__
+std::unique_ptr<Driver> createCoreAudioDriver(std::string* error);
+#endif
 
 } // namespace broaudio::detail

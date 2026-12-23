@@ -181,6 +181,10 @@ std::shared_ptr<AudioSystem> AudioSystem::create(AudioApi api, std::string* erro
     if (api == AudioApi::Auto || api == AudioApi::Wasapi)
         if (auto d = detail::createWasapiDriver(&why)) return detail::makeAudioSystem(std::move(d));
 #endif
+#ifdef __APPLE__
+    if (api == AudioApi::Auto || api == AudioApi::CoreAudio)
+        if (auto d = detail::createCoreAudioDriver(&why)) return detail::makeAudioSystem(std::move(d));
+#endif
     if (api != AudioApi::Auto && api != AudioApi::Null) {
         if (error) *error = std::string(audioApiName(api)) + ": " + why;
         return nullptr;

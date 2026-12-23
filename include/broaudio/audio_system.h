@@ -93,6 +93,9 @@ struct StreamInput {
     // (into one: their average). An interface's first microphone is 0.
     int         firstChannel = -1;
     Processing  processing = Processing::Default;
+    // Voice: the output whose sound is the echo to cancel; empty: the default.
+    // (macOS cancels what all of them play.)
+    std::string echoReference;
     bool        exclusive = false;
 };
 
@@ -123,6 +126,9 @@ struct DeviceStreamConfig {
     // The null device only: how long after the callback a frame counts as
     // heard. 0: a period.
     double simulatedLatencySeconds = 0.0;
+    // The caller has leave to record already, by a grant of its own that the
+    // host asked for: capture_gate.h is not asked, and does not take it back.
+    bool inputGranted = false;
     // The host took back the leave to record (capture_gate.h): the input is
     // gone. On the thread that took it back.
     std::function<void(const std::string& refusal)> onInputRevoked;

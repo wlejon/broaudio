@@ -271,6 +271,7 @@ static void takeInput(const std::shared_ptr<DeviceStream::Impl>& s, const std::o
 
 static void hold(const std::shared_ptr<DeviceStream::Impl>& s, const StreamInput& in)
 {
+    if (s->config.inputGranted) return;
     std::weak_ptr<DeviceStream::Impl> weak = s;
     uint64_t token = holdCapture(gateName(in), [weak](const std::string& refusal) {
         auto stream = weak.lock();
@@ -302,7 +303,7 @@ std::unique_ptr<DeviceStream> AudioSystem::open(const DeviceStreamConfig& config
         if (error) *error = wrong;
         return nullptr;
     }
-    if (config.input && (!check(*impl_, *config.input, error) || !allowed(*config.input, error))) return nullptr;
+    if (config.input && (!check(*impl_, *config.input, error) || (!config.inputGranted && !allowed(*config.input, error)))) return nullptr;
 
     auto s = std::make_shared<DeviceStream::Impl>(impl_, config, fn, user);
     if (config.input) hold(s, *config.input);
@@ -349,7 +350,7 @@ DeviceStream::~DeviceStream()
 
 bool DeviceStream::setInput(const std::optional<StreamInput>& input, std::string* error)
 {
-    if (input && (!check(*impl_->system, *input, error) || !allowed(*input, error))) return false;
+    if (input && (!check(*impl_->system, *input, error) || (!impl_->config.inputGranted && !allowed(*input, error)))) return false;
     takeInput(impl_, input);
     return true;
 }

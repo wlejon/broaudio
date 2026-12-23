@@ -309,7 +309,9 @@ private:
         Com<IAcousticEchoCancellationControl> echo;
         Com<IMMDevice> speakers;
         if (SUCCEEDED(client->GetService(__uuidof(IAcousticEchoCancellationControl), echo.putVoid())) &&
-            SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole, speakers.put())))
+            SUCCEEDED(spec_.input.echoReference.empty()
+                          ? devices->GetDefaultAudioEndpoint(eRender, eConsole, speakers.put())
+                          : devices->GetDevice(toWide(spec_.input.echoReference).c_str(), speakers.put())))
             echo->SetEchoCancellationRenderEndpoint(toWide(deviceId(speakers.get())).c_str());
         Com<IAudioEffectsManager> effects;
         AUDIO_EFFECT* list = nullptr;

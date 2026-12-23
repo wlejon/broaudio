@@ -53,6 +53,7 @@ set(BROAUDIO_TESTS
     test_engine_offline
     test_mic_tap
     test_audio_device
+    test_audio_system
     test_loopback_capture
     test_midi_input
     test_ear
@@ -98,6 +99,11 @@ endforeach()
 # The box reference's tests reach its internal radiation and panel solver.
 target_include_directories(test_reference_box PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_include_directories(test_verified_dsp_kernel PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+# Its driver is scripted, through the private interface.
+target_include_directories(test_audio_system PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_executable(audio_system_probe audio_system_probe.cpp)
+target_link_libraries(audio_system_probe PRIVATE broaudio)
 
 # Real-device measurement tool (latency, xruns, device events); not a test.
 add_executable(audio_device_probe audio_device_probe.cpp)

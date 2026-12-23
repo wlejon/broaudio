@@ -196,6 +196,9 @@ add_library(broaudio STATIC
     src/device/backend_null.cpp
     src/dsp/stream_resampler.cpp
     src/clock_bridge.cpp
+    src/device/audio_system.cpp
+    src/device/device_stream.cpp
+    src/device/driver_null.cpp
     src/rcu.cpp
     src/dsp/jit/jit_bus_builder.cpp
     src/dsp/jit/jit_bus_pipeline.cpp
@@ -348,7 +351,8 @@ set(BROAUDIO_HAS_WASAPI OFF)
 set(BROAUDIO_HAS_COREAUDIO OFF)
 if(WIN32)
     set(BROAUDIO_HAS_WASAPI ON)
-    target_sources(broaudio PRIVATE src/device/backend_wasapi.cpp)
+    target_sources(broaudio PRIVATE src/device/backend_wasapi.cpp
+        src/device/driver_wasapi.cpp src/device/wasapi_endpoint.cpp)
     target_link_libraries(broaudio PUBLIC avrt)
     message(STATUS "broaudio: WASAPI device backend enabled")
 elseif(APPLE)

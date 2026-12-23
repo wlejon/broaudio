@@ -94,7 +94,7 @@ struct StreamInput {
     int         firstChannel = -1;
     Processing  processing = Processing::Default;
     // Voice: the output whose sound is the echo to cancel; empty: the default.
-    // (macOS cancels what all of them play.)
+    // (macOS is told of none, and cancels what the default plays.)
     std::string echoReference;
     bool        exclusive = false;
 };

@@ -295,7 +295,7 @@ void DeviceStream::Impl::serviceInput(const std::optional<StreamInput>& want, ui
 
     if (want && !input_ && steadyNs() >= inRetry_) {
         std::string error;
-        if (named && device.empty()) error = "no input device";
+        if (named && device.empty()) error = want->from == From::System ? "no output device to listen to" : "no input device";
         else openInput(*want, device, gen, &error);
         if (!input_) {
             setInError(error.empty() ? "the input did not open" : error);

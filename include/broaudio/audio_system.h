@@ -66,7 +66,8 @@ struct StreamOutput {
     // The device for ourselves, past the system's mixer: less delay, and no
     // other program is heard on it meanwhile. Shared where it is refused.
     bool        exclusive = false;
-    // VirtualMic: its name in other programs, and whether it is the default
+    // VirtualMic: its name in other programs (its id there is the config's
+    // streamName, or one made from this), and whether it is the default
     // microphone while it exists.
     std::string micName;
     bool        makeDefault = false;

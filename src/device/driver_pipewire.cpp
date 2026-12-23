@@ -55,7 +55,15 @@ std::string jsonName(const char* json)
     return out;
 }
 
-std::string named(const std::string& name) { return "{ \"name\": \"" + name + "\" }"; }
+std::string named(const std::string& name)
+{
+    std::string out = "{ \"name\": \"";
+    for (char c : name) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out + "\" }";
+}
 
 // The kernel SIGKILLs a process whose realtime thread runs past RLIMIT_RTTIME
 // without blocking, and a lowered hard limit cannot be raised again. PipeWire's

@@ -326,7 +326,10 @@ bool PwEndpoint::open(std::string* error)
     } else if (mic_) {
         streamChannels_ = format_.channels = spec_.channels;
         format_.deviceName = spec_.output.micName.empty() ? spec_.appName + " microphone" : spec_.output.micName;
-        format_.deviceId = name_ = nodeName(format_.deviceName);
+        // (The stream's name is the node's, as given: a session manager
+        // remembers which names were the default, so a program may want a new
+        // one each time.)
+        format_.deviceId = name_ = spec_.streamName.empty() ? nodeName(format_.deviceName) : spec_.streamName;
     } else {
         device = driver_.device(input_ && !monitor_ ? DeviceFlow::Input : DeviceFlow::Output, spec_.device);
         if (!device) {

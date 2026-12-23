@@ -9,6 +9,10 @@
 //                                           them in what the machine plays
 //                                           (--from-mic: in the microphone, for
 //                                           a cable from output to input)
+//   audio_system_probe --virtual-mic NAME   be a microphone, with bursts in it
+//                                           (--default: the default one)
+//   audio_system_probe --output-of PID      hear that program, or with
+//                                           --all-but PID the others
 //   audio_system_probe --apart              the same with a stream each way, to
 //                                           tell a device's delay from ours
 //   Options: --out ID, --in ID, --channel N, --exclusive, --raw, --voice,
@@ -39,6 +43,7 @@ constexpr int kEvery = 24000;         // frames between bursts
 
 struct Probe {
     float monitor = 0.0f, level = 0.0f;
+    int inChannels = 1;
     std::vector<float> noise;
     int64_t position = 0;
     std::vector<float> recorded, played;      // from the first burst on
@@ -67,7 +72,7 @@ struct Probe {
                                std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now().time_since_epoch()).count()});
         for (int i = 0; i < b.frames; ++i, ++p.position) {
-            const float in = b.in ? b.in[i] : 0.0f;
+            const float in = b.in ? b.in[static_cast<size_t>(i) * p.inChannels] : 0.0f;
             peak = std::max(peak, std::fabs(in));
             const int at = static_cast<int>(p.position % kEvery);
             const float burst = p.level > 0.0f && at < kBurst ? p.level * p.noise[at] : 0.0f;
@@ -100,7 +105,7 @@ int main(int argc, char** argv)
     c.appName = "broaudio probe";
     StreamInput in;
     std::string outName, inName;
-    bool open = false, roundTrip = false, fromMic = false, apart = false;
+    bool open = false, roundTrip = false, fromMic = false, apart = false, mic = false, programs = false;
     int seconds = 5;
     p.level = 0.0f;
     float level = 0.003f;
@@ -112,6 +117,14 @@ int main(int argc, char** argv)
         else if (a == "--round-trip") open = roundTrip = true;
         else if (a == "--from-mic") fromMic = true;
         else if (a == "--apart") open = roundTrip = apart = true;
+        else if (a == "--virtual-mic") { open = mic = true; c.output->to = StreamOutput::To::VirtualMic; c.output->micName = next(); }
+        else if (a == "--default") c.output->makeDefault = true;
+        else if (a == "--output-of" || a == "--all-but") {
+            open = programs = true;
+            in.from = a == "--all-but" ? StreamInput::From::AllBut : StreamInput::From::OutputOf;
+            in.pid = static_cast<uint32_t>(std::atoi(next()));
+            in.channels = 2;
+        }
         else if (a == "--out") outName = next();
         else if (a == "--in") inName = next();
         else if (a == "--channel") in.firstChannel = std::atoi(next());
@@ -123,6 +136,7 @@ int main(int argc, char** argv)
         else if (a == "--seconds") seconds = std::atoi(next());
         else { std::printf("what is %s?\n", a.c_str()); return 1; }
     }
+    p.inChannels = in.channels;
     setLogCallback([](LogLevel, const char* s) { std::printf("[log] %s\n", s); });
 
     std::string error;
@@ -147,8 +161,9 @@ int main(int argc, char** argv)
     } else if (!inName.empty()) {
         in.device = pick(*sys, DeviceFlow::Input, inName);
     }
-    c.input = in;
-    if (roundTrip) {
+    if (!mic) c.input = in;
+    if (programs) c.output.reset();
+    if (roundTrip || mic) {
         p.level = level;
         uint32_t r = 12345;
         for (int i = 0; i < kBurst; ++i) {

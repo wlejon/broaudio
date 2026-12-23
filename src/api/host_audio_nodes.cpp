@@ -552,7 +552,7 @@ Value makePeriodicWaveValue(const float* real, const float* imag, int count, boo
         }
 
         auto* eng = getAudioEngine();
-        int sr = eng ? eng->sampleRate() : 44100;
+        int sr = eng ? eng->sampleRate() : 48000;
         pw->wavetable = broaudio::WavetableBank::createFromWaveform(table.data(), N, sr);
     }
 
@@ -834,7 +834,7 @@ void decorateBiquadFilterNodeProto(ObjectBuilder& b) {
         ev::TypedArrayInfo phaseInfo = ev::typedArrayInfo(a[2]);
 
         auto* eng = getAudioEngine();
-        int sr = eng ? eng->sampleRate() : 44100;
+        int sr = eng ? eng->sampleRate() : 48000;
 
         // Compute RBJ filter coefficients
         double w0 = 2.0 * M_PI * f0 / sr;

@@ -352,7 +352,7 @@ struct HostAnalyserNode {
 struct HostAudioBuffer {
     int numberOfChannels = 1;
     int length = 0;
-    int sampleRate = 44100;
+    int sampleRate = 48000;
     std::vector<std::vector<float>> channels;
 };
 

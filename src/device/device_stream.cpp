@@ -193,6 +193,7 @@ static EndpointSpec baseSpec(const DeviceStreamConfig& c, DeviceFlow flow, const
     s.appName = c.appName.empty() ? s.appId : c.appName;
     s.streamName = c.streamName;
     s.role = c.role;
+    s.simulatedLatencySeconds = c.simulatedLatencySeconds;
     return s;
 }
 
@@ -416,7 +417,7 @@ void DeviceStream::Impl::produce(float* out, int count, int64_t heardNs)
 void DeviceStream::Impl::render(float* out, int count, int64_t heardNs)
 {
     renderBusy_.store(true, std::memory_order_seq_cst);
-    outLatency.store(1e-9 * static_cast<double>(heardNs - steadyNs()), std::memory_order_relaxed);
+    outLatency.store(std::max(0.0, 1e-9 * static_cast<double>(heardNs - steadyNs())), std::memory_order_relaxed);
     const int channels = config.outputChannels;
     float* const begin = out;
     const int total = count;

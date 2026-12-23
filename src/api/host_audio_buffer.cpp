@@ -228,7 +228,7 @@ Value makeAudioBufferValue(int channels, int length, int sampleRate) {
     if (channels <= 0) channels = 1;
     if (channels > 32) channels = 32;
     if (length < 0) length = 0;
-    if (sampleRate <= 0) sampleRate = 44100;
+    if (sampleRate <= 0) sampleRate = 48000;
 
     // 2^28 samples (1 GiB of float) across all channels: past it the length
     // is a RangeError rather than an allocation sized by a script's number.
@@ -266,7 +266,7 @@ void installAudioBufferClass() {
             // starts one: the engine is process-global and this constructor
             // also runs in worker realms.
             auto* eng = existingAudioEngine();
-            int length = 0, channels = 1, sampleRate = eng ? eng->sampleRate() : 44100;
+            int length = 0, channels = 1, sampleRate = eng ? eng->sampleRate() : 48000;
             if (!a.empty() && ev::isObject(a[0])) {
                 // Read the options off a[0] (rooted) each time: a getProperty
                 // may move the object.

@@ -1,6 +1,5 @@
 #include "broaudio/log.h"
 
-#include <SDL3/SDL.h>
 #include <cstdarg>
 #include <cstdio>
 
@@ -34,16 +33,12 @@ void log(LogLevel level, const char* fmt, ...)
         return;
     }
 
-    // No host sink: fall back to SDL_Log, but only for what the embedder is
+    // No host sink: stderr, but only for what the embedder is
     // likely to want on their console. Routine Info lines stay quiet by
     // default — see setDefaultLogLevel().
     if (level < g_defaultLevel) return;
 
-    switch (level) {
-        case LogLevel::Info:  SDL_Log("%s", buf); break;
-        case LogLevel::Warn:  SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "%s", buf); break;
-        case LogLevel::Error: SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", buf); break;
-    }
+    std::fprintf(stderr, "%s%s\n", level == LogLevel::Error ? "error: " : level == LogLevel::Warn ? "warning: " : "", buf);
 }
 
 } // namespace broaudio

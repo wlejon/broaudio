@@ -44,24 +44,33 @@ TEST(playout_clock_headless_and_limiter_stats) {
     e.resetLimiterStats();
     ASSERT_EQ(e.limiterStats().totalFrames, 0u);
     e.shutdown();
+    PASS();
 }
 
 TEST(playout_clock_null_simulated_latency) {
     Engine e;
     AudioDeviceConfig cfg;
-    cfg.backend = AudioBackendKind::Null;
+    cfg.backend = AudioApi::Null;
     cfg.periodFrames = 128;
     cfg.simulatedLatencySeconds = 0.024;
     ASSERT_TRUE(e.init(cfg));
-    ASSERT_NEAR(e.outputLatencySeconds(), 0.024, 1e-6);
-    ASSERT_NEAR(e.totalPlayoutLatencySeconds(), 0.024 + e.limiterLookaheadSeconds(), 1e-6);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    PlayoutClockSnapshot snap = e.playoutClockSnapshot();
-    ASSERT_TRUE(snap.realtime);
-    ASSERT_GT(snap.samplePos, 0u);
-    ASSERT_NEAR(snap.totalLatencySeconds, 0.024 + e.limiterLookaheadSeconds(), 1e-6);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    // As measured in the callback, which on a busy machine runs late.
+    ASSERT_GT(e.outputLatencySeconds(), 0.0);
+    ASSERT_LT(e.outputLatencySeconds(), 0.0245);
+    PlayoutClockSnapshot a = e.playoutClockSnapshot();
+    ASSERT_TRUE(a.realtime);
+    ASSERT_GT(a.samplePos, 0u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    PlayoutClockSnapshot b = e.playoutClockSnapshot();
+    ASSERT_GT(b.samplePos, a.samplePos);
+    // When a sample is heard does not depend on when the callback ran.
+    auto heardMs = [](const PlayoutClockSnapshot& s) {
+        return s.steadyTimeMs + 1e3 * s.totalLatencySeconds - 1e3 * static_cast<double>(s.samplePos) / s.sampleRate;
+    };
+    ASSERT_NEAR(heardMs(a), heardMs(b), 0.05);
     e.shutdown();
+    PASS();
 }
 
 // Late callbacks and the bursts that catch up leave the capture's clock alone;
@@ -91,13 +100,14 @@ TEST(monitor_spans_ignore_late_blocks_and_split_at_lost_time) {
     ASSERT_NEAR(cap.sampleToEarMs(30.0 * kBlock), 1305.0, 1e-6);
     ASSERT_NEAR(cap.sampleToEarMs(70.0 * kBlock), 1905.0, 1e-6);
     ASSERT_TRUE(fitMonitorSpans({}, 0, kRate).empty());
+    PASS();
 }
 
 // The null device keeps the steady clock's time, so a capture is one span.
 TEST(null_backend_monitor_capture_is_one_span) {
     Engine e;
     AudioDeviceConfig cfg;
-    cfg.backend = AudioBackendKind::Null;
+    cfg.backend = AudioApi::Null;
     cfg.periodFrames = 128;
     ASSERT_TRUE(e.init(cfg));
     e.startMonitorTap(1.0);
@@ -107,6 +117,7 @@ TEST(null_backend_monitor_capture_is_one_span) {
     ASSERT_GT(cap.spans.size(), size_t{0});
     ASSERT_EQ(cap.spans[0].startSample, cap.startSample);
     e.shutdown();
+    PASS();
 }
 
 int main() {

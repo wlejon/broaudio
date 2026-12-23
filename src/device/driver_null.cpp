@@ -5,24 +5,56 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace broaudio::detail {
 namespace {
 
+// Sleeps to within a fraction of a period. (Windows wakes ordinary sleeps only
+// every 15.6 ms, which would run five periods at a time.)
+class Sleeper {
+public:
+    using Clock = std::chrono::steady_clock;
+#ifdef _WIN32
+    Sleeper() : timer_(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)) {}
+    ~Sleeper() { if (timer_) CloseHandle(timer_); }
+    void until(Clock::time_point when)
+    {
+        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(when - Clock::now()).count();
+        if (left <= 0) return;
+        LARGE_INTEGER due;
+        due.QuadPart = -(left / 100);   // relative, in 100 ns
+        if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer_, INFINITE);
+        else std::this_thread::sleep_until(when);
+    }
+
+private:
+    HANDLE timer_;
+#else
+    void until(Clock::time_point when) { std::this_thread::sleep_until(when); }
+#endif
+};
+
 class TimerEndpoint final : public Endpoint {
 public:
-    TimerEndpoint(DeviceFlow flow, const EndpointFormat& format, const EndpointCallbacks& callbacks)
+    TimerEndpoint(DeviceFlow flow, const EndpointFormat& format, const EndpointCallbacks& callbacks,
+                  double latencySeconds)
         : flow_(flow), format_(format), callbacks_(callbacks)
         , frames_(std::clamp(static_cast<int>(format.periodSeconds * format.sampleRate + 0.5), 16, 8192))
         , buffer_(static_cast<size_t>(frames_) * format.channels)
     {
         format_.periodSeconds = static_cast<double>(frames_) / format_.sampleRate;
-        // For tests of what depends on an output's delay.
-        latencyNs_ = static_cast<int64_t>(1e9 * format_.periodSeconds);
-        if (const char* ms = std::getenv("BROAUDIO_NULL_LATENCY_MS"); ms && std::atof(ms) > 0.0)
-            latencyNs_ = static_cast<int64_t>(1e6 * std::atof(ms));
+        latencyNs_ = static_cast<int64_t>(1e9 * (latencySeconds > 0.0 ? latencySeconds : format_.periodSeconds));
     }
     ~TimerEndpoint() override
     {
@@ -43,6 +75,7 @@ private:
     void run()
     {
         using Clock = std::chrono::steady_clock;
+        Sleeper sleeper;
         const auto begin = Clock::now();
         auto origin = begin;
         uint64_t periods = 0;
@@ -65,7 +98,7 @@ private:
                 next = origin = now;
                 periods = 0;
             }
-            std::this_thread::sleep_until(next);
+            sleeper.until(next);
         }
     }
 
@@ -101,16 +134,16 @@ public:
         f.periodSeconds = spec.periodSeconds;
         f.deviceId = f.clock = "null";
         f.deviceName = spec.flow == DeviceFlow::Output ? "No output" : "No input";
-        return createTimerEndpoint(spec.flow, f, callbacks);
+        return createTimerEndpoint(spec.flow, f, callbacks, spec.simulatedLatencySeconds);
     }
 };
 
 } // namespace
 
 std::unique_ptr<Endpoint> createTimerEndpoint(DeviceFlow flow, const EndpointFormat& format,
-                                              const EndpointCallbacks& callbacks)
+                                              const EndpointCallbacks& callbacks, double latencySeconds)
 {
-    return std::make_unique<TimerEndpoint>(flow, format, callbacks);
+    return std::make_unique<TimerEndpoint>(flow, format, callbacks, latencySeconds);
 }
 
 std::unique_ptr<Driver> createNullDriver() { return std::make_unique<NullDriver>(); }

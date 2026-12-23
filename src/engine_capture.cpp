@@ -1,4 +1,4 @@
-// Microphone capture and the device recording callback, multi-consumer mic
+// Microphone capture, multi-consumer mic
 // taps (resample + AGC + chunking), output recording, and spectrum analysis.
 
 #include "broaudio/engine.h"
@@ -62,70 +62,38 @@ void releaseCapture(uint64_t& token) {
 bool Engine::startMicCapture()
 {
     if (micCapturing_) return true;
-    if (!initialized_) return false;
-    if (std::string refused = checkCaptureGate("record from the microphone"); !refused.empty()) {
-        log(LogLevel::Warn, "broaudio: microphone refused: %s", refused.c_str());
+    // A headless engine has no devices, and the mic stays closed: a headless
+    // run never claims the machine's sound hardware (offline mic input goes
+    // through injectMicSamples).
+    if (!stream_) return false;
+    if (system_->devices(DeviceFlow::Input).empty()) {
+        log(LogLevel::Warn, "broaudio: there is no microphone");
         return false;
     }
-
-    // A headless engine has no device backend, and the mic stays closed: a
-    // headless run never claims the machine's sound hardware (offline mic
-    // input goes through injectMicSamples).
-    if (!backend_) return false;
-
-    AudioStreamConfig sc;
-    sc.direction = AudioDirection::Capture;
-    sc.deviceId = deviceConfig_.inputDevice;
-    sc.sampleRate = sampleRate_;
-    sc.channels = 1;
-    sc.periodFrames = deviceConfig_.periodFrames;
-    sc.appId = deviceConfig_.appId;
-    sc.appName = deviceConfig_.appName;
-    sc.streamName = "Microphone";
-    std::string error;
-    micStream_ = backend_->openStream(sc, &Engine::micCallback, this, &error);
-    if (!micStream_) {
-        log(LogLevel::Error, "broaudio: Failed to open mic device (%s): %s",
-            backend_->name(), error.c_str());
-        return false;
-    }
-    if (!micStream_->start()) {
-        log(LogLevel::Error, "broaudio: Failed to start mic device (%s)", backend_->name());
-        micStream_.reset();
-        return false;
-    }
+    // Before the input, which may be revoked as soon as it is given.
     micCapturing_ = true;
-    micHeld_ = holdCapture("record from the microphone", [this](const std::string& refusal) {
-        micHeld_ = 0;
-        log(LogLevel::Warn, "broaudio: microphone stopped: %s", refusal.c_str());
-        reopenMic_ = false;
-        stopMicCapture();
-    });
-    return true;
+    if (!stream_->setInput(micInput_)) micCapturing_ = false;   // (says why itself)
+    return micCapturing_;
 }
 
 void Engine::stopMicCapture()
 {
-    releaseCapture(micHeld_);
-    if (!micCapturing_) return;
-    if (micStream_) {
-        micStream_->stop();
-        micStream_.reset();
-    }
-    micCapturing_ = false;
+    if (!micCapturing_.exchange(false)) return;
+    if (stream_) stream_->setInput(std::nullopt);
 }
 
-void Engine::micCallback(void* userdata, float* in, int numFrames)
+void Engine::setMicInput(const StreamInput& input)
 {
-    static_cast<Engine*>(userdata)->processMicSamples(in, numFrames);
+    micInput_ = input;
+    micInput_.channels = 1;
+    if (micCapturing_ && !stream_->setInput(micInput_)) stopMicCapture();
 }
 
 void Engine::processMicSamples(const float* buffer, int samplesGot)
 {
     if (samplesGot <= 0) return;
 
-    // Fan out to multi-consumer taps first, before the analysis ring / monitor
-    // bookkeeping, so wake-word and ASR consumers see samples with minimum
+    // Fan out to multi-consumer taps first, before the analysis ring, so wake-word and ASR consumers see samples with minimum
     // latency. Runs under one RCU read scope.
     {
         RcuDomain::ReadScope rcuScope(rcu_);
@@ -134,14 +102,6 @@ void Engine::processMicSamples(const float* buffer, int samplesGot)
 
     // Analysis ring — SPSC-safe via AnalysisBuffer's atomic writePos_.
     micBuffer_.write(buffer, samplesGot);
-
-    // Monitor FIFO (audio thread → output mixer).
-    int cap = MIC_FIFO_SIZE;
-    uint64_t wp = micPlaybackWritePos_.load(std::memory_order_relaxed);
-    for (int i = 0; i < samplesGot; i++) {
-        micPlayback_[static_cast<int>((wp + i) % cap)] = buffer[i];
-    }
-    micPlaybackWritePos_.store(wp + samplesGot, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------
@@ -151,8 +111,8 @@ void Engine::processMicSamples(const float* buffer, int samplesGot)
 void Engine::injectMicSamples(const float* samples, int numSamples)
 {
     if (numSamples <= 0 || !samples) return;
-    // Tap dispatch only — no analysis-ring or monitor-FIFO writes, so this
-    // never races the SPSC publication the recording callback relies on. The
+    // Tap dispatch only — no analysis-ring write, so this never
+    // races the SPSC publication the device callback relies on. The
     // caller guarantees no live capture is running concurrently (see header).
     RcuDomain::ReadScope rcuScope(rcu_);
     dispatchMicTaps(samples, numSamples);
@@ -481,7 +441,15 @@ void Engine::tapMonitor(const float* stereo, int numFrames, uint64_t blockStart)
         ring[at]     = stereo[(skip + i) * 2];
         ring[at + 1] = stereo[(skip + i) * 2 + 1];
     }
-    tap->marks[static_cast<size_t>(tap->markCount++ % tap->marks.size())] = {blockEnd, steadyClockMs()};
+    // By when it is heard, which the device tells, not by when we happened to
+    // run: less the delay the capture reports beside it.
+    double leftMs = steadyClockMs();
+    if (heardNs_) {
+        const double delay = secondsUntilHeard();
+        if (tap->markCount == 0) tap->latencySeconds = delay;
+        leftMs += 1e3 * (delay - tap->latencySeconds);
+    }
+    tap->marks[static_cast<size_t>(tap->markCount++ % tap->marks.size())] = {blockEnd, leftMs};
     monitorEndSample_.store(blockEnd, std::memory_order_release);
 }
 
@@ -522,9 +490,9 @@ bool Engine::stopMonitorTap(MonitorCapture& out)
 
     out.sampleRate = sampleRate_;
     out.clock = playoutClockSnapshot();
-    out.deviceLatencySeconds = std::max(0.0, outputLatencySeconds() + outputLatencyOffsetSeconds());
-
     auto tap = monitorTap_.load();
+    const double device = tap && tap->markCount && out.clock.realtime ? tap->latencySeconds : outputLatencySeconds();
+    out.deviceLatencySeconds = std::max(0.0, device + outputLatencyOffsetSeconds());
     const uint64_t endSample = monitorEndSample_.load(std::memory_order_acquire);
     uint64_t startSample = monitorStartSample_.load(std::memory_order_acquire);
     if (!tap || tap->capacityFrames == 0 || endSample <= startSample) {

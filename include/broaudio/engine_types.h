@@ -22,7 +22,7 @@
 #include "broaudio/io/audio_file.h"
 #include "broaudio/io/serialization.h"
 #include "broaudio/dsp/jit/jit_compiler.h"
-#include "broaudio/device.h"
+#include "broaudio/audio_system.h"
 
 #include <atomic>
 #include <chrono>
@@ -40,21 +40,21 @@ class StreamResampler;   // broaudio/dsp/stream_resampler.h
 
 // Device options for Engine::init. All optional.
 struct AudioDeviceConfig {
-    AudioBackendKind backend = AudioBackendKind::Auto;
+    AudioApi backend = AudioApi::Auto;
     // Identity shown by the system mixer (PipeWire node / application
-    // properties, SDL's app name). Empty = "broaudio".
+    // properties). Empty = "broaudio".
     std::string appId;
     std::string appName;
     // Requested device period in frames at the engine rate (a hint; see
-    // AudioStreamConfig::periodFrames). The engine processes in blocks of up
+    // DeviceStreamConfig::periodFrames). The engine processes in blocks of up
     // to MAX_SCRATCH_FRAMES regardless.
     int periodFrames = 128;
-    // AudioDeviceInfo ids; empty = the system default, followed as it changes.
+    // DeviceInfo ids; empty = the system default, followed as it changes.
     std::string outputDevice;
     std::string inputDevice;
     // PipeWire media.role of the output stream; empty = none.
     std::string outputRole;
-    // Null backend: simulated output latency in seconds (> 0 overrides period/sampleRate).
+    // The null device only: how long after the callback a frame counts as heard.
     double simulatedLatencySeconds = 0.0;
 };
 
@@ -104,13 +104,13 @@ double steadyClockMs() noexcept;
 // Torn-free playout clock correlation snapshot published by the audio thread.
 struct PlayoutClockSnapshot {
     uint64_t samplePos = 0;
-    int      sampleRate = 44100;
+    int      sampleRate = 48000;
     double   steadyTimeMs = 0.0;       // steadyClockMs() when samplePos was produced
     double   totalLatencySeconds = 0.0; // device + limiter lookahead + user offset
-    bool     realtime = false;         // true when driven by an AudioStream callback
+    bool     realtime = false;         // true when driven by a device
 };
 
-// When the device callback that ended at `endSample` finished (steadyClockMs()).
+// When what ends at `endSample` left for the device (steadyClockMs()).
 struct MonitorBlockMark {
     uint64_t endSample = 0;
     double   steadyMs = 0.0;
@@ -137,7 +137,7 @@ std::vector<MonitorSpan> fitMonitorSpans(const std::vector<MonitorBlockMark>& ma
 struct MonitorCapture {
     std::vector<float> stereo;         // interleaved L, R
     uint64_t startSample = 0;          // absolute engine sample of frame 0
-    int      sampleRate = 44100;
+    int      sampleRate = 48000;
     double   deviceLatencySeconds = 0.0;
     PlayoutClockSnapshot clock{};
     std::vector<MonitorSpan> spans;    // realtime captures: the device's clock over the capture
@@ -165,6 +165,7 @@ struct EngineMonitorTap {
     std::vector<float> ring;           // capacityFrames * 2 floats
     std::vector<MonitorBlockMark> marks; // ring of the latest blocks' marks
     uint64_t markCount = 0;            // marks written since the tap started
+    double latencySeconds = 0.0;       // from a block's mark to its being heard
 };
 
 // Internal engine-owned structs kept out of engine.h to stay concise.

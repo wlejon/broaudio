@@ -6,7 +6,7 @@
 using namespace broaudio;
 
 // Helper: create a minimal engine + allocator pair for testing.
-// The engine won't actually produce audio (no SDL init), but the
+// The engine won't actually produce audio (no device), but the
 // VoiceAllocator and Sequence only use main-thread APIs.
 struct TestFixture {
     Engine engine;

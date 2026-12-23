@@ -427,7 +427,7 @@ std::shared_ptr<const OfflineClock> offlineCreationClock() { return t_creationCl
 int contextSampleRate(Value context) {
     if (HostOfflineContext* c = offlineContextOf(context)) return static_cast<int>(c->render.sampleRate);
     auto* e = getAudioEngine();
-    return e ? e->sampleRate() : 44100;
+    return e ? e->sampleRate() : 48000;
 }
 
 OfflineNodeScope::OfflineNodeScope(Value context) {

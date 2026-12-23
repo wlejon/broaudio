@@ -53,7 +53,7 @@ int onsetFrames(float metres, float mpu = 1.f, float c = 343.f, float maxDelay =
 } // namespace
 
 TEST(onset_equals_distance_over_speed_of_sound) {
-    const float sr = 44100.f;
+    const float sr = 48000.f;
     const float cases[] = {10.f, 50.f, 100.f, 150.f};
     for (float d : cases) {
         const int got = onsetFrames(d);
@@ -68,7 +68,7 @@ TEST(onset_equals_distance_over_speed_of_sound) {
 }
 
 TEST(max_delay_caps_the_onset) {
-    const float sr = 44100.f;
+    const float sr = 48000.f;
     // 300 m is 0.875 s; the default cap is 0.5 s.
     ASSERT_NEAR(static_cast<float>(onsetFrames(300.f)), 0.5f * sr, 2.0f);
     ASSERT_NEAR(static_cast<float>(onsetFrames(300.f, 1.f, 343.f, 0.25f)), 0.25f * sr, 2.0f);

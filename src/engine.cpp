@@ -66,18 +66,12 @@ bool Engine::init(const AudioDeviceConfig& config)
 
     deviceConfig_ = config;
     std::string error;
-    backend_ = createAudioBackend(config.backend, &error);
-    if (!backend_) {
-        log(LogLevel::Error, "broaudio: no audio backend: %s", error.c_str());
+    system_ = AudioSystem::create(config.backend, &error);
+    if (!system_) {
+        log(LogLevel::Error, "broaudio: no audio system: %s", error.c_str());
         return false;
     }
-
-    if (!openOutputStream(&error)) {
-        log(LogLevel::Error, "broaudio: Failed to open audio device (%s): %s",
-            backend_->name(), error.c_str());
-        backend_.reset();
-        return false;
-    }
+    if (!config.inputDevice.empty()) micInput_.device = config.inputDevice;
 
     // Create master bus (id 0)
     {
@@ -104,85 +98,35 @@ bool Engine::init(const AudioDeviceConfig& config)
     smoothMasterGain_.snap(masterGain_.load(std::memory_order_relaxed));
     output_.init(sampleRate_, MAX_SCRATCH_FRAMES, rcu_);
 
-    // Start audio *after* all buffers and buses are ready — starting earlier
-    // would let the audio callback race with init and corrupt the heap.
-    if (!outStream_->start()) {
-        log(LogLevel::Error, "broaudio: Failed to start audio device (%s)", backend_->name());
-        outStream_.reset();
-        backend_.reset();
-        return false;
-    }
-
-    initialized_ = true;
-    AudioStreamInfo info = outStream_->info();
-    log(LogLevel::Info, "broaudio: initialized %d Hz stereo via %s (%s)", sampleRate_,
-        backend_->name(), info.deviceName.empty() ? "default device" : info.deviceName.c_str());
-    return true;
-}
-
-bool Engine::openOutputStream(std::string* error)
-{
-    const AudioDeviceConfig& config = deviceConfig_;
-    AudioStreamConfig sc;
-    sc.direction = AudioDirection::Playback;
-    sc.deviceId = config.outputDevice;
+    // Last: the callback may run before open() returns, and needs all of the
+    // above.
+    DeviceStreamConfig sc;
+    sc.output.emplace();
+    sc.output->device = config.outputDevice;
     sc.sampleRate = sampleRate_;
-    sc.channels = 2;
+    sc.outputChannels = 2;
     sc.periodFrames = config.periodFrames;
     sc.appId = config.appId;
     sc.appName = config.appName;
     sc.streamName = "Output";
     sc.role = config.outputRole;
     sc.simulatedLatencySeconds = config.simulatedLatencySeconds;
-    outStream_ = backend_->openStream(sc, &Engine::outputCallback, this, error);
-    return outStream_ != nullptr;
-}
-
-// The whole device side again: a new backend (a PipeWire daemon that
-// restarted needs a new connection; the old one's streams are dead), the
-// output, and the mic if it was capturing. The engine's state (buses,
-// voices, clips) is untouched: the output callback just resumes.
-bool Engine::reopenDevice()
-{
-    const bool mic = reopenMic_ || micCapturing_;
-    reopenMic_ = mic;  // kept until a reopen succeeds
-    stopMicCapture();
-    if (outStream_) outStream_->stop();
-    outStream_.reset();
-    rcu_.reclaim();
-    backend_.reset();
-
-    std::string error;
-    backend_ = createAudioBackend(deviceConfig_.backend, &error);
-    bool ok = backend_ != nullptr;
-    if (ok && !openOutputStream(&error)) ok = false;
-    if (ok && !outStream_->start()) {
-        error = "the output stream did not start";
-        ok = false;
-    }
-    if (!ok) {
-        outStream_.reset();
-        backend_.reset();
-        if (!reopenFailedLogged_) {
-            log(LogLevel::Warn, "broaudio: the audio device is gone (%s); retrying every second",
-                error.c_str());
-            reopenFailedLogged_ = true;
-        }
+    sc.onInputRevoked = [this](const std::string&) { micCapturing_ = false; };
+    stream_ = system_->open(sc, &Engine::deviceCallback, this, &error);
+    if (!stream_) {
+        log(LogLevel::Error, "broaudio: no output stream (%s): %s", system_->name(), error.c_str());
+        system_.reset();
         return false;
     }
-    reopenMic_ = false;
-    if (mic && !startMicCapture())
-        log(LogLevel::Warn, "broaudio: the mic did not reopen after the audio device came back");
-    const AudioStreamInfo info = outStream_->info();
-    log(LogLevel::Info, "broaudio: audio device reopened via %s (%s)", backend_->name(),
-        info.deviceName.empty() ? "default device" : info.deviceName.c_str());
-    reopenFailedLogged_ = false;
+
+    initialized_ = true;
+    log(LogLevel::Info, "broaudio: initialized %d Hz stereo via %s", sampleRate_, system_->name());
     return true;
 }
 
 double Engine::outputLatencySeconds() const
 {
-    return outStream_ ? outStream_->latencySeconds() : 0.0;
+    return stream_ ? stream_->outputLatencySeconds() : 0.0;
 }
 
 double Engine::limiterLookaheadSeconds() const
@@ -206,11 +150,19 @@ double Engine::totalPlayoutLatencySeconds() const
     return std::max(0.0, outputLatencySeconds() + limiterLookaheadSeconds() + outputLatencyOffsetSeconds());
 }
 
+double Engine::secondsUntilHeard() const noexcept
+{
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return 1e-9 * static_cast<double>(heardNs_ - std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
 void Engine::publishPlayoutClock(bool realtime) noexcept
 {
     const double nowMs = steadyClockMs();
     const uint64_t samples = samplesGenerated_.load(std::memory_order_relaxed);
-    const double totalLat = totalPlayoutLatencySeconds();
+    // From now until the last of those samples is heard.
+    const double device = heardNs_ ? secondsUntilHeard() : outputLatencySeconds();
+    const double totalLat = std::max(0.0, device + limiterLookaheadSeconds() + outputLatencyOffsetSeconds());
     const uint32_t seq = clockSeq_.load(std::memory_order_relaxed);
     clockSeq_.store(seq + 1, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
@@ -241,7 +193,7 @@ PlayoutClockSnapshot Engine::playoutClockSnapshot() const
                 snap.sampleRate = sampleRate_;
                 snap.steadyTimeMs = steadyClockMs();
                 snap.totalLatencySeconds = totalPlayoutLatencySeconds();
-                snap.realtime = outStream_ != nullptr;
+                snap.realtime = stream_ != nullptr;
             }
             return snap;
         }
@@ -250,7 +202,7 @@ PlayoutClockSnapshot Engine::playoutClockSnapshot() const
     snap.sampleRate = sampleRate_;
     snap.steadyTimeMs = steadyClockMs();
     snap.totalLatencySeconds = totalPlayoutLatencySeconds();
-    snap.realtime = outStream_ != nullptr;
+    snap.realtime = stream_ != nullptr;
     return snap;
 }
 
@@ -266,40 +218,35 @@ void Engine::resetLimiterStats()
 
 double Engine::inputLatencySeconds() const
 {
-    return micStream_ ? micStream_->latencySeconds() : 0.0;
+    return stream_ ? stream_->inputLatencySeconds() : 0.0;
 }
 
 const char* Engine::audioBackendName() const
 {
-    return backend_ ? backend_->name() : "none";
+    return system_ ? system_->name() : "none";
 }
 
-std::vector<AudioDeviceInfo> Engine::audioDevices(AudioDirection direction) const
+std::vector<DeviceInfo> Engine::audioDevices(DeviceFlow flow) const
 {
-    return backend_ ? backend_->devices(direction) : std::vector<AudioDeviceInfo>{};
+    return system_ ? system_->devices(flow) : std::vector<DeviceInfo>{};
 }
 
-AudioStreamInfo Engine::outputStreamInfo() const
+StreamSideInfo Engine::outputStreamInfo() const
 {
-    return outStream_ ? outStream_->info() : AudioStreamInfo{};
+    return stream_ ? stream_->outputInfo() : StreamSideInfo{};
 }
 
-AudioStreamInfo Engine::inputStreamInfo() const
+StreamSideInfo Engine::inputStreamInfo() const
 {
-    return micStream_ ? micStream_->info() : AudioStreamInfo{};
+    return stream_ ? stream_->inputInfo() : StreamSideInfo{};
 }
 
-AudioStreamStats Engine::outputStreamStats() const
+DeviceStreamStats Engine::outputStreamStats() const
 {
-    return outStream_ ? outStream_->stats() : AudioStreamStats{};
+    return stream_ ? stream_->stats() : DeviceStreamStats{};
 }
 
-AudioStreamStats Engine::inputStreamStats() const
-{
-    return micStream_ ? micStream_->stats() : AudioStreamStats{};
-}
-
-void Engine::setAudioDeviceEventCallback(AudioDeviceEventFn fn)
+void Engine::setAudioDeviceEventCallback(std::function<void(const DeviceEvent&)> fn)
 {
     deviceEventFn_ = std::move(fn);
 }
@@ -340,7 +287,7 @@ void Engine::renderBlock(int numFrames)
 {
     if (!initialized_ || numFrames <= 0) return;
     // The device's callback is the one driver of a live graph.
-    if (outStream_) return;
+    if (stream_) return;
 
     // Master pause suspends the offline clock too — the host keeps calling
     // renderBlock on its own cadence, but nothing renders or advances, same
@@ -447,15 +394,14 @@ void Engine::shutdown()
         tapHolds_.clear();
     }
     jitCompiler_.shutdown();
-    // Stop before destroying: once stop() returns no callback is running.
-    if (outStream_) outStream_->stop();
-    outStream_.reset();
-    // Drop active mic taps and reclaim retired RCU snapshots (which may own
-    // StreamResampler / SDL_AudioStream instances) before tearing down the
-    // backend (SdlBackend calls SDL_QuitSubSystem(SDL_INIT_AUDIO)).
+    // Once this returns the callback is not running.
+    stream_.reset();
+    heardNs_ = 0;
+    // Drop active mic taps and reclaim retired RCU snapshots, which may own
+    // resamplers.
     micTaps_.store(std::make_shared<const MicTapList>());
     rcu_.reclaim();
-    backend_.reset();
+    system_.reset();
     initialized_ = false;
 }
 
@@ -469,16 +415,19 @@ double Engine::currentTime() const
 // Output audio callback + synthesis — LOCK-FREE
 // ---------------------------------------------------------------------------
 
-void Engine::outputCallback(void* userdata, float* out, int totalFrames)
+void Engine::deviceCallback(void* userdata, const AudioBlock& block)
 {
     auto* engine = static_cast<Engine*>(userdata);
-    if (totalFrames <= 0) return;
+
+    // The microphone first: what it says now is in this very block. Its taps
+    // go on through a pause.
+    if (block.in) engine->processMicSamples(block.in, block.frames);
 
     // Master pause: feed silence without touching the graph or advancing
     // samplesGenerated_ — voices, clips, and scheduled events freeze in
     // place and resume exactly where they stopped.
     if (engine->masterPaused_.load(std::memory_order_relaxed)) {
-        std::memset(out, 0, static_cast<size_t>(totalFrames) * 2 * sizeof(float));
+        std::memset(block.out, 0, static_cast<size_t>(block.frames) * 2 * sizeof(float));
         return;
     }
 
@@ -489,12 +438,23 @@ void Engine::outputCallback(void* userdata, float* out, int totalFrames)
     // Chunk to MAX_SCRATCH_FRAMES so we never need to allocate on the audio
     // thread. Bus buffers are sized for MAX_SCRATCH_FRAMES, so this is also
     // a hard ceiling on what the pipeline can process per pass.
-    int remaining = totalFrames;
-    while (remaining > 0) {
-        int chunk = std::min(remaining, MAX_SCRATCH_FRAMES);
-        engine->processOutputChunk(out, chunk);
-        out += static_cast<size_t>(chunk) * 2;
-        remaining -= chunk;
+    for (int done = 0; done < block.frames;) {
+        const int chunk = std::min(block.frames - done, MAX_SCRATCH_FRAMES);
+        engine->micBlock_ = block.in ? block.in + done : nullptr;
+        done += chunk;
+        engine->heardNs_ = block.outTimeNs + static_cast<int64_t>(1e9 * done / engine->sampleRate_);
+        engine->processOutputChunk(block.out + static_cast<size_t>(done - chunk) * 2, chunk);
+    }
+    engine->micBlock_ = nullptr;
+}
+
+void Engine::mixMic(float* stereo, int numFrames) const
+{
+    if (!micBlock_ || micMuted_.load(std::memory_order_relaxed)) return;
+    const float gain = micMonitorGain_.load(std::memory_order_relaxed);
+    for (int i = 0; i < numFrames; ++i) {
+        stereo[i * 2]     += micBlock_[i] * gain;
+        stereo[i * 2 + 1] += micBlock_[i] * gain;
     }
 }
 
@@ -520,38 +480,11 @@ void Engine::processOutputChunk(float* out, int numFrames)
     // Mix clip playback into target bus buffers
     engine->mixPlaybacks(numFrames, *currentBuses);
 
-    // Mix mic into target bus (if routed)
-    int micBusId = engine->micBusId_.load(std::memory_order_relaxed);
-    if (micBusId >= 0 && !engine->micMuted_.load(std::memory_order_relaxed)) {
-        float micGain = engine->micMonitorGain_.load(std::memory_order_relaxed);
-        uint64_t wp = engine->micPlaybackWritePos_.load(std::memory_order_acquire);
-        uint64_t rp = engine->micPlaybackReadPos_.load(std::memory_order_relaxed);
-        int cap = Engine::MIC_FIFO_SIZE;
-        uint64_t available = wp - rp;
-
-        int targetLatency = numFrames;
-        if (available > static_cast<uint64_t>(cap - numFrames)) {
-            rp = wp - targetLatency;
-            available = targetLatency;
-        }
-
-        int toRead = static_cast<int>(std::min(available, static_cast<uint64_t>(numFrames)));
-
-        // Find target bus
-        Bus* micBus = nullptr;
-        for (auto& bus : *currentBuses) {
-            if (bus->id == micBusId) { micBus = bus.get(); break; }
-        }
-        if (micBus) {
-            for (int i = 0; i < toRead; i++) {
-                int idx = static_cast<int>((rp + i) % cap);
-                float s = engine->micPlayback_[idx] * micGain;
-                micBus->buffer[i * 2]     += s;
-                micBus->buffer[i * 2 + 1] += s;
-            }
-        }
-        engine->micPlaybackReadPos_.store(rp + toRead, std::memory_order_relaxed);
-    }
+    // The microphone, into the bus it is routed to
+    const int micBusId = engine->micBusId_.load(std::memory_order_relaxed);
+    if (micBusId >= 0)
+        for (auto& bus : *currentBuses)
+            if (bus->id == micBusId) engine->mixMic(bus->buffer.data(), numFrames);
 
     Bus* masterBus = nullptr;
     for (auto& bus : *currentBuses) {
@@ -592,29 +525,9 @@ void Engine::processOutputChunk(float* out, int numFrames)
         engine->tapMonitor(buffer, numFrames, blockStart);
     }
 
-    // Mix mic monitor (direct-to-output, only when not routed through a bus)
-    if (micBusId < 0 && !engine->micMuted_.load(std::memory_order_relaxed)) {
-        float micGain = engine->micMonitorGain_.load(std::memory_order_relaxed);
-        uint64_t wp = engine->micPlaybackWritePos_.load(std::memory_order_acquire);
-        uint64_t rp = engine->micPlaybackReadPos_.load(std::memory_order_relaxed);
-        int cap = Engine::MIC_FIFO_SIZE;
-        uint64_t available = wp - rp;
-
-        int targetLatency = numFrames;
-        if (available > static_cast<uint64_t>(cap - numFrames)) {
-            rp = wp - targetLatency;
-            available = targetLatency;
-        }
-
-        int toRead = static_cast<int>(std::min(available, static_cast<uint64_t>(numFrames)));
-        for (int i = 0; i < toRead; i++) {
-            int idx = static_cast<int>((rp + i) % cap);
-            float s = engine->micPlayback_[idx] * micGain;
-            buffer[i * 2]     += s;
-            buffer[i * 2 + 1] += s;
-        }
-        engine->micPlaybackReadPos_.store(rp + toRead, std::memory_order_relaxed);
-    }
+    // Routed nowhere it goes straight to the output, past the limiter's
+    // lookahead: the least delay.
+    if (micBusId < 0) engine->mixMic(buffer, numFrames);
 
     std::memcpy(out, buffer, static_cast<size_t>(numFloats) * sizeof(float));
 
@@ -634,27 +547,10 @@ void Engine::update()
     }
     rcu_.reclaim();
 
-    if (backend_) {
-        backend_->pollEvents([this](const AudioDeviceEvent& ev) {
-            static const char* const kinds[] = {"added", "removed", "default changed",
-                                                "stream moved", "stream lost"};
-            log(ev.kind == AudioDeviceEvent::Kind::StreamLost ? LogLevel::Warn : LogLevel::Info,
-                "broaudio: %s device %s: %s%s%s",
-                ev.direction == AudioDirection::Playback ? "playback" : "capture",
-                kinds[static_cast<int>(ev.kind)], ev.deviceId.c_str(),
-                ev.name.empty() ? "" : " - ", ev.name.c_str());
-            if (ev.kind == AudioDeviceEvent::Kind::StreamLost) deviceLost_ = true;
+    if (system_) {
+        system_->pollEvents([this](const DeviceEvent& ev) {
             if (deviceEventFn_) deviceEventFn_(ev);
         });
-    }
-    // A lost stream does not come back by itself: reopen everything, now
-    // and then every second until the device (the daemon) is back.
-    if (deviceLost_ && initialized_) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= nextReopen_) {
-            if (reopenDevice()) deviceLost_ = false;
-            else nextReopen_ = now + std::chrono::seconds(1);
-        }
     }
 }
 

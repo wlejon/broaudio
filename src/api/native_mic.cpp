@@ -6,7 +6,7 @@
 
 #include <broaudio/capture_gate.h>
 #include <broaudio/engine.h>
-#include <broaudio/loopback_capture.h>
+#include <broaudio/audio_system.h>
 #include <broaudio/mic_tap.h>
 
 #include <algorithm>
@@ -170,10 +170,22 @@ MicState& micState() {
 // own size; this cuts them into chunkFrames-long chunks for the ring. Touched
 // only by the capture thread, sized before the capture starts.
 struct LoopbackChunker {
-    explicit LoopbackChunker(int frames) : buf(static_cast<size_t>(frames), 0.0f) {}
+    LoopbackChunker(std::shared_ptr<MicSession> to, int frames) : sess(std::move(to)), buf(static_cast<size_t>(frames), 0.0f) {}
+    std::shared_ptr<MicSession> sess;
     std::vector<float> buf;
     size_t fill = 0;
-    void push(MicSession& sess, const float* s, int n) {
+    std::atomic<uint64_t> blocks{0}, frames{0};
+    std::atomic<float> peak{0.0f};
+    static void block(void* user, const broaudio::AudioBlock& b) {
+        auto& c = *static_cast<LoopbackChunker*>(user);
+        float peak = c.peak.load(std::memory_order_relaxed) * 0.99f;
+        for (int i = 0; i < b.frames; ++i) peak = std::max(peak, std::fabs(b.in[i]));
+        c.peak.store(peak, std::memory_order_relaxed);
+        c.blocks.fetch_add(1, std::memory_order_relaxed);
+        c.frames.fetch_add(static_cast<uint64_t>(b.frames), std::memory_order_relaxed);
+        c.push(b.in, b.frames);
+    }
+    void push(const float* s, int n) {
         while (n > 0) {
             const size_t take = std::min(buf.size() - fill, static_cast<size_t>(n));
             std::copy(s, s + take, buf.data() + fill);
@@ -181,7 +193,7 @@ struct LoopbackChunker {
             s += take;
             n -= static_cast<int>(take);
             if (fill == buf.size()) {
-                sess.write(buf.data(), static_cast<int>(fill));
+                sess->write(buf.data(), static_cast<int>(fill));
                 fill = 0;
             }
         }
@@ -192,8 +204,16 @@ struct LoopbackChunker {
 // delivers the microphone, alongside it.
 struct LoopbackState {
     MicState mic;
-    std::unique_ptr<broaudio::LoopbackCapture> cap;
+    std::shared_ptr<broaudio::AudioSystem> system;    // while asked about or capturing
+    std::unique_ptr<LoopbackChunker> chunker;
+    std::unique_ptr<broaudio::DeviceStream> stream;   // calls the chunker
     int rate = 0;
+
+    broaudio::AudioSystem& audio() {
+        if (!system) system = broaudio::AudioSystem::shared();
+        return *system;
+    }
+    bool supported() { return audio().supports(broaudio::StreamInput::From::System); }
 };
 
 LoopbackState& loopbackState() {
@@ -205,9 +225,10 @@ LoopbackState& loopbackState() {
 
 void shutdownActiveLoopback() {
     auto& lb = loopbackState();
-    // Joins the capture thread: no callback runs after this.
-    if (lb.cap) lb.cap->stop();
-    lb.cap.reset();
+    // Once the stream is gone no callback runs.
+    lb.stream.reset();
+    lb.chunker.reset();
+    lb.system.reset();
     lb.mic.onChunk.set(ev::undefined());
     lb.mic.onError.set(ev::undefined());
     lb.mic.session.reset();
@@ -316,15 +337,14 @@ static Value makeLoopbackApi() {
     ObjectBuilder lb;
 
     lb.def("start", 1, [](Value, std::span<const Value> a) -> Value {
-        if (!broaudio::LoopbackCapture::isSupported()) {
+        if (!loopbackState().supported()) {
             return ev::throwError("bro.loopback.start: this platform cannot capture what it plays");
         }
         int chunkFrames = 1024;
         int targetRate = 0;
         bool samples = false;
-        broaudio::LoopbackConfig cfg;
-        cfg.mode = broaudio::LoopbackMode::SystemOutput;
-        cfg.mono = true;
+        broaudio::StreamInput in;
+        in.from = broaudio::StreamInput::From::System;
         ev::Persistent onChunkCb;
         ev::Persistent onErrorCb;
         if (!a.empty() && ev::isObject(a[0])) {
@@ -347,10 +367,10 @@ static Value makeLoopbackApi() {
                 if (ev::isUndefined(pid) || ev::isObject(pid) || ev::toDouble(pid) <= 0) {
                     return ev::throwError("bro.loopback.start: source.pid must be an app's process id (bro.loopback.apps())");
                 }
-                cfg.pid = static_cast<std::uint32_t>(ev::toDouble(pid));
+                in.pid = static_cast<std::uint32_t>(ev::toDouble(pid));
                 Value ex = ev::getProperty(src, "exclude");
-                cfg.mode = (ev::isBool(ex) && ev::toBool(ex)) ? broaudio::LoopbackMode::ProcessExclude
-                                                                : broaudio::LoopbackMode::ProcessInclude;
+                in.from = (ev::isBool(ex) && ev::toBool(ex)) ? broaudio::StreamInput::From::AllBut
+                                                             : broaudio::StreamInput::From::OutputOf;
             } else if (!ev::isUndefined(src) && !(ev::isString(src) && ev::toUtf8(src) == "system")) {
                 return ev::throwError("bro.loopback.start: source is 'system' or { pid, exclude }");
             }
@@ -370,18 +390,27 @@ static Value makeLoopbackApi() {
 
         shutdownActiveLoopback();
         auto& st = loopbackState();
-        cfg.targetRate = targetRate;
-        cfg.onRevoked = [](const std::string& refusal) { revokeActiveLoopback(refusal); };
+        broaudio::DeviceStreamConfig cfg;
+        cfg.input = in;
+        if (targetRate > 0) cfg.sampleRate = targetRate;
+        cfg.streamName = "Loopback";
+        cfg.onInputRevoked = [](const std::string& refusal) { revokeActiveLoopback(refusal); };
         auto sess = std::make_shared<MicSession>(chunkFrames, samples);
-        auto chunker = std::make_shared<LoopbackChunker>(chunkFrames);
-        auto cap = std::make_unique<broaudio::LoopbackCapture>();
-        if (!cap->start(cfg, [sess, chunker](const float* s, int n) { if (n > 0) chunker->push(*sess, s, n); })) {
-            return ev::throwError(cfg.mode == broaudio::LoopbackMode::SystemOutput
-                                      ? "bro.loopback.start: the system mix could not be opened"
-                                      : "bro.loopback.start: that app's audio could not be opened (is it still running?)");
+        st.chunker = std::make_unique<LoopbackChunker>(sess, chunkFrames);
+        std::string error;
+        st.stream = st.audio().open(cfg, &LoopbackChunker::block, st.chunker.get(), &error);
+        if (st.stream && !st.stream->waitOpen(3.0)) {
+            error = st.stream->inputInfo().error;
+            st.stream.reset();
         }
-        st.rate = cap->sampleRate();
-        st.cap = std::move(cap);
+        if (!st.stream) {
+            shutdownActiveLoopback();
+            return ev::throwError((in.from == broaudio::StreamInput::From::System
+                                       ? "bro.loopback.start: the system mix could not be opened: "
+                                       : "bro.loopback.start: that app's audio could not be opened (is it still running?): ") +
+                                  error);
+        }
+        st.rate = cfg.sampleRate;
         st.mic.session = sess;
         if (ev::isFunction(onChunkCb.get())) st.mic.onChunk.set(onChunkCb.get());
         if (ev::isFunction(onErrorCb.get())) st.mic.onError.set(onErrorCb.get());
@@ -399,7 +428,7 @@ static Value makeLoopbackApi() {
     });
 
     lb.def("supported", 0, [](Value, std::span<const Value>) -> Value {
-        return ev::fromBool(broaudio::LoopbackCapture::isSupported());
+        return ev::fromBool(loopbackState().supported());
     });
 
     lb.def("rate", 0, [](Value, std::span<const Value>) -> Value {
@@ -407,7 +436,7 @@ static Value makeLoopbackApi() {
     });
 
     lb.def("apps", 0, [](Value, std::span<const Value>) -> Value {
-        auto procs = broaudio::LoopbackCapture::enumerateProcesses();
+        auto procs = loopbackState().audio().playingPrograms();
         return hostArrayOf(procs.size(), [&](size_t i) {
             ObjectBuilder o;
             o.set("pid", static_cast<double>(procs[i].pid));
@@ -418,13 +447,13 @@ static Value makeLoopbackApi() {
 
     lb.def("stats", 0, [](Value, std::span<const Value>) -> Value {
         auto& st = loopbackState();
-        if (!st.mic.active || !st.cap) return ev::null();
-        auto s = st.cap->stats();
+        if (!st.mic.active || !st.chunker) return ev::null();
+        const LoopbackChunker& c = *st.chunker;
         const MicSession* sess = st.mic.session.get();
         ObjectBuilder res;
-        res.set("framesDelivered", static_cast<double>(s.framesDelivered));
-        res.set("samplesDelivered", static_cast<double>(s.samplesDelivered));
-        res.set("rollingPeak", static_cast<double>(s.rollingPeak));
+        res.set("framesDelivered", static_cast<double>(c.blocks.load(std::memory_order_relaxed)));
+        res.set("samplesDelivered", static_cast<double>(c.frames.load(std::memory_order_relaxed)));
+        res.set("rollingPeak", static_cast<double>(c.peak.load(std::memory_order_relaxed)));
         res.set("chunkCount", static_cast<double>(sess ? sess->writeCount.load(std::memory_order_acquire) : 0));
         res.set("dropped", static_cast<double>(sess ? sess->dropped : 0));
         res.set("chunkFrames", static_cast<double>(sess ? sess->chunkFrames : 0));
@@ -591,7 +620,7 @@ void installMic() {
     mic.def("devices", 0, [](Value, std::span<const Value>) -> Value {
         auto* e = getAudioEngine();
         if (!e) return hostArrayOf(0, [](size_t) { return ev::undefined(); });
-        auto devs = e->audioDevices(broaudio::AudioDirection::Capture);
+        auto devs = e->audioDevices(broaudio::DeviceFlow::Input);
         return hostArrayOf(devs.size(), [&](size_t i) {
             const auto& d = devs[i];
             ObjectBuilder o;

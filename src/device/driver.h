@@ -37,6 +37,7 @@ struct EndpointSpec {
     int    sampleRate = 48000; // wanted, for a driver that can choose
     int    channels = 2;       // likewise
     std::string appId, appName, streamName, role;
+    double simulatedLatencySeconds = 0.0;   // null
 };
 
 struct EndpointFormat {
@@ -96,7 +97,8 @@ std::unique_ptr<Driver> createNullDriver();
 // A device that is only a timer: calls render or capture (with silence) on the
 // steady clock.
 std::unique_ptr<Endpoint> createTimerEndpoint(DeviceFlow flow, const EndpointFormat& format,
-                                              const EndpointCallbacks& callbacks);
+                                              const EndpointCallbacks& callbacks,
+                                              double latencySeconds = 0.0);
 #ifdef _WIN32
 std::unique_ptr<Driver> createWasapiDriver(std::string* error);
 #endif

@@ -34,7 +34,7 @@ void registerAudioContextSynthExt(ObjectBuilder& b) {
     b.def("createWavetable", 1, [](Value, std::span<const Value> a) -> Value {
         if (a.empty() || ev::isObject(a[0])) return ev::undefined();
         auto* e = getAudioEngine();
-        int sr = e ? e->sampleRate() : 44100;
+        int sr = e ? e->sampleRate() : 48000;
         std::string type = ev::toUtf8(a[0]);
         std::shared_ptr<broaudio::WavetableBank> bank;
         if (type == "saw") bank = broaudio::WavetableBank::createSaw(sr);
@@ -54,7 +54,7 @@ void registerAudioContextSynthExt(ObjectBuilder& b) {
             return ev::undefined();
         }
         auto* e = getAudioEngine();
-        int sr = e ? e->sampleRate() : 44100;
+        int sr = e ? e->sampleRate() : 48000;
         auto bank = broaudio::WavetableBank::createFromWaveform(
             cycle.data(), static_cast<int>(cycle.size()), sr);
         if (!bank) return ev::undefined();

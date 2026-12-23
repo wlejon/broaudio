@@ -163,7 +163,7 @@ TEST(save_wav_rejects_bad_params) {
 
 TEST(create_clip_from_file_async) {
     // Save a test WAV
-    int sr = 44100;
+    int sr = 48000;
     auto sine = generateSine(sr);
     saveWav(TEST_WAV_PATH, sine.data(), static_cast<int>(sine.size()), 1, sr);
 

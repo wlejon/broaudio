@@ -13,8 +13,7 @@
 // Samples are pushed via Engine::injectMicSamples (the offline/headless seam),
 // which drives the same tap dispatch the recording callback uses. Resampling
 // is covered separately — these tests run at the engine rate so they don't
-// depend on SDL being initialised (the resampler path needs
-// SDL_CreateAudioStream).
+// depend on a device.
 
 #include "test_harness.h"
 #include "broaudio/engine.h"

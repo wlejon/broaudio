@@ -8,7 +8,7 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# broaudio requires SDL3 and the header-only sibling bromath; with
+# broaudio requires the header-only sibling bromath; with
 # BROAUDIO_MIDI=ON (the default) it also builds libremidi. Every job builds a
 # plain clone: bromath, libremidi and bronze (with brass, its code generator)
 # come from the heads of their main branches, libremidi from a pinned commit (cmake/bro_deps.cmake), fetched at
@@ -17,12 +17,7 @@ concurrency:
 # That is what makes broaudio_test_api the check that the library works the
 # way bro uses it.
 #
-# SDL3 is provisioned with setup-sdl, which CMake finds before it would fetch
-# its own. On Windows SDL is built with the static MSVC runtime to match
-# broaudio, which forces MultiThreaded when built standalone; a dynamic-CRT SDL
-# would fail the link (LNK2038). setup-sdl's install-linux-dependencies pulls
-# the ALSA/Pulse dev packages, which also satisfy libremidi's Linux MIDI
-# backend. Tests run with SDL_AUDIODRIVER=dummy so no audio device is needed.
+# Tests run with BROAUDIO_BACKEND=null so no audio device is needed.
 jobs:
   test:
     name: ${{ matrix.name }}
@@ -31,28 +26,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-gcc,    os: ubuntu-24.04, cc: gcc,   cxx: g++,     sdl_args: "" }
-          - { name: linux-clang,  os: ubuntu-24.04, cc: clang, cxx: clang++, sdl_args: "" }
-          - { name: windows-msvc, os: windows-2022, sdl_args: "-DSDL_SHARED=OFF -DSDL_STATIC=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" }
-          - { name: macos-arm64,  os: macos-15,     sdl_args: "" }
+          - { name: linux-gcc,    os: ubuntu-24.04, cc: gcc,   cxx: g++ }
+          - { name: linux-clang,  os: ubuntu-24.04, cc: clang, cxx: clang++ }
+          - { name: windows-msvc, os: windows-2022 }
+          - { name: macos-arm64,  os: macos-15 }
     steps:
       - uses: actions/checkout@v7
         with:
           path: broaudio
 
-      - name: Provision SDL3
-        uses: libsdl-org/setup-sdl@v1
-        with:
-          version: 3.4.12
-          build-type: Release
-          add-to-environment: true
-          install-linux-dependencies: true
-          cmake-arguments: ${{ matrix.sdl_args }}
-
-      # The native PipeWire device backend (optional; without it Linux is SDL-only).
-      - name: libpipewire (Linux)
+      # PipeWire for devices, ALSA for libremidi.
+      - name: Audio libraries (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libasound2-dev
 
       - name: Configure
         env:
@@ -66,13 +52,13 @@ jobs:
 
       - name: Test
         env:
-          SDL_AUDIODRIVER: dummy
+          BROAUDIO_BACKEND: "null"
         run: ctest --test-dir build -C Release --output-on-failure
 
   # ── Coverage ──────────────────────────────────────────────────────────────
   #
   # Debug + --coverage on Linux. --filter scopes the numbers to broaudio's own
-  # code (include/broaudio/ + src/); SDL, bromath, libremidi and the vendored
+  # code (include/broaudio/ + src/); bromath, libremidi and the vendored
   # dr_libs / nlohmann are excluded.
   coverage:
     name: Coverage
@@ -82,16 +68,8 @@ jobs:
         with:
           path: broaudio
 
-      - name: Provision SDL3
-        uses: libsdl-org/setup-sdl@v1
-        with:
-          version: 3.4.12
-          build-type: Release
-          add-to-environment: true
-          install-linux-dependencies: true
-
       - name: Install packages
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ninja-build gcovr
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ninja-build gcovr libpipewire-0.3-dev libasound2-dev
 
       - name: Configure (instrumented)
         run: |
@@ -104,7 +82,7 @@ jobs:
 
       - name: Test
         env:
-          SDL_AUDIODRIVER: dummy
+          BROAUDIO_BACKEND: "null"
         run: ctest --test-dir build --output-on-failure
 
       # pipefail: piping gcovr into tee otherwise hands the step tee's exit
@@ -130,7 +108,7 @@ jobs:
           {
             echo '## Coverage — `include/broaudio/` + `src/`'
             echo
-            echo 'SDL, bromath, and the vendored third_party libraries are filtered out.'
+            echo 'bromath, and the vendored third_party libraries are filtered out.'
             echo
             echo '```'
             if [ -f coverage-summary.txt ]; then

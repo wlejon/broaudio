@@ -3,7 +3,7 @@
 // Multi-consumer mic-frame dispatch with per-consumer resampling and AGC.
 //
 // broaudio owns mic capture (one capture stream on the default recording
-// device, opened through the AudioBackend in device.h). Consumers — wake-word detectors, live ASR, custom analyzers — attach
+// device, the input of the engine's DeviceStream). Consumers — wake-word detectors, live ASR, custom analyzers — attach
 // a MicTap describing the rate, frame size, and loudness normalisation they
 // want. The audio thread fans the raw mic chunk out to every active tap: each
 // tap resamples (if its targetRate differs from the engine rate), optionally

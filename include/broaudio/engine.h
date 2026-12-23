@@ -13,11 +13,11 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    // Opens the default playback device through an AudioBackend (device.h:
-    // PipeWire on Linux when a daemon is reachable, else SDL; overridable
-    // with AudioDeviceConfig::backend or $BROAUDIO_BACKEND). Returns false,
-    // leaving the engine uninitialised, when no backend or device opens;
-    // callers fall back to initHeadless().
+    // Opens the output through an AudioSystem (audio_system.h). A missing
+    // device is no failure: the engine runs on a timer until there is one.
+    // Returns false, leaving the engine uninitialised, when
+    // AudioDeviceConfig::backend names an API that is not there; callers fall
+    // back to initHeadless().
     bool init();
     bool init(const AudioDeviceConfig& config);
     bool initHeadless();
@@ -32,11 +32,8 @@ public:
     double currentTime() const;
     int sampleRate() const { return sampleRate_; }
 
-    // Output latency in seconds, as the backend measures it now (see
-    // AudioStreamInfo::latencySeconds): PipeWire reports one graph period
-    // plus the measured delay to the device; SDL only its device buffer, so
-    // treat that as a lower bound (the Web Audio outputLatency contract is
-    // the same "estimate" language). 0.0 in headless mode (no device).
+    // From a frame being rendered to its being heard, in seconds, as the device
+    // tells it now. 0.0 in headless mode (no device).
     double outputLatencySeconds() const;
     // Internal master limiter lookahead delay (seconds; 0 when limiter disabled).
     double limiterLookaheadSeconds() const;
@@ -50,26 +47,29 @@ public:
     double totalPlayoutLatencySeconds() const;
     // Torn-free correlation between samplesGenerated_ and steady_clock ms.
     PlayoutClockSnapshot playoutClockSnapshot() const;
-    // The same for the mic stream; 0.0 when the mic is not capturing.
+    // From a sound at the microphone to the engine having it; 0.0 when the mic
+    // is not capturing.
     double inputLatencySeconds() const;
 
     // --- Audio devices ---
 
-    // The backend in use: "pipewire", "sdl", "null", or "none" (headless).
+    // The backend in use: "pipewire", "wasapi", "coreaudio", "null", or "none" (headless).
     const char* audioBackendName() const;
     // Devices the backend sees; empty in headless mode.
-    std::vector<AudioDeviceInfo> audioDevices(AudioDirection direction) const;
+    std::vector<DeviceInfo> audioDevices(DeviceFlow flow) const;
+    // The connection to the devices, for streams beside the engine's own; null
+    // in headless mode.
+    const std::shared_ptr<AudioSystem>& audioSystem() const { return system_; }
     // Playback / mic stream state: rate, period, latency, current device.
     // Default-constructed when that stream is not open.
-    AudioStreamInfo outputStreamInfo() const;
-    AudioStreamInfo inputStreamInfo() const;
-    AudioStreamStats outputStreamStats() const;
-    AudioStreamStats inputStreamStats() const;
+    StreamSideInfo outputStreamInfo() const;
+    StreamSideInfo inputStreamInfo() const;
+    DeviceStreamStats outputStreamStats() const;
     // Device hotplug, default-device changes and our streams moving between
     // devices. Delivered from update(), on its thread. Streams opened on the
     // default device follow the default by themselves; this is for UI and
     // logging.
-    void setAudioDeviceEventCallback(AudioDeviceEventFn fn);
+    void setAudioDeviceEventCallback(std::function<void(const DeviceEvent&)> fn);
 
     // --- Voices (synthesis) ---
 
@@ -336,10 +336,15 @@ public:
 
     // --- Microphone ---
 
-    // Opens the recording device through the engine's backend (mono, engine
-    // rate). Returns false after initHeadless(): a headless engine has no
-    // device and never opens the mic; drive taps with injectMicSamples().
+    // The microphone, mono at the engine rate, handled in the same callback as
+    // the output. Returns false after initHeadless() (a headless engine has no
+    // device and never opens the mic; drive taps with injectMicSamples()), when
+    // the host refuses it, or when there is no microphone.
     bool startMicCapture();
+    // Which microphone, which of its channels, and how it is processed. Raw is
+    // the least delay, for hearing yourself. Applies now if capturing.
+    void setMicInput(const StreamInput& input);
+    const StreamInput& micInput() const { return micInput_; }
     void stopMicCapture();
     bool isMicCapturing() const { return micCapturing_; }
     void setMicMuted(bool muted) { micMuted_.store(muted, std::memory_order_relaxed); }
@@ -352,7 +357,7 @@ public:
     // Multi-consumer mic-frame dispatch. Each tap describes the rate, frame
     // size, and AGC it wants; the audio thread fans the raw mic chunk out to
     // every active tap (each resampling / AGC-ing / chunking as configured)
-    // before the samples are written into the analysis ring and monitor FIFO.
+    // before the samples reach the analysis ring and the mix.
     // This is the sole audio-thread mic hook — very-low-latency consumers
     // (wake-word detectors, ASR frontends, level meters) attach a tap and do
     // real-time-safe work directly in the callback (no allocations after
@@ -372,8 +377,8 @@ public:
 
     // Offline / headless seam — fan `numSamples` of mono FP32 audio out to the
     // active mic taps exactly as the recording callback would, but WITHOUT
-    // touching the analysis ring or monitor FIFO (so it never races the SPSC
-    // publication those rely on). Lets a headless script or unit test drive
+    // touching the analysis ring (so it never races that
+    // publication). Lets a headless script or unit test drive
     // tap consumers (resample → AGC → chunk → callback) with synthetic audio.
     //
     // MUST NOT be called concurrently with live capture: it mutates the same
@@ -764,9 +769,9 @@ private:
     using PlaybackList = std::vector<std::shared_ptr<ClipPlayback>>;
     using BusList = std::vector<std::shared_ptr<Bus>>;
 
-    // Device callbacks (AudioProcessFn), on the backend's realtime thread.
-    static void outputCallback(void* userdata, float* out, int numFrames);
-    static void micCallback(void* userdata, float* in, int numFrames);
+    // The device callback (AudioBlockFn), on its realtime thread.
+    static void deviceCallback(void* userdata, const AudioBlock& block);
+    void mixMic(float* stereo, int numFrames) const;
     void processOutputChunk(float* out, int numFrames);
     void renderInternal(int numFrames);
     void generateSamples(int numFrames, const BusList& buses);
@@ -904,23 +909,18 @@ private:
     std::atomic<bool> voiceJitEnabled_{true};
     std::atomic<int> voiceJitVoices_{0};
 
-    // Device I/O. Streams are destroyed before the backend (shutdown()).
+    // Device I/O.
     AudioDeviceConfig deviceConfig_;
-    std::unique_ptr<AudioBackend> backend_;
-    std::unique_ptr<AudioStream> outStream_;
-    std::unique_ptr<AudioStream> micStream_;
-    AudioDeviceEventFn deviceEventFn_;
-    // A stream of ours was lost (the PipeWire daemon restarted, a device
-    // went): update() reopens the backend and the streams that were open,
-    // retrying every second until it can. Main thread only.
-    bool openOutputStream(std::string* error);
-    bool reopenDevice();
-    bool deviceLost_ = false;
-    bool reopenMic_ = false;  // the mic was capturing when the device went
-    bool reopenFailedLogged_ = false;
-    std::chrono::steady_clock::time_point nextReopen_{};
+    std::shared_ptr<AudioSystem> system_;
+    std::unique_ptr<DeviceStream> stream_;
+    std::function<void(const DeviceEvent&)> deviceEventFn_;
+    StreamInput micInput_;
+    // The realtime thread's: this block's microphone (null: none), and when the
+    // end of what is rendered so far is heard (0: not known).
+    const float* micBlock_ = nullptr;
+    int64_t heardNs_ = 0;
     std::atomic<uint64_t> samplesGenerated_{0};
-    int sampleRate_ = 44100;
+    int sampleRate_ = 48000;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> micCapturing_{false};
     std::atomic<double> outputLatencyOffsetSec_{0.0};
@@ -928,19 +928,20 @@ private:
     // Atomic fields make concurrent seqlock reads/writes C++20 data-race-free.
     struct AtomicPlayoutClock {
         std::atomic<uint64_t> samplePos{0};
-        std::atomic<int> sampleRate{44100};
+        std::atomic<int> sampleRate{48000};
         std::atomic<double> steadyTimeMs{0.0};
         std::atomic<double> totalLatencySeconds{0.0};
         std::atomic<bool> realtime{false};
     };
     mutable std::atomic<uint32_t> clockSeq_{0};
     AtomicPlayoutClock clockSnap_{};
+    double secondsUntilHeard() const noexcept;   // of heardNs_, from now
     void publishPlayoutClock(bool realtime) noexcept;
 
     AnalysisBuffer outputBuffer_{16384};
     AnalysisBuffer micBuffer_{16384};
     // micBuffer_ uses AnalysisBuffer's atomic writePos_ (acquire/release) for
-    // SPSC publication; no lock is required between the recording callback
+    // SPSC publication; no lock is required between the device callback
     // (writer) and the analysis readers on the main thread.
 
     using MicTap = EngineMicTap;
@@ -949,22 +950,16 @@ private:
     // Single-writer-per-slot — callers must serialise addMicTap / removeMicTap
     // externally. nextMicTapId_ is only touched by those calls.
     MicTapId nextMicTapId_ = 1;
-    // What the host's capture holder holds (capture_gate.h): the microphone
-    // stream, and each tap by id.
-    uint64_t micHeld_ = 0;
+    // What the host's capture holder holds of each tap, by id (capture_gate.h).
+    // The microphone itself is held by the AudioSystem.
     std::mutex tapHoldsMu_;
     std::vector<std::pair<MicTapId, uint64_t>> tapHolds_;
     void revokeMicTap(MicTapId id, const std::string& refusal);
 
     // Dispatch a raw mic chunk to every active tap. Called by processMicSamples
-    // on the audio thread, before the legacy callback and ring writes.
+    // on the audio thread, before the ring write.
     void dispatchMicTaps(const float* samples, int numSamples);
     void deliverTapChunk(MicTap& tap, const float* samples, int numSamples);
-
-    static constexpr int MIC_FIFO_SIZE = 22050;
-    std::vector<float> micPlayback_ = std::vector<float>(MIC_FIFO_SIZE, 0.0f);
-    std::atomic<uint64_t> micPlaybackWritePos_{0};
-    std::atomic<uint64_t> micPlaybackReadPos_{0};
 
     std::atomic<float> masterGain_{0.5f};
     std::atomic<bool> masterPaused_{false};
@@ -972,7 +967,7 @@ private:
     OutputStage output_;
     std::atomic<bool> micMuted_{true};
     std::atomic<float> micMonitorGain_{0.5f};
-    std::atomic<int> micBusId_{-1};  // -1 = direct-to-output (legacy), >= 0 = route through bus
+    std::atomic<int> micBusId_{-1};  // -1 = straight to the output, >= 0 = route through bus
 
     using RecordTap = EngineRecordTap;
     void tapRecord(const float* stereo, int numFrames);

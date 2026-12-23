@@ -32,13 +32,8 @@ jobs:
         with:
           path: broaudio
 
-      - name: Provision SDL3
-        uses: libsdl-org/setup-sdl@v1
-        with:
-          version: 3.4.12
-          build-type: Release
-          add-to-environment: true
-          install-linux-dependencies: true
+      - name: Audio libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libasound2-dev
 
       # Debug / -O0 keeps the extracted IR close to the source so dataflow paths
       # in the results point at code a human can act on.
@@ -54,8 +49,7 @@ jobs:
       # build-mode: manual — and it keeps these upstream decoders out of
       # broaudio's Security tab, where they do not belong. broaudio's own TUs
       # include the dr_libs headers without the *_IMPLEMENTATION defines, so the
-      # traced build sees declarations only. SDL is provisioned prebuilt above and
-      # never enters the traced build; bromath and nlohmann are header-only and
+      # traced build sees declarations only. bromath and nlohmann are header-only and
       # are analysed where broaudio includes them.
       - name: Pre-build vendored codecs + libremidi (outside the traced build)
         run: cmake --build build --parallel 4 --target libremidi --target broaudio_codecs

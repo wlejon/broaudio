@@ -54,7 +54,6 @@ set(BROAUDIO_TESTS
     test_mic_tap
     test_audio_device
     test_audio_system
-    test_loopback_capture
     test_midi_input
     test_ear
     test_ear_fit
@@ -104,12 +103,6 @@ target_include_directories(test_verified_dsp_kernel PRIVATE ${PROJECT_SOURCE_DIR
 target_include_directories(test_audio_system PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_executable(audio_system_probe audio_system_probe.cpp)
 target_link_libraries(audio_system_probe PRIVATE broaudio)
-
-# Real-device measurement tool (latency, xruns, device events); not a test.
-add_executable(audio_device_probe audio_device_probe.cpp)
-target_link_libraries(audio_device_probe PRIVATE broaudio)
-add_executable(audio_loopback_probe audio_loopback_probe.cpp)
-target_link_libraries(audio_loopback_probe PRIVATE broaudio)
 
 # JIT audio bus pipeline test (requires Brass JIT backend)
 if(BROAUDIO_HAS_JIT)

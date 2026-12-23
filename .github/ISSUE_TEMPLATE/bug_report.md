@@ -17,7 +17,7 @@ a crash trace, or the failing `ctest --output-on-failure` output):
 
 **Environment:**
 - OS and version:
-- Audio device / driver (or `SDL_AUDIODRIVER`), sample rate and buffer size:
+- Audio device / driver (or `BROAUDIO_BACKEND`), sample rate and buffer size:
 - Compiler / toolchain (MSVC / GCC / Clang):
 - Called from C++ or from JavaScript (`AudioContext` in bro):
 - broaudio commit:

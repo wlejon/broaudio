@@ -13,8 +13,8 @@ Capabilities include synthesis (oscillators, wavetables, declarative `SynthGraph
 It depends on [bromath](https://github.com/wlejon/bromath); the JS binding uses [bronze](https://github.com/wlejon/bronze) and [brass](https://github.com/wlejon/brass), and `brass` also JIT-compiles fused bus effect chains, per-voice spatial chains, `SynthGraph` layers, and verified JS/brokernel DSP kernels to native code.
 
 - **Platforms**: CPU-only; built and tested on Windows (MSVC), Linux (GCC/Clang), and macOS (arm64).
-- **Device I/O (`include/broaudio/device.h`)**: native PipeWire on Linux, WASAPI on Windows, and CoreAudio on macOS, with SDL3 as fallback across all platforms and a null backend for tests. Backend headers (PipeWire, WASAPI, CoreAudio, SDL3) are private and absent from public headers.
-- **System-audio capture**: WASAPI loopback on Windows, CoreAudio process taps on macOS 14.2+, and PulseAudio monitor source on Linux (covering `pipewire-pulse`; no per-app capture on Linux).
+- **Device I/O (`include/broaudio/audio_system.h`)**: PipeWire on Linux, WASAPI on Windows, CoreAudio on macOS, and a null system for tests. An output, an input or both in one callback; streams follow the default device and outlast unplugged ones. Platform headers are absent from public headers.
+- **System-audio capture**: what the machine or one program plays, as a stream's input, where the platform allows it (`AudioSystem::supports`).
 
 ## Documentation
 
@@ -66,10 +66,10 @@ voices, servicing async work, and reclaiming retired RCU snapshots.
 ```bash
 cmake -B build
 cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure   # set BROAUDIO_BACKEND=null or SDL_AUDIODRIVER=dummy when headless
+ctest --test-dir build -C Release --output-on-failure   # set BROAUDIO_BACKEND=null when headless
 ```
 
-Requires a C++20 compiler and CMake 3.24+ (no git submodules). Sibling dependencies (`bromath`, `bronze`/`brass` for JIT and `broaudio_api`, and optional `brokernel`) resolve from existing targets, sibling checkouts at `../<name>`, or are fetched at configure time via `cmake/bro_deps.cmake`; third-party `SDL3` (via `find_package(SDL3)` or pinned source) and `libremidi` (pinned commit) are resolved automatically.
+Requires a C++20 compiler and CMake 3.24+ (no git submodules). Sibling dependencies (`bromath`, `bronze`/`brass` for JIT and `broaudio_api`, and optional `brokernel`) resolve from existing targets, sibling checkouts at `../<name>`, or are fetched at configure time via `cmake/bro_deps.cmake`; third-party `libremidi` (pinned commit) is resolved automatically.
 
 To consume `broaudio` from another CMake project:
 

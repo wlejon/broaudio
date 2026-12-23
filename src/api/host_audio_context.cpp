@@ -238,7 +238,7 @@ void decorateAudioContextProto(ObjectBuilder& b) {
 
     b.accessor("sampleRate", [](Value, std::span<const Value>) {
         auto* e = getAudioEngine();
-        return ev::fromDouble(e ? e->sampleRate() : 44100);
+        return ev::fromDouble(e ? e->sampleRate() : 48000);
     }, nullptr);
 
     b.accessor("state", [](Value self_, std::span<const Value>) {
@@ -448,7 +448,7 @@ void decorateAudioContextProto(ObjectBuilder& b) {
         if (!data.valid()) return ev::null();
 
         auto* e = getAudioEngine();
-        int engRate = e ? e->sampleRate() : 44100;
+        int engRate = e ? e->sampleRate() : 48000;
         std::vector<float> samples;
         int numFrames = data.numFrames;
         if (data.sampleRate > 0 && data.sampleRate != engRate && data.channels > 0) {

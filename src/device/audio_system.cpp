@@ -199,6 +199,16 @@ std::shared_ptr<AudioSystem> AudioSystem::create(AudioApi api, std::string* erro
     return detail::makeAudioSystem(detail::createNullDriver());
 }
 
+std::shared_ptr<AudioSystem> AudioSystem::shared()
+{
+    static std::mutex mutex;
+    static std::weak_ptr<AudioSystem> current;
+    std::lock_guard lock(mutex);
+    auto system = current.lock();
+    if (!system) current = system = create();
+    return system;
+}
+
 AudioSystem::~AudioSystem() { impl_->quit(); }
 
 AudioApi AudioSystem::api() const { return impl_->driver->api(); }

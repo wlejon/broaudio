@@ -225,20 +225,21 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
     reverb, pan/HRTF, EQ, noise, limiter, quantization), the `broaudio_reference_bank` CLI tool, and
     the trained `readImpact` network (80% intervals and misfit percentile).
 
-## System-audio capture
+## Devices
 
-`LoopbackCapture` captures what the machine is *playing* (the render side), independent of the
-engine's mic path. Frames arrive as FP32 on the capture thread, optionally downmixed to mono and
-resampled to a target rate.
+`AudioSystem` (`audio_system.h`) lists devices and opens `DeviceStream`s; the engine is one, and
+others can run beside it or without an engine.
 
-- **Modes**: `SystemOutput` (the whole render endpoint), `ProcessInclude` and `ProcessExclude` (one
-  application's process tree, or everything but it).
-- **Backends**: Windows WASAPI loopback; macOS CoreAudio process taps (14.2+, needs
-  `NSAudioCaptureUsageDescription`); Linux PulseAudio monitor source via libpulse, which also
-  covers pipewire-pulse; a stub elsewhere.
-- **Degradation**: `isSupported()` is false where unavailable, and the process modes report
-  unsupported on PulseAudio, which has no public per-app capture API. `enumerateProcesses()` still
-  lists apps holding a render session so callers can show a picker.
+- **Both directions in one callback**: a stream has an output, an input or both, at its own rate and
+  channels whatever the device's. The input crosses to the output's clock through a `ClockBridge` at
+  the shortest safe delay, so a microphone is heard in the block it arrives in.
+- **Recovery**: streams follow the default device, reopen what was unplugged, and run on a timer
+  while there is no output. `pollEvents` tells what happened.
+- **Inputs**: a microphone (raw, as the system sets it up, or processed for calls with echo
+  cancellation where the system has it), everything the machine plays, one program, or all but one.
+  `supports()` says which of them this system can capture; `playingPrograms()` lists candidates.
+- **Permission**: every input asks the host's capture gate (`capture_gate.h`), which can take it back.
+- **Time**: each block carries when its input was captured and when its output will be heard.
 
 ## Engine control and offline rendering
 
@@ -247,7 +248,7 @@ resampled to a target rate.
 - **Master pause**: `setMasterPaused` suspends the output clock. The graph stops advancing and
   resumes exactly where it left off rather than muting.
 - **Latency and playout clock**: `outputLatencySeconds()` and `inputLatencySeconds()` report
-  backend latency estimates; `totalPlayoutLatencySeconds()` adds limiter lookahead and user-set
+  what the devices say now; `totalPlayoutLatencySeconds()` adds limiter lookahead and user-set
   AV-sync offset (`setOutputLatencyOffsetSeconds`); `playoutClockSnapshot()` correlates generated
   samples with `steady_clock`.
 - **Sample-accurate events**: `scheduleNoteOn` and `scheduleNoteOff` dispatch inside the audio

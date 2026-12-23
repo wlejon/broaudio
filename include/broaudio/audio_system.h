@@ -120,6 +120,9 @@ struct DeviceStreamConfig {
     std::string appName;
     std::string streamName;
     std::string role;               // PipeWire media.role ("Game", "Music", "Communication")
+    // The null device only: how long after the callback a frame counts as
+    // heard. 0: a period.
+    double simulatedLatencySeconds = 0.0;
     // The host took back the leave to record (capture_gate.h): the input is
     // gone. On the thread that took it back.
     std::function<void(const std::string& refusal)> onInputRevoked;
@@ -201,6 +204,9 @@ public:
     // Null where that cannot be reached (Linux with no PipeWire). An API asked
     // for by name that is not there gives null, with *error.
     static std::shared_ptr<AudioSystem> create(AudioApi api = AudioApi::Auto, std::string* error = nullptr);
+    // One for the whole process, made on first use and gone with its last
+    // holder: for a capture that has no engine to ask.
+    static std::shared_ptr<AudioSystem> shared();
     // Streams left open are stopped, and stay valid but silent.
     ~AudioSystem();
     AudioSystem(const AudioSystem&) = delete;

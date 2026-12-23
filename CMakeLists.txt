@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.24)
 project(broaudio LANGUAGES CXX C)
 if(APPLE)
     # Enable Objective-C/C++ at directory scope before bro_dependency() (a
-    # CMake function) adds SDL3 or libremidi; enabling a language inside a
+    # CMake function) adds libremidi; enabling a language inside a
     # function leaves CMAKE_OBJCXX_COMPILE_OBJECT unset in the caller's scope.
     enable_language(OBJC OBJCXX)
 endif()
@@ -18,16 +18,6 @@ endif()
 # these are all bro's), else the ../<name> working tree beside the top-level
 # project, else the head of its main, fetched at configure.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/bro_deps.cmake)
-
-# SDL3: the consumer's target, else an installed SDL3 (find_package), else the
-# commit bro pins, built static here.
-if(NOT TARGET SDL3::SDL3 AND NOT TARGET SDL3::SDL3-static)
-    find_package(SDL3 QUIET)
-    if(NOT SDL3_FOUND)
-        bro_dependency(SDL GITHUB libsdl-org/SDL REF 1df279a04f604bc50b6f36c9e903b5e64c4fe2a3 THIRD_PARTY
-                       TARGET SDL3-static OPTIONS SDL_SHARED=OFF SDL_STATIC=ON SDL_TEST_LIBRARY=OFF)
-    endif()
-endif()
 
 # bromath, header-only math.
 bro_dependency(bromath GITHUB wlejon/bromath TARGET bromath::bromath)
@@ -90,7 +80,7 @@ if(BROAUDIO_MIDI)
 endif()
 
 # Coverage. Scoped to a top-level build after dependencies so _deps (bronze,
-# brass, libremidi, SDL) are not instrumented with --coverage -O0.
+# brass, libremidi) are not instrumented with --coverage -O0.
 option(BROAUDIO_COVERAGE "Instrument broaudio for gcov coverage (GCC/Clang)" OFF)
 if(BROAUDIO_COVERAGE AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     if(MSVC)
@@ -191,9 +181,6 @@ add_library(broaudio STATIC
     src/engine_synth.cpp
     src/log.cpp
     src/mic_tap.cpp
-    src/device/device.cpp
-    src/device/backend_sdl.cpp
-    src/device/backend_null.cpp
     src/dsp/stream_resampler.cpp
     src/clock_bridge.cpp
     src/device/audio_system.cpp
@@ -243,42 +230,6 @@ add_library(broaudio STATIC
     src/reference/ref_reader.cpp
 )
 
-# Loopback / process-audio capture: Windows uses WASAPI, macOS uses CoreAudio
-# process taps, Linux uses PulseAudio (when libpulse is available; this also
-# covers pipewire-pulse), everything else gets a stub.
-if(WIN32)
-    target_sources(broaudio PRIVATE src/loopback/capture_win.cpp)
-    # ole32: COM; mmdevapi: ActivateAudioInterfaceAsync; uuid: GUIDs.
-    target_link_libraries(broaudio PUBLIC ole32 mmdevapi uuid)
-elseif(APPLE)
-    # Objective-C++: CATapDescription is an ObjC class. Process taps + aggregate
-    # device + HAL IO all live in CoreAudio; Foundation for the ObjC runtime.
-    enable_language(OBJCXX)
-    target_sources(broaudio PRIVATE src/loopback/capture_macos.mm)
-    set_source_files_properties(src/loopback/capture_macos.mm PROPERTIES
-        COMPILE_OPTIONS "-std=gnu++20")
-    target_link_libraries(broaudio PUBLIC "-framework CoreAudio" "-framework Foundation")
-    message(STATUS "broaudio: loopback capture via CoreAudio process taps")
-else()
-    set(BROAUDIO_LOOPBACK_BACKEND "stub")
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(LIBPULSE IMPORTED_TARGET libpulse)
-    endif()
-    if(LIBPULSE_FOUND)
-        set(BROAUDIO_LOOPBACK_BACKEND "pulse")
-    endif()
-
-    if(BROAUDIO_LOOPBACK_BACKEND STREQUAL "pulse")
-        target_sources(broaudio PRIVATE src/loopback/capture_pulse.cpp)
-        target_link_libraries(broaudio PRIVATE PkgConfig::LIBPULSE)
-        message(STATUS "broaudio: loopback capture via PulseAudio")
-    else()
-        target_sources(broaudio PRIVATE src/loopback/capture_null.cpp)
-        message(STATUS "broaudio: loopback capture unsupported (no backend), using stub")
-    endif()
-endif()
-
 # AAC (MP4/M4A audio) through the platform's decoder: Media Foundation on
 # Windows, AudioToolbox on macOS. broaudio carries no AAC decoder of its own,
 # so elsewhere M4A fails with "M4A/AAC needs a platform AAC decoder".
@@ -317,18 +268,8 @@ else()
         COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
-# SDL3 is private: broaudio's public headers name no SDL type (device I/O is
-# behind include/broaudio/device.h), so SDL's include directory does not reach
-# consumers. A static broaudio still carries SDL onto their link line.
-if(TARGET SDL3::SDL3)
-    target_link_libraries(broaudio PRIVATE SDL3::SDL3)
-elseif(TARGET SDL3::SDL3-static)
-    target_link_libraries(broaudio PRIVATE SDL3::SDL3-static)
-endif()
-
-# Native PipeWire device backend (Linux): the default there when a daemon is
-# reachable, with SDL as the fallback. Needs libpipewire-0.3 at build time;
-# without it the build degrades to SDL only.
+# Devices on Linux are PipeWire's. Needs libpipewire-0.3 at build time; without
+# it, or without a daemon, there is no sound.
 option(BROAUDIO_PIPEWIRE "Native PipeWire device backend on Linux" ON)
 set(BROAUDIO_HAS_PIPEWIRE OFF)
 if(BROAUDIO_PIPEWIRE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -343,7 +284,7 @@ if(BROAUDIO_PIPEWIRE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(broaudio PRIVATE PkgConfig::BROAUDIO_LIBPIPEWIRE)
         message(STATUS "broaudio: PipeWire device backend (libpipewire ${BROAUDIO_LIBPIPEWIRE_VERSION})")
     else()
-        message(STATUS "broaudio: libpipewire-0.3 not found, PipeWire device backend disabled (SDL only)")
+        message(STATUS "broaudio: libpipewire-0.3 not found, so this build has no sound")
     endif()
 endif()
 target_compile_definitions(broaudio PRIVATE BROAUDIO_HAS_PIPEWIRE=$<BOOL:${BROAUDIO_HAS_PIPEWIRE}>)
@@ -352,9 +293,9 @@ set(BROAUDIO_HAS_WASAPI OFF)
 set(BROAUDIO_HAS_COREAUDIO OFF)
 if(WIN32)
     set(BROAUDIO_HAS_WASAPI ON)
-    target_sources(broaudio PRIVATE src/device/backend_wasapi.cpp
-        src/device/driver_wasapi.cpp src/device/wasapi_endpoint.cpp)
-    target_link_libraries(broaudio PUBLIC avrt)
+    target_sources(broaudio PRIVATE src/device/driver_wasapi.cpp src/device/wasapi_endpoint.cpp)
+    # ole32: COM; mmdevapi: ActivateAudioInterfaceAsync; uuid: GUIDs.
+    target_link_libraries(broaudio PUBLIC avrt ole32 mmdevapi uuid)
     message(STATUS "broaudio: WASAPI device backend enabled")
 elseif(APPLE)
     set(BROAUDIO_HAS_COREAUDIO ON)

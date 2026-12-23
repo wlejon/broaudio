@@ -292,6 +292,13 @@ public:
                      "(System Settings, Privacy & Security, Microphone)";
             return false;
         }
+        NSBundle* app = [NSBundle mainBundle];
+        if ([app.bundlePath hasSuffix:@".app"] && ![app objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) {
+            // macOS ends an app that asks without saying what for.
+            *error = "this app's Info.plist has no NSMicrophoneUsageDescription, so macOS will not let it ask "
+                     "to use the microphone";
+            return false;
+        }
         if (!asked_) {
             asked_ = true;
             // (Copies: the answer may come when the driver is long gone.)

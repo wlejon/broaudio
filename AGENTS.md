@@ -59,7 +59,7 @@ $env:SDL_AUDIODRIVER="dummy"; ctest --test-dir build -C Release --output-on-fail
 | `src/mix/` | `OutputStage` (sound groups, listener EQ, hearing compensation, crossfeed, night mode, leveller, limiter) |
 | `src/spatial/` | 3D listener, ISO 9613-1 air absorption, per-voice chain, `voice_jit` Brass kernels |
 | `src/clock_bridge.cpp` | `ClockBridge`: audio between two clocks (devices, network) at the shortest safe delay |
-| `src/device/audio_system.cpp`, `device_stream.cpp` | `AudioSystem` / `DeviceStream`: devices, defaults, recovery, both directions in one callback, over a small per-platform `Driver` (`driver.h`; `driver_wasapi.cpp` + `wasapi_endpoint.cpp`, `driver_null.cpp`). The Engine still opens its devices through `device.h` |
+| `src/device/audio_system.cpp`, `device_stream.cpp` | `AudioSystem` / `DeviceStream`: devices, defaults, recovery, both directions in one callback, over a small per-platform `Driver` (`driver.h`; `driver_wasapi.cpp` + `wasapi_endpoint.cpp`, `driver_coreaudio.mm` + `coreaudio_*.mm`, `driver_null.cpp`). The Engine still opens its devices through `device.h` |
 | `src/synth/` | Oscillators, wavetable, voice allocator, declarative `SynthGraph` + interpreter + Brass JIT |
 | `src/ear/` | Offline audio analysis (`measure`, `transcribe`, `compare`, `check`, `cues`, `hearing`, `spatial`, `quality`, `decompose`), spectrograms, and `ear::fit` (IPOP CMA-ES) |
 | `src/reference/` | Physical sphere/box impact synthesis, banks, recording chains, and `readImpact` network |

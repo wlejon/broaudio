@@ -1,12 +1,19 @@
 #pragma once
 
-// Minimal test harness — no dependencies, returns 0 on success, 1 on failure.
+// Minimal test harness, returns 0 on success, 1 on failure. A failure is told
+// in words and, where brass is built in, as a line of JSON as well.
 
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
+
+#if __has_include(<brass/verify/counterexample_line.hpp>)
+#include <brass/verify/counterexample_line.hpp>
+#define BROAUDIO_TEST_COUNTEREXAMPLE_LINES 1
+#endif
 
 static int g_testsPassed = 0;
 static int g_testsFailed = 0;
@@ -23,17 +30,38 @@ static std::vector<TestEntry>& testRegistry() {
     return reg;
 }
 
+inline const char*& runningTest() {
+    static const char* name = "";
+    return name;
+}
+
 static int runAllTests() {
     for (auto& t : testRegistry()) {
+        runningTest() = t.name;
         t.fn();
     }
     std::printf("\n%d passed, %d failed\n", g_testsPassed, g_testsFailed);
     return g_testsFailed > 0 ? 1 : 0;
 }
 
+#if defined(__GNUC__)
+__attribute__((format(printf, 3, 4)))
+#endif
+inline void tellFailure(const char* file, int line, const char* format, ...) {
+    char what[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(what, sizeof(what), format, args);
+    va_end(args);
+    std::printf("  FAIL %s:%d: %s\n", file, line, what);
+#ifdef BROAUDIO_TEST_COUNTEREXAMPLE_LINES
+    brass::verify::print_counterexample_line({"check-failure", what, runningTest(), file, line});
+#endif
+}
+
 #define ASSERT_TRUE(expr) do { \
     if (!(expr)) { \
-        std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        tellFailure(__FILE__, __LINE__, "%s", #expr); \
         g_testsFailed++; return; \
     } } while(0)
 
@@ -42,31 +70,31 @@ static int runAllTests() {
 #define ASSERT_EQ(a, b) do { \
     auto _a = (a); auto _b = (b); \
     if (_a != _b) { \
-        std::printf("  FAIL %s:%d: %s != %s\n", __FILE__, __LINE__, #a, #b); \
+        tellFailure(__FILE__, __LINE__, "%s != %s", #a, #b); \
         g_testsFailed++; return; \
     } } while(0)
 
 #define ASSERT_NEAR(a, b, tol) do { \
     float _a = static_cast<float>(a); float _b = static_cast<float>(b); \
     if (std::fabs(_a - _b) > static_cast<float>(tol)) { \
-        std::printf("  FAIL %s:%d: %s=%f != %s=%f (tol=%f)\n", \
-            __FILE__, __LINE__, #a, _a, #b, _b, static_cast<float>(tol)); \
+        tellFailure(__FILE__, __LINE__, "%s=%f != %s=%f (tol=%f)", \
+            #a, _a, #b, _b, static_cast<float>(tol)); \
         g_testsFailed++; return; \
     } } while(0)
 
 #define ASSERT_GT(a, b) do { \
     auto _a = (a); auto _b = (b); \
     if (!(_a > _b)) { \
-        std::printf("  FAIL %s:%d: %s (%f) not > %s (%f)\n", \
-            __FILE__, __LINE__, #a, (double)_a, #b, (double)_b); \
+        tellFailure(__FILE__, __LINE__, "%s (%f) not > %s (%f)", \
+            #a, (double)_a, #b, (double)_b); \
         g_testsFailed++; return; \
     } } while(0)
 
 #define ASSERT_LT(a, b) do { \
     auto _a = (a); auto _b = (b); \
     if (!(_a < _b)) { \
-        std::printf("  FAIL %s:%d: %s (%f) not < %s (%f)\n", \
-            __FILE__, __LINE__, #a, (double)_a, #b, (double)_b); \
+        tellFailure(__FILE__, __LINE__, "%s (%f) not < %s (%f)", \
+            #a, (double)_a, #b, (double)_b); \
         g_testsFailed++; return; \
     } } while(0)
 

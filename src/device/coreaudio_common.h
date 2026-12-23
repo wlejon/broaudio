@@ -95,18 +95,19 @@ public:
     void leave(AudioDeviceID device, UInt32 frames);
     bool hog(AudioDeviceID device, std::string* why);
     void unhog(AudioDeviceID device);
-    // While we have the default device to ourselves the system names none:
-    // the one it was.
-    AudioDeviceID hoggedDefault(DeviceFlow flow) const;
+    // While we have the default device to ourselves the system names none, or
+    // another in its place: still the one it was, until the user chooses.
+    AudioDeviceID standardGiven(DeviceFlow flow, AudioDeviceID system);
 
 private:
     struct Use {
         std::multiset<UInt32> frames;
         UInt32 original = 0;
         int hogs = 0;
-        bool wasDefaultOutput = false, wasDefaultInput = false;
+        bool wasDefault[2] = {};                 // by DeviceFlow
+        AudioDeviceID standIn[2] = {};           // what the system named instead
     };
-    mutable std::mutex mutex_;
+    std::mutex mutex_;
     std::map<AudioDeviceID, Use> uses_;
 };
 

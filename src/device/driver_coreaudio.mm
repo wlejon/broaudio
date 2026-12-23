@@ -219,8 +219,9 @@ bool Shares::hog(AudioDeviceID device, std::string* why)
             *why = s != noErr ? failure("taking it", s) : "it was not given";
             return false;
         }
-        use.wasDefaultOutput = output;
-        use.wasDefaultInput = input;
+        use.wasDefault[static_cast<int>(DeviceFlow::Output)] = output;
+        use.wasDefault[static_cast<int>(DeviceFlow::Input)] = input;
+        use.standIn[0] = use.standIn[1] = kAudioObjectUnknown;
     }
     ++use.hogs;
     return true;
@@ -238,12 +239,17 @@ void Shares::unhog(AudioDeviceID device)
     if (use.frames.empty()) uses_.erase(device);
 }
 
-AudioDeviceID Shares::hoggedDefault(DeviceFlow flow) const
+AudioDeviceID Shares::standardGiven(DeviceFlow flow, AudioDeviceID system)
 {
+    const int f = static_cast<int>(flow);
     std::lock_guard lock(mutex_);
-    for (const auto& [device, use] : uses_)
-        if (use.hogs > 0 && (flow == DeviceFlow::Output ? use.wasDefaultOutput : use.wasDefaultInput)) return device;
-    return kAudioObjectUnknown;
+    for (auto& [device, use] : uses_) {
+        if (use.hogs == 0 || !use.wasDefault[f]) continue;
+        if (system == kAudioObjectUnknown || system == device) return device;
+        if (use.standIn[f] == kAudioObjectUnknown) use.standIn[f] = system;
+        if (system == use.standIn[f]) return device;
+    }
+    return system;
 }
 
 // ---------------------------------------------------------------------------
@@ -342,8 +348,7 @@ public:
 
     std::vector<DeviceInfo> devices(DeviceFlow flow) override
     {
-        AudioDeviceID standard = systemDefault(flow);
-        if (standard == kAudioObjectUnknown) standard = shares_->hoggedDefault(flow);
+        const AudioDeviceID standard = shares_->standardGiven(flow, systemDefault(flow));
         std::vector<DeviceInfo> out;
         for (AudioDeviceID device : getList(kAudioObjectSystemObject, kAudioHardwarePropertyDevices)) {
             DeviceInfo d;

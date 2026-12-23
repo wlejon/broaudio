@@ -77,7 +77,7 @@ public:
     virtual ~Driver() = default;
     virtual AudioApi api() const = 0;
     // Called from any thread when devices, defaults or an endpoint changed.
-    // Set once, before anything is opened.
+    // Set once, before anything is opened, and emptied at the end.
     virtual void onChanged(std::function<void()> changed) = 0;
     virtual std::vector<DeviceInfo> devices(DeviceFlow flow) = 0;
     virtual std::vector<PlayingProgram> playingPrograms() { return {}; }
@@ -102,6 +102,10 @@ std::unique_ptr<Driver> createWasapiDriver(std::string* error);
 #endif
 #ifdef __APPLE__
 std::unique_ptr<Driver> createCoreAudioDriver(std::string* error);
+#endif
+#ifdef __linux__
+// Null with *error where no daemon answers.
+std::unique_ptr<Driver> createPipeWireDriver(std::string* error);
 #endif
 
 } // namespace broaudio::detail

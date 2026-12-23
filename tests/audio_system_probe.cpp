@@ -44,19 +44,28 @@ struct Probe {
     std::vector<float> recorded, played;      // from the first burst on
     size_t used = 0;
     std::atomic<float> peak{0.0f};
-    int64_t firstIn = 0, firstOut = 0;        // when recorded[0] was captured, when played[0] is heard
-    int64_t firstCall = 0;
+    // Each callback: where in the recording it began, and its times.
+    struct Mark { size_t at; int64_t in, out, call; };
+    std::vector<Mark> marks;
+
+    // When a frame of the recording was captured, heard, and handed over.
+    Mark when(size_t frame) const
+    {
+        auto m = std::upper_bound(marks.begin(), marks.end(), frame, [](size_t f, const Mark& k) { return f < k.at; });
+        if (m == marks.begin()) return {};
+        --m;
+        const auto on = static_cast<int64_t>(1e9 * static_cast<double>(frame - m->at) / 48000.0);
+        return {frame, m->in + on, m->out + on, m->call + on};
+    }
 
     static void block(void* user, const AudioBlock& b)
     {
         Probe& p = *static_cast<Probe*>(user);
         float peak = p.peak.load(std::memory_order_relaxed);
-        if (p.used == 0 && b.in && !p.recorded.empty()) p.firstIn = b.inTimeNs;
-        if (p.used == 0) {
-            p.firstOut = b.outTimeNs;
-            p.firstCall = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch()).count();
-        }
+        if (p.used < p.recorded.size() && p.marks.size() < p.marks.capacity())
+            p.marks.push_back({p.used, b.inTimeNs, b.outTimeNs,
+                               std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count()});
         for (int i = 0; i < b.frames; ++i, ++p.position) {
             const float in = b.in ? b.in[i] : 0.0f;
             peak = std::max(peak, std::fabs(in));
@@ -148,36 +157,40 @@ int main(int argc, char** argv)
         }
         p.recorded.resize(static_cast<size_t>(seconds + 1) * 48000);
         p.played.resize(p.recorded.size());
+        p.marks.reserve(p.recorded.size() / 16);
     }
     if (apart) {
         // Two streams, no bridge: what each side says of its times, checked.
         Probe q;
         q.recorded.resize(p.recorded.size());
         q.played.resize(p.recorded.size());
+        q.marks.reserve(p.marks.capacity());
         DeviceStreamConfig rec;
         rec.input = in;
         c.input.reset();
-        auto r = sys->open(rec, &Probe::block, &q);
-        r->waitOpen(5.0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        // (The output first and last: a loopback card stops with it.)
         auto o = sys->open(c, &Probe::block, &p);
         o->waitOpen(5.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        auto r = sys->open(rec, &Probe::block, &q);
+        r->waitOpen(5.0);
         std::this_thread::sleep_for(std::chrono::seconds(seconds));
-        o.reset();
         r.reset();
+        o.reset();
         for (size_t at = kEvery; at + kBurst < p.used; at += kEvery) {
             double best = 0.0;
             size_t found = 0;
-            const double due = 1e-9 * static_cast<double>(p.firstCall - q.firstCall) * 48000.0 + static_cast<double>(at);
+            const Probe::Mark sent = p.when(at);
+            const double due = 1e-9 * static_cast<double>(sent.call - q.when(0).call) * 48000.0;
+            if (due < 0.0) continue;
             for (size_t d = static_cast<size_t>(std::max(0.0, due - 4800)); d < due + 14400 && d + kBurst < q.used; ++d) {
                 double sum = 0.0;
                 for (int i = 0; i < kBurst; ++i) sum += q.recorded[d + i] * p.noise[i];
                 if (std::fabs(sum) > best) { best = std::fabs(sum); found = d; }
             }
-            const double ms = 1e3 * (static_cast<double>(found) - static_cast<double>(at)) / 48000.0;
+            const Probe::Mark got = q.when(found);
             std::printf("burst: callback to callback %.2f ms; heard to captured, by their own times, %.2f ms\n",
-                        ms + 1e-6 * static_cast<double>(q.firstCall - p.firstCall),
-                        ms + 1e-6 * static_cast<double>(q.firstIn - p.firstOut));
+                        1e-6 * static_cast<double>(got.call - sent.call), 1e-6 * static_cast<double>(got.in - sent.out));
         }
         return 0;
     }

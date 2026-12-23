@@ -58,6 +58,8 @@ void AudioSystem::Impl::quit()
     }
     work.notify_all();
     if (thread.joinable()) thread.join();
+    // (It may have word of a change on its way to us still.)
+    driver->onChanged({});
 }
 
 void AudioSystem::Impl::wake(bool devices)
@@ -184,6 +186,10 @@ std::shared_ptr<AudioSystem> AudioSystem::create(AudioApi api, std::string* erro
 #ifdef __APPLE__
     if (api == AudioApi::Auto || api == AudioApi::CoreAudio)
         if (auto d = detail::createCoreAudioDriver(&why)) return detail::makeAudioSystem(std::move(d));
+#endif
+#if BROAUDIO_HAS_PIPEWIRE
+    if (api == AudioApi::Auto || api == AudioApi::PipeWire)
+        if (auto d = detail::createPipeWireDriver(&why)) return detail::makeAudioSystem(std::move(d));
 #endif
     if (api != AudioApi::Auto && api != AudioApi::Null) {
         if (error) *error = std::string(audioApiName(api)) + ": " + why;

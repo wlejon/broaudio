@@ -301,7 +301,7 @@ elseif(APPLE)
     set(BROAUDIO_HAS_COREAUDIO ON)
     set(BROAUDIO_COREAUDIO_DRIVER src/device/driver_coreaudio.mm src/device/coreaudio_endpoint.mm
         src/device/coreaudio_tap.mm src/device/coreaudio_voice.mm)
-    target_sources(broaudio PRIVATE src/device/backend_coreaudio.cpp ${BROAUDIO_COREAUDIO_DRIVER})
+    target_sources(broaudio PRIVATE ${BROAUDIO_COREAUDIO_DRIVER})
     set_source_files_properties(${BROAUDIO_COREAUDIO_DRIVER} PROPERTIES COMPILE_OPTIONS "-std=gnu++20")
     # (AVFoundation: whether we may use the microphone.)
     target_link_libraries(broaudio PUBLIC "-framework AudioToolbox" "-framework CoreAudio"

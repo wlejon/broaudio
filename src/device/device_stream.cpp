@@ -334,7 +334,9 @@ bool DeviceStream::Impl::openInput(const StreamInput& want, const std::string& d
         b.channels = want.channels;
         b.inputRate = f.sampleRate;
         b.outputRate = config.sampleRate;
-        b.sharedClock = !f.clock.empty() && f.clock == outClock_;
+        // (Of one crystal but not one period, their blocks still shift past each other.)
+        const double outPeriod = output_ ? output_->format().periodSeconds : 0.0;
+        b.sharedClock = !f.clock.empty() && f.clock == outClock_ && std::fabs(f.periodSeconds - outPeriod) < 1e-6;
         side->bridge = std::make_unique<ClockBridge>(b);
         side->captured.assign(static_cast<size_t>(kLargestPush) * want.channels, 0.0f);
     } else {

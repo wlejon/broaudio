@@ -1,11 +1,12 @@
-// MP4/M4A AAC decoding through the platform decoder (Media Foundation on
-// Windows, AudioToolbox on macOS): loadAudioFile, loadAudioFileFromMemory and
+// MP4/M4A AAC decoding: loadAudioFile, loadAudioFileFromMemory and
 // AudioFileStream over tests/fixtures/tone_stereo.m4a — ffmpeg's AAC-LC,
 // 0.5 s, 44.1 kHz stereo, L = 440 Hz, R = 880 Hz at 0.5, with an edit list
-// that trims the encoder's 1024 priming frames. Where the build has no AAC
-// decoder (Linux), every entry point must fail with the error that says so.
+// that trims the encoder's 1024 priming frames; over tone_he.m4a and
+// tone_he_v2.m4a, whose top octave and second channel are made from a few
+// numbers a frame; and AacDecoder itself, with what it refuses.
 
 #include "test_harness.h"
+#include "broaudio/codec/aac_decoder.h"
 #include "broaudio/io/audio_file.h"
 #include "broaudio/io/audio_stream.h"
 
@@ -54,8 +55,6 @@ static double zeroCrossHz(const std::vector<float>& v, int ch, int offset, size_
     return c / (2.0 * double(to - from) / rate);
 }
 
-#if defined(BROAUDIO_HAS_AAC) && BROAUDIO_HAS_AAC
-
 static bool checkTone(const AudioFileData& d)
 {
     if (!d.valid()) { std::printf("  decode failed: %s\n", d.error.c_str()); return false; }
@@ -70,7 +69,7 @@ static bool checkTone(const AudioFileData& d)
     const double head = rms(d.samples, 2, 0, 0, 256);
     size_t onset = 0;
     while (onset < size_t(d.numFrames) && std::fabs(d.samples[onset * 2]) < 0.05) ++onset;
-    // And it runs to the last frame (a decoder with latency was drained).
+    // And it runs to the last frame.
     // The encoder tapers the end: ffmpeg's own decoder reads 0.188 there too
     // (and 0.349 for the first 256), so both ends match it.
     const double tail = rms(d.samples, 2, 0, 22050 - 256, 22050);
@@ -143,19 +142,75 @@ TEST(not_aac)
     g_testsPassed++;
 }
 
-#else
-
-TEST(no_platform_decoder)
+// How strong the sine of `hz` is in one channel.
+static double toneAt(const AudioFileData& d, int channel, double hz)
 {
-    AudioFileData d = loadAudioFile(kPath.c_str());
-    ASSERT_FALSE(d.valid());
-    ASSERT_TRUE(d.error.find("platform AAC decoder") != std::string::npos);
-    AudioFileStream s;
-    ASSERT_FALSE(s.open(kPath.c_str()));
-    ASSERT_TRUE(s.error().find("platform AAC decoder") != std::string::npos);
+    double re = 0, im = 0;
+    const int from = 4800, n = 14400;
+    for (int i = 0; i < n; ++i) {
+        const double a = 2 * 3.14159265358979 * hz * i / d.sampleRate, w = 1 - std::cos(2 * 3.14159265358979 * i / n);
+        const double x = w * d.samples[static_cast<size_t>(from + i) * static_cast<size_t>(d.channels) + static_cast<size_t>(channel)];
+        re += x * std::cos(a);
+        im += x * std::sin(a);
+    }
+    return 2 * std::hypot(re, im) / n;
+}
+
+// Left 440 Hz at 0.4, right 880 Hz at 0.4, and something at 0.1 past what the
+// core carries: the replicated octave. Encoded from 0.6 s at 48 kHz.
+TEST(high_efficiency)
+{
+    for (const char* name : {"/tone_he.m4a", "/tone_he_v2.m4a"}) {
+        const AudioFileData d = loadAudioFile((std::string(BROAUDIO_TEST_FIXTURES) + name).c_str());
+        ASSERT_TRUE(d.valid());
+        ASSERT_EQ(d.channels, 2);
+        ASSERT_EQ(d.sampleRate, 48000);
+        ASSERT_EQ(d.numFrames, 28800);
+        const double own[2] = {toneAt(d, 0, 440), toneAt(d, 1, 880)}, others[2] = {toneAt(d, 0, 880), toneAt(d, 1, 440)};
+        double top = 0;
+        for (int hz = 9500; hz < 14500; hz += 2) top = std::fmax(top, toneAt(d, 0, hz));
+        std::printf("  %s: own %.3f %.3f, the other's %.3f %.3f, top %.3f\n", name, own[0], own[1], others[0], others[1], top);
+        for (int c = 0; c < 2; ++c) {
+            ASSERT_TRUE(std::fabs(own[c] - 0.4) < 0.06);
+            ASSERT_TRUE(others[c] < 0.05);
+        }
+        ASSERT_TRUE(top > 0.003 && top < 0.2);
+
+        // From the middle it is what it was from the start, but for where the
+        // replicated noise and sines were in their turn.
+        AudioFileStream s;
+        ASSERT_TRUE(s.open((std::string(BROAUDIO_TEST_FIXTURES) + name).c_str()));
+        ASSERT_TRUE(s.seekToFrame(15000));
+        AudioFileData tail = d;
+        tail.samples.resize(12000 * 2);
+        ASSERT_EQ(s.readFrames(tail.samples.data(), 12000), 12000);
+        double apart = 0;
+        for (size_t i = 0; i < tail.samples.size(); ++i) apart = std::fmax(apart, std::fabs(tail.samples[i] - d.samples[30000 + i]));
+        std::printf("  after a seek: %.4f apart at most\n", apart);
+        ASSERT_TRUE(apart < 0.05);
+    }
     g_testsPassed++;
 }
 
-#endif
+TEST(what_is_refused)
+{
+    const auto why = [](std::vector<uint8_t> config) {
+        std::string error;
+        return AacDecoder::create(config.data(), config.size(), &error) ? std::string("made") : error;
+    };
+    ASSERT_EQ(why({0x12, 0x10}), std::string("made"));                             // LC, 44.1 kHz, stereo
+    ASSERT_TRUE(why({0x0a, 0x10}).find("Main") != std::string::npos);
+    ASSERT_TRUE(why({0x12, 0x14}).find("960") != std::string::npos);
+    ASSERT_TRUE(why({}).find("no AAC configuration") != std::string::npos);
+
+    // A damaged packet gives no sound, says so, and is forgotten.
+    const uint8_t config[2] = {0x12, 0x10}, damaged[4] = {0x21, 0xff, 0xff, 0xff};   // a pair that breaks off
+    const auto dec = AacDecoder::create(config, 2);
+    std::vector<float> out;
+    ASSERT_FALSE(dec->decode(damaged, 4, out));
+    ASSERT_FALSE(dec->decode(damaged, 0, out));
+    ASSERT_TRUE(out.empty());
+    g_testsPassed++;
+}
 
 int main() { return runAllTests(); }

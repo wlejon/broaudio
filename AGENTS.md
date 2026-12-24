@@ -62,7 +62,7 @@ $env:BROAUDIO_BACKEND="null"; ctest --test-dir build -C Release --output-on-fail
 | `src/synth/` | Oscillators, wavetable, voice allocator, declarative `SynthGraph` + interpreter + Brass JIT |
 | `src/ear/` | Offline audio analysis (`measure`, `transcribe`, `compare`, `check`, `cues`, `hearing`, `spatial`, `quality`, `decompose`), spectrograms, and `ear::fit` (IPOP CMA-ES) |
 | `src/reference/` | Physical sphere/box impact synthesis, banks, recording chains, and `readImpact` network |
-| `src/io/`, `src/codec/` | File/stream decode, tag readers (incl. Matroska/WebM), `broaudio_codecs` TUs, platform AAC |
+| `src/io/`, `src/codec/` | File/stream decode, tag readers (incl. Matroska/WebM), `broaudio_codecs` TUs, AAC decoder |
 | `src/api/` | Bronze JS binding (`broaudio_api`) |
 | `tools/` | `broaudio_reference_bank` CLI (`reference_bank.cpp`) |
 | `data/` | `impact_reader.bin` default weights for `bro.ear.readImpact` |

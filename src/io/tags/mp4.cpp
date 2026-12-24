@@ -6,6 +6,8 @@
 #include "tags_internal.h"
 
 #include <algorithm>
+#include <cinttypes>
+#include <cstdio>
 #include <cstring>
 
 namespace broaudio::tags {
@@ -218,14 +220,37 @@ void parseIlst(const Box& ilst, AudioTags& t)
     });
 }
 
+// What iTunes and Apple's encoders say, in place of an edit list, of the frames
+// put before and after the sound (iTunSMPB), counted at the core's rate.
+struct Padding {
+    uint64_t before = 0, after = 0, sound = 0;
+};
+
+void parsePadding(const Box& ilst, Padding& p)
+{
+    eachBox(ilst.body, ilst.size, [&](const Box& item) {
+        if (item.type != fourcc("----")) return;
+        bool ours = false;
+        eachBox(item.body, item.size, [&](const Box& part) {
+            if (part.type == fourcc("name")) ours = part.size == 12 && std::memcmp(part.body + 4, "iTunSMPB", 8) == 0;
+            if (part.type != fourcc("data") || !ours || part.size < 8) return;
+            const std::string text(reinterpret_cast<const char*>(part.body) + 8, part.size - 8);
+            Padding q;
+            if (std::sscanf(text.c_str(), " %*8x %8" SCNx64 " %8" SCNx64 " %16" SCNx64, &q.before, &q.after, &q.sound) == 3) p = q;
+        });
+    });
+}
+
 // meta is a FullBox in ISO files but a plain box in QuickTime ones.
-void parseMeta(const Box& meta, AudioTags& t)
+void parseMeta(const Box& meta, AudioTags* t, Padding& padding)
 {
     size_t skip = 4;
     if (meta.size >= 8 && isAscii(meta.body, meta.size, 4, "hdlr")) skip = 0;
     if (meta.size < skip) return;
     eachBox(meta.body + skip, meta.size - skip, [&](const Box& b) {
-        if (b.type == fourcc("ilst")) parseIlst(b, t);
+        if (b.type != fourcc("ilst")) return;
+        parsePadding(b, padding);
+        if (t) parseIlst(b, *t);
     });
 }
 
@@ -234,6 +259,7 @@ void parseMoov(const uint8_t* b, size_t n, Mp4AudioInfo& info, AudioTags* tags)
     uint32_t movieTs = 0;
     uint64_t movieDur = 0;
     bool haveTrack = false;
+    Padding padding;
     eachBox(b, n, [&](const Box& box) {
         if (box.type == fourcc("mvhd") && box.size >= 20) {
             if (box.body[0] == 1 && box.size >= 32) {
@@ -251,14 +277,19 @@ void parseMoov(const uint8_t* b, size_t n, Mp4AudioInfo& info, AudioTags* tags)
                 info.found = true;
                 haveTrack = true;
             }
-        } else if (tags && box.type == fourcc("udta")) {
+        } else if (box.type == fourcc("udta")) {
             eachBox(box.body, box.size, [&](const Box& u) {
-                if (u.type == fourcc("meta")) parseMeta(u, *tags);
+                if (u.type == fourcc("meta")) parseMeta(u, tags, padding);
             });
-        } else if (tags && box.type == fourcc("meta")) {
-            parseMeta(box, *tags);
+        } else if (box.type == fourcc("meta")) {
+            parseMeta(box, tags, padding);
         }
     });
+    const uint64_t all = padding.before + padding.after + padding.sound;
+    if (info.editMediaTime < 0 && padding.sound && all < uint64_t{1} << 31 && info.mediaDuration < uint64_t{1} << 31) {
+        info.editMediaTime = static_cast<int64_t>(padding.before * info.mediaDuration / all);
+        info.length = padding.sound * info.mediaDuration / all;
+    }
     info.movieTimescale = movieTs;
     info.movieDuration = movieDur;
 }
@@ -336,6 +367,8 @@ bool readMp4(ByteSource& src, AudioTags& t)
 
     if (info.editDuration && info.movieTimescale)
         t.duration = double(info.editDuration) / info.movieTimescale;
+    else if (info.length && info.mediaTimescale)
+        t.duration = double(info.length) / info.mediaTimescale;
     else if (info.mediaDuration && info.mediaTimescale)
         t.duration = double(info.mediaDuration - std::min<uint64_t>(info.mediaDuration, info.editMediaTime > 0 ? uint64_t(info.editMediaTime) : 0)) / info.mediaTimescale;
     else if (info.movieDuration && info.movieTimescale)

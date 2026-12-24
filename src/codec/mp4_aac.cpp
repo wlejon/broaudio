@@ -1,6 +1,6 @@
 #include "mp4_aac.h"
 
-#include "aac_decoder.h"
+#include "broaudio/codec/aac_decoder.h"
 #include "../io/byte_source.h"
 #include "../io/tags/tags_internal.h"
 
@@ -47,12 +47,12 @@ struct Mp4AacDecoder::Impl {
     uint32_t timescale = 0;
     int rate = 0;
     int channels = 0;
+    bool replicated = false;   // with band replication
     double scale = 1.0;        // output frames per media tick
     uint64_t skip = 0;         // priming frames dropped at the start
     uint64_t total = 0;
 
     size_t next = 0;           // the next packet to decode
-    bool drained = false;      // the decoder was drained after the last packet
     std::vector<float> pcm;    // the last packet's output
     size_t pcmAt = 0;          // frames of it already given out (or dropped)
     uint64_t discard = 0;      // frames still to drop before the position
@@ -114,7 +114,7 @@ struct Mp4AacDecoder::Impl {
         MP4D_close(&mp4);
         if (packets.empty() || !timescale) return fail("corrupt MP4 file (empty audio track)");
 
-        dec = makePlatformAacDecoder(asc.data(), asc.size(), error);
+        dec = AacDecoder::create(asc.data(), asc.size(), error);
         if (!dec) return false;
 
         // The output format is certain once a packet has produced audio
@@ -125,20 +125,20 @@ struct Mp4AacDecoder::Impl {
             dec->decode(buf.data(), buf.size(), probe);
         }
         rate = dec->sampleRate();
+        replicated = probe.size() > 1024 * static_cast<size_t>(dec->channels());
         channels = dec->channels();
         if (rate <= 0 || channels <= 0 || probe.empty()) return fail("the AAC decoder produced no audio");
 
         scale = double(rate) / timescale;
         // Output frame i of a decode from packet s is media frame
-        // time(s) + i - latency; the edit list's media_time is the priming.
-        const uint64_t priming = info.editMediaTime > 0 ? toFrames(static_cast<uint64_t>(info.editMediaTime)) : 0;
-        skip = priming + static_cast<uint64_t>(std::max(0, dec->latency()));
+        // time(s) + i; the edit list's media_time is the priming.
+        skip = info.editMediaTime > 0 ? toFrames(static_cast<uint64_t>(info.editMediaTime)) : 0;
         const uint64_t all = toFrames(endTime);
-        const uint64_t avail = all > priming ? all - priming : 0;
+        const uint64_t avail = all > skip ? all - skip : 0;
         if (info.editDuration && info.movieTimescale)
             total = static_cast<uint64_t>(std::llround(double(info.editDuration) * rate / info.movieTimescale));
         else
-            total = avail;
+            total = info.length ? toFrames(info.length) : avail;
         total = std::min(total, avail);
         if (!total) return fail("this MP4's audio track is empty");
         seek(0);
@@ -159,10 +159,12 @@ struct Mp4AacDecoder::Impl {
         auto it = std::upper_bound(packets.begin(), packets.end(), ticks,
                                    [](uint64_t v, const Packet& p) { return v < p.time; });
         size_t p = it == packets.begin() ? 0 : static_cast<size_t>(it - packets.begin()) - 1;
-        const size_t start = p >= 2 ? p - 2 : 0;
+        // Two packets for the overlap; with band replication as many as it may
+        // take to meet numbers that do not count from others.
+        const size_t before = replicated ? 24 : 2;
+        const size_t start = p >= before ? p - before : 0;
         dec->reset();
         next = start;
-        drained = false;
         pcm.clear();
         pcmAt = 0;
         const uint64_t startFrame = toFrames(packets[start].time);
@@ -175,21 +177,14 @@ struct Mp4AacDecoder::Impl {
     {
         pcm.clear();
         pcmAt = 0;
-        if (next >= packets.size()) {
-            // Past the last packet: what a decoder with latency still holds.
-            if (drained) return false;
-            drained = true;
-            dec->drain(pcm);
-            if (pcm.empty()) return false;
-        } else {
-            const size_t i = next++;
-            if (!loadPacket(i) || !dec->decode(buf.data(), buf.size(), pcm) || pcm.empty()) {
-                const uint64_t end = i + 1 < packets.size() ? packets[i + 1].time : endTime;
-                const uint64_t f0 = toFrames(packets[i].time);
-                const uint64_t f1 = toFrames(end);
-                const uint64_t frames = f1 > f0 ? std::min<uint64_t>(f1 - f0, kMaxSilenceFallbackFrames) : 0;
-                pcm.assign(static_cast<size_t>(frames) * channels, 0.0f);
-            }
+        if (next >= packets.size()) return false;
+        const size_t i = next++;
+        if (!loadPacket(i) || !dec->decode(buf.data(), buf.size(), pcm)) {
+            const uint64_t end = i + 1 < packets.size() ? packets[i + 1].time : endTime;
+            const uint64_t f0 = toFrames(packets[i].time);
+            const uint64_t f1 = toFrames(end);
+            const uint64_t frames = f1 > f0 ? std::min<uint64_t>(f1 - f0, kMaxSilenceFallbackFrames) : 0;
+            pcm.assign(static_cast<size_t>(frames) * channels, 0.0f);
         }
         const size_t frames = pcm.size() / static_cast<size_t>(channels);
         const size_t drop = static_cast<size_t>(std::min<uint64_t>(discard, frames));

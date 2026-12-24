@@ -392,7 +392,7 @@ static AudioFileData loadOpusMemory(const uint8_t* data, size_t size)
 #endif // BROAUDIO_HAS_OPUS
 
 // ---------------------------------------------------------------------------
-// MP4 / M4A (AAC through the platform decoder)
+// MP4 / M4A (AAC)
 // ---------------------------------------------------------------------------
 
 static AudioFileData decodeMp4(Mp4AacDecoder& dec, bool opened, const std::string& err)

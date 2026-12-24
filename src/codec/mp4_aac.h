@@ -1,17 +1,18 @@
 #pragma once
 
 // MP4 / M4A audio: minimp4 (CC0) for the sample tables, the tag reader's box
-// walker (src/io/tags/mp4.cpp) for the edit list, and the platform's AAC
-// decoder (aac_decoder.h) for the audio.
+// walker (src/io/tags/mp4.cpp) for the edit list, and AacDecoder
+// (broaudio/codec/aac_decoder.h) for the audio.
 //
-//  - The first sound track is decoded; it must be AAC (AAC-LC, and HE-AAC
-//    where the platform decoder handles it). ALAC and the rest fail with a
-//    clear error, as does every MP4 on a platform with no AAC decoder.
+//  - The first sound track is decoded; it must be AAC (LC, HE or
+//    HE v2). ALAC and the rest fail with a clear error.
 //  - The edit list's media_time (the encoder's priming, 1024 or 2112
-//    frames) is dropped and its segment duration is the length, so the
+//    frames) is dropped and its segment duration is the length, or
+//    what an iTunSMPB remark says of them where there is no edit, so the
 //    output is the audio the encoder was given, frame for frame.
 //  - Seeking finds the packet holding the target from the sample table,
-//    decodes from two packets before it (the MDCT overlap converges) and
+//    decodes from two packets before it (the MDCT overlap converges; 24 with
+//    band replication, whose numbers count from earlier ones) and
 //    drops the frames before the target: sample-exact.
 //
 // Reads go through a random-access byte source (a file or a memory span):

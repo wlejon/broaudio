@@ -165,7 +165,15 @@ add_library(broaudio STATIC
     src/io/tags/ogg.cpp
     src/io/tags/vorbis.cpp
     src/io/tags/wav.cpp
+    src/codec/aac_bits.cpp
+    src/codec/aac_channel.cpp
     src/codec/aac_decoder.cpp
+    src/codec/aac_filterbank.cpp
+    src/codec/aac_noise.cpp
+    src/codec/aac_ps.cpp
+    src/codec/aac_qmf.cpp
+    src/codec/aac_sbr.cpp
+    src/codec/aac_tables.cpp
     src/codec/mp4_aac.cpp
     src/engine.cpp
     src/engine_generate.cpp
@@ -229,24 +237,6 @@ add_library(broaudio STATIC
     src/reference/ref_chain.cpp
     src/reference/ref_reader.cpp
 )
-
-# AAC (MP4/M4A audio) through the platform's decoder: Media Foundation on
-# Windows, AudioToolbox on macOS. broaudio carries no AAC decoder of its own,
-# so elsewhere M4A fails with "M4A/AAC needs a platform AAC decoder".
-if(WIN32)
-    target_sources(broaudio PRIVATE src/codec/aac_mediafoundation.cpp)
-    target_link_libraries(broaudio PUBLIC mfplat mfuuid)
-    target_compile_definitions(broaudio PUBLIC BROAUDIO_HAS_AAC=1)
-    message(STATUS "broaudio: M4A/AAC via Media Foundation")
-elseif(APPLE)
-    target_sources(broaudio PRIVATE src/codec/aac_audiotoolbox.cpp)
-    target_link_libraries(broaudio PUBLIC "-framework AudioToolbox" "-framework CoreFoundation")
-    target_compile_definitions(broaudio PUBLIC BROAUDIO_HAS_AAC=1)
-    message(STATUS "broaudio: M4A/AAC via AudioToolbox")
-else()
-    target_compile_definitions(broaudio PUBLIC BROAUDIO_HAS_AAC=0)
-    message(STATUS "broaudio: no platform AAC decoder; M4A/AAC disabled")
-endif()
 
 target_sources(broaudio PRIVATE src/midi/midi_input.cpp)
 if(BROAUDIO_MIDI)

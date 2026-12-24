@@ -67,12 +67,7 @@ struct AudioFileStream::Impl {
 #else
 #define STREAMABLE_OPUS ""
 #endif
-#if defined(BROAUDIO_HAS_AAC) && BROAUDIO_HAS_AAC
-#define STREAMABLE_AAC ", M4A (AAC)"
-#else
-#define STREAMABLE_AAC ""
-#endif
-#define STREAMABLE "WAV, FLAC, MP3, Ogg Vorbis" STREAMABLE_OPUS STREAMABLE_AAC
+#define STREAMABLE "WAV, FLAC, MP3, Ogg Vorbis" STREAMABLE_OPUS ", M4A (AAC)"
 
 namespace {
 enum class Sniffed { Unknown, Wav, Flac, Mp3, OggVorbis, OggOpus, OggOther, Mp4 };

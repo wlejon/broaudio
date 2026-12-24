@@ -113,6 +113,7 @@ struct Mp4AudioInfo {
     uint64_t movieDuration = 0;
     int64_t editMediaTime = -1;     // the first non-empty edit's media_time (media timescale)
     uint64_t editDuration = 0;      // its segment_duration (movie timescale)
+    uint64_t length = 0;            // of the sound past editMediaTime, where a remark and no edit tells (media timescale)
     uint32_t avgBitrate = 0;        // esds
     uint64_t mdatBytes = 0;
     std::vector<uint8_t> asc;       // AudioSpecificConfig

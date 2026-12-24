@@ -291,6 +291,8 @@ static void test_master_setters() {
         ctx.stopPlayback(pb);
 
         expectTypeError(() => ctx.createMediaStreamSource({}), "createMediaStreamSource({})");
+        // Elements are the host's (setMediaElementOutput), and there is none here.
+        expectTypeError(() => ctx.createMediaElementSource({}), "createMediaElementSource({})");
         if (ctx.createMediaStreamSource() !== undefined) throw new Error("createMediaStreamSource() should be undefined");
         expectTypeError(() => ctx.createSequence({}), "createSequence({})");
         if (ctx.createSequence() !== undefined) throw new Error("createSequence() should be undefined");

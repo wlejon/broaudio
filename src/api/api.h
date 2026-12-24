@@ -1,6 +1,7 @@
 #pragma once
 
 #include "broaudio/engine.h"
+#include "broaudio/media_element_output.h"
 #include "broaudio/synth/synth_graph.h"
 
 #include <functional>
@@ -67,6 +68,11 @@ void tickAsyncJobs();
 /// parent directory (which exists) so the file lands beside it. Process-wide:
 /// every realm shares the host's filesystem.
 void setPathResolver(std::function<std::string(const std::string&)> resolver);
+
+/// What createMediaElementSource asks the host for: the output of an <audio>
+/// or <video> element's JS value, null for anything else. The element holds
+/// it; the node goes when the element does. Unset, there are no such elements.
+void setMediaElementOutput(std::function<std::shared_ptr<MediaElementOutput>(bronze::Value element)> of);
 
 // ---- Access -----------------------------------------------------------------
 //

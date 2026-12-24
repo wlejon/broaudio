@@ -44,6 +44,7 @@ void shutdownAudio() {
     shutdownActiveLoopback();
     shutdownAsyncJobs();
     shutdownLiveParams();
+    shutdownMediaElementSources();
     if (s_defaultEngine) {
         s_defaultEngine->shutdown();
         s_defaultEngine.reset();

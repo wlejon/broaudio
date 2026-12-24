@@ -174,6 +174,7 @@ void holdPlayingSource(const std::shared_ptr<LiveSource>& src, Value node) {
 }
 
 void refreshLiveParams(double t) {
+    refreshMediaElementSources(t);
     auto& r = registry();
     if (r.sources.empty() && r.filters.empty() && r.automated.empty()) return;
     auto* e = existingAudioEngine();

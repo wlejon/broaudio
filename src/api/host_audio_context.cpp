@@ -422,6 +422,10 @@ void decorateAudioContextProto(ObjectBuilder& b) {
         return makeMediaStreamAudioSourceNodeValue();
     });
 
+    b.def("createMediaElementSource", 1, [](Value, std::span<const Value> a) -> Value {
+        return makeMediaElementSourceNodeValue(a.empty() ? ev::undefined() : a[0]);
+    });
+
     b.def("createVoiceAllocator", 1, [](Value, std::span<const Value> a) {
         return makeVoiceAllocatorValue(a.empty() ? 16 : i32At(a, 0));
     });
@@ -949,6 +953,7 @@ void installAudioGlobals() {
 
     // 16. Synth & Sequencer Globals
     installAudioSynthGlobals();
+    installAudioMediaElementGlobals();
     installAudioSequencerGlobals();
     installAudioVerifiedDspGlobals();
 

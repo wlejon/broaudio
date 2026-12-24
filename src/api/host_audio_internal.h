@@ -71,6 +71,7 @@ enum class AudioNodeType : uint8_t {
     ChannelSplitter,
     ChannelMerger,
     MediaStreamSource,
+    MediaElementSource,
     ConstantSource,
     IIRFilter,
     Generic,
@@ -559,6 +560,7 @@ extern HostClass g_midiInputClass;
 extern HostClass g_sequenceClass;
 extern HostClass g_mediaStreamClass;
 extern HostClass g_mediaStreamAudioSourceNodeClass;
+extern HostClass g_mediaElementAudioSourceNodeClass;
 
 // ---------------------------------------------------------------------------
 // Destructors
@@ -777,6 +779,14 @@ Value makeMidiInputValue();
 Value makeSequenceValue(Value allocatorObj);
 Value makeMediaStreamValue();
 Value makeMediaStreamAudioSourceNodeValue();
+
+// MediaElementAudioSourceNode (host_audio_media_element.cpp). The walk follows
+// the edges and is for when one changed; the refresh evaluates the params.
+void installAudioMediaElementGlobals();
+Value makeMediaElementSourceNodeValue(Value element);
+void walkMediaElementSources();
+void refreshMediaElementSources(double t);
+void shutdownMediaElementSources();
 void registerAudioContextVoice(ObjectBuilder& b);
 void registerAudioContextClips(ObjectBuilder& b);
 // The rest of the AudioContext surface, one file each: short ADSR names,

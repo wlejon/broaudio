@@ -7,6 +7,7 @@ set(BROAUDIO_API_SOURCES
     host_audio_analyser.cpp
     host_audio_param.cpp
     host_audio_live.cpp
+    host_audio_media_element.cpp
     host_audio_spatial.cpp
     host_audio_buffer.cpp
     host_audio_dsp.cpp

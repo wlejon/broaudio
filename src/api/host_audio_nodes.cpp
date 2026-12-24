@@ -378,6 +378,7 @@ void decorateAudioNodeProto(ObjectBuilder& b) {
                 driveMasterEffect(*eng, node, now);
                 if (HostAudioNode* destNode = hostAudioNodeOf(target.get())) driveMasterEffect(*eng, destNode, now);
             }
+            walkMediaElementSources();
         }
         return toParam ? ev::undefined() : target.get();
     });
@@ -436,6 +437,7 @@ void decorateAudioNodeProto(ObjectBuilder& b) {
                 auto* eng = getAudioEngine();
                 if (eng) eng->setBusReverbEnabled(Engine::MASTER_BUS_ID, false);
             }
+            walkMediaElementSources();
         }
         return ev::undefined();
     });
@@ -446,7 +448,7 @@ void decorateAudioNodeProto(ObjectBuilder& b) {
         HostAudioNode* node = hostAudioNodeOf(self_);
         if (!node) return ev::fromDouble(1.0);
         if (node->nodeType == AudioNodeType::Oscillator ||
-            node->nodeType == AudioNodeType::BufferSource) {
+            node->nodeType == AudioNodeType::BufferSource || node->nodeType == AudioNodeType::MediaElementSource) {
             return ev::fromDouble(0.0);
         }
         if (node->nodeType == AudioNodeType::ChannelMerger) {

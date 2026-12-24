@@ -163,6 +163,7 @@ void chainHrtf(const HrtfParams& hp, HrtfState& st, float* L, float* R, int n)
         std::memset(st.itdLineR, 0, sizeof(st.itdLineR));
         st.pZ1L = st.pZ2L = st.pZ1R = st.pZ2R = 0.0f;
         st.cZ1L = st.cZ2L = st.cZ1R = st.cZ2R = 0.0f;
+        st.sX1L = st.sY1L = st.sX1R = st.sY1R = 0.0f;
         st.itdWrite = 0;
         st.primed = true;
     }
@@ -173,6 +174,7 @@ void chainHrtf(const HrtfParams& hp, HrtfState& st, float* L, float* R, int n)
     int w = st.itdWrite;
     float pZ1L = st.pZ1L, pZ2L = st.pZ2L, pZ1R = st.pZ1R, pZ2R = st.pZ2R;
     float cZ1L = st.cZ1L, cZ2L = st.cZ2L, cZ1R = st.cZ1R, cZ2R = st.cZ2R;
+    float sX1L = st.sX1L, sY1L = st.sY1L, sX1R = st.sX1R, sY1R = st.sY1R;
     constexpr float kSlew = 0.01f;
     constexpr int kMask = HrtfState::kItdMask;
 
@@ -196,6 +198,14 @@ void chainHrtf(const HrtfParams& hp, HrtfState& st, float* L, float* R, int n)
         const float fR = rpR - flR;
         float xR = st.itdLineR[i0R & kMask];
         xR += fR * (st.itdLineR[(i0R + 1) & kMask] - xR);
+
+        // The head's shadow
+        const float sL = hp.sB0L * xL + hp.sB1L * sX1L - hp.sA1 * sY1L;
+        sX1L = xL;
+        xL = sY1L = sL;
+        const float sR = hp.sB0R * xR + hp.sB1R * sX1R - hp.sA1 * sY1R;
+        sX1R = xR;
+        xR = sY1R = sR;
 
         // Pinna elevation notch (DF-II transposed)
         const float yPL = hp.pB0 * xL + pZ1L;
@@ -223,6 +233,7 @@ void chainHrtf(const HrtfParams& hp, HrtfState& st, float* L, float* R, int n)
     st.itdCurL = dL;
     st.itdCurR = dR;
     st.itdWrite = w;
+    st.sX1L = sX1L; st.sY1L = sY1L; st.sX1R = sX1R; st.sY1R = sY1R;
     st.pZ1L = pZ1L; st.pZ2L = pZ2L; st.pZ1R = pZ1R; st.pZ2R = pZ2R;
     st.cZ1L = cZ1L; st.cZ2L = cZ2L; st.cZ1R = cZ1R; st.cZ2R = cZ2R;
 }

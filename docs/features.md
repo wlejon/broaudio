@@ -130,7 +130,11 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
 - **Per-source positioning**: on voices and on clip playback instances.
 - **Distance models**: linear, inverse, exponential, with configurable ref/max distance and rolloff.
 - **Angle-based stereo panning**: projects source direction onto the listener's right vector.
-- **Head-shadow and occlusion**: optional HRTF-style ILD plus a per-ear one-pole lowpass for
+- **A head (`computeHrtfParams`)**: a spherical head's interaural delays and its shadow, which
+  low sounds go round, the pinna's notch that moves with elevation, and the difference between front
+  and back. The engine's `HRTF` panning model, and `PannerNode.panningModel = 'HRTF'` in an
+  OfflineAudioContext.
+- **Head-shadow and occlusion**: optional ILD plus a per-ear one-pole lowpass for
   front/back and elevation cues, plus per-voice and per-playback occlusion
   (`setVoiceSpatialOcclusion`, `setPlaybackSpatialOcclusion`).
 - **ISO 9613-1 air absorption (`spatial/air_absorption.h`)**: distance-dependent atmospheric

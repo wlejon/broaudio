@@ -178,14 +178,15 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
             const SpatialResult sr = computeSpatial(listener_, pb.spatial);
             P.distanceGain = sr.gain;
             P.pan = 0.0f;   // centre — the head stage does L/R
-            P.head = computeHeadParams(sr, headModel_, sampleRate_,
-                                       pb.spatial.occlusion.load(std::memory_order_relaxed));
+            const float occlusion = pb.spatial.occlusion.load(std::memory_order_relaxed);
             P.stages |= kStageHead;
             const int8_t hrtfOv = pb.hrtfOverride.load(std::memory_order_relaxed);
             const bool useHrtf = hrtfOv >= 0 ? (hrtfOv > 0) : engineHrtf;
             if (useHrtf) {
-                P.hrtf = computeHrtfParams(sr, sampleRate_);
+                applyOcclusion(P.head, occlusion, sampleRate_);
+                P.hrtf = computeHrtfParams(sr, sampleRate_, headModel_.enabled.load(std::memory_order_relaxed));
             } else {
+                P.head = computeHeadParams(sr, headModel_, sampleRate_, occlusion);
                 pb.chain.hrtf.primed = false;
             }
 

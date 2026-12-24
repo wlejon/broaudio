@@ -32,7 +32,7 @@ struct RenderedStereo {
 };
 
 RenderedStereo renderSpatialNoise(double azimuthDeg, bool hrtf, float occlusion = 0.0f,
-                                  int frames = 16384, bool headModel = true) {
+                                  int frames = 16384, bool headModel = true, float lowpassHz = 0.0f) {
     Engine engine;
     engine.initHeadless();
     const int sr = engine.sampleRate();
@@ -42,7 +42,14 @@ RenderedStereo renderSpatialNoise(double azimuthDeg, bool hrtf, float occlusion 
     engine.setListenerPosition(0.0f, 0.0f, 0.0f);
     engine.setListenerOrientation(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f);
 
-    const auto noise = makeBroadbandNoise(frames, 0x12345678u);
+    auto noise = makeBroadbandNoise(frames, 0x12345678u);
+    if (lowpassHz > 0.0f) {
+        const float k = 1.0f - std::exp(-6.2831853f * lowpassHz / static_cast<float>(sr));
+        for (int pass = 0; pass < 3; ++pass) {
+            float z = 0.0f;
+            for (float& v : noise) v = z += k * (v - z);
+        }
+    }
     const int clipId = engine.createClip(noise.data(), frames, 1);
     const int pb = engine.playClip(clipId, 0.9f, false);
     const double rad = azimuthDeg * (std::numbers::pi / 180.0);
@@ -98,6 +105,23 @@ TEST(ear_spatial_hrtf_azimuth_sweep) {
             ASSERT_NEAR(m.ildDb, 0.0, 0.5);
             ASSERT_LT(m.combLossDb, 0.25);
         }
+    }
+    PASS();
+}
+
+// A head is no shade to a low sound: placed by its times, level at both ears.
+TEST(ear_spatial_hrtf_low_sounds) {
+    for (double deg : {-60.0, -30.0, 30.0, 60.0}) {
+        const auto rec = renderSpatialNoise(deg, true, 0.0f, 32768, true, 120.0f);
+        const size_t n = rec.stereo.size() / 2, skip = 512;
+        const auto low = ear::analyzeSpatial(rec.stereo.data() + skip * 2, n - skip, 2, rec.sampleRate);
+        ASSERT_LT(std::fabs(low.ildDb), 3.0);
+        ASSERT_NEAR(low.azimuthDeg, deg, 12.0);
+
+        const auto full = renderSpatialNoise(deg, true);
+        const auto high = ear::analyzeSpatial(full.stereo.data() + skip * 2, full.stereo.size() / 2 - skip, 2, rec.sampleRate);
+        ASSERT_GT(std::fabs(high.ildHighDb), 6.0);
+        ASSERT_GT(std::fabs(low.itdSec), std::fabs(high.itdSec) * 1.15);
     }
     PASS();
 }

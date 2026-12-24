@@ -2,15 +2,18 @@
 // (host_audio_offline.h), as the Web Audio specification defines it and
 // Chromium computes it where the specification leaves room: band-limited
 // oscillator tables (PeriodicWave), the cookbook biquads, a linearly
-// interpolated delay line, the equal-power panners, the WaveShaper curve, a
+// interpolated delay line, the equal-power panners and the engine's own head, the WaveShaper curve, a
 // normalized convolution and a soft-knee compressor.
 
 #include "host_audio_offline.h"
+
+#include <broaudio/spatial/spatial_chain.h>
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numbers>
 
@@ -33,6 +36,9 @@ struct OfflineNodeState {
     // Delay line: a ring per channel and its write position.
     std::vector<std::vector<float>> line;
     int64_t written = 0;
+    // Panner with a head: its filters, and the gain the last quantum ended at.
+    std::unique_ptr<HrtfState> hrtf;
+    double hrtfGain = 1.0;
     // Convolver: the impulse's spectra per channel and partition, and the
     // input spectra per input channel, newest first.
     std::vector<std::vector<std::vector<std::complex<double>>>> irSpectra;
@@ -542,6 +548,29 @@ double dot3(const double a[3], const double b[3]) { return a[0] * b[0] + a[1] * 
 
 }  // namespace
 
+// PannerNode with panningModel 'HRTF': the engine's own head (spatial/listener.h),
+// each side of a stereo input to its own ear.
+void processHrtfPanner(HostPannerNode& n, const AudioBus& in, const SpatialResult& where, double gain,
+                       const KernelContext& k, AudioBus& out) {
+    OfflineNodeState& s = stateOf(n.base);
+    if (!s.hrtf) {
+        s.hrtf = std::make_unique<HrtfState>();
+        s.hrtfGain = gain;
+    }
+    float* l = out.channel(0);
+    float* r = out.channel(1);
+    const float* il = in.channel(0);
+    const float* ir = in.channel(in.channels > 1 ? 1 : 0);
+    const double step = (gain - s.hrtfGain) / kRenderQuantum;
+    for (int i = 0; i < kRenderQuantum; ++i) {
+        const double g = s.hrtfGain + step * (i + 1);
+        l[i] = static_cast<float>(il[i] * g);
+        r[i] = static_cast<float>(ir[i] * g);
+    }
+    s.hrtfGain = gain;
+    chainHrtf(computeHrtfParams(where, static_cast<int>(std::lround(k.sampleRate))), *s.hrtf, l, r, kRenderQuantum);
+}
+
 void processPanner(HostPannerNode& n, const AudioBus& in, const ListenerState& listener, const KernelContext& k,
                    AudioBus& out) {
     out.setSilent(2);
@@ -555,6 +584,7 @@ void processPanner(HostPannerNode& n, const AudioBus& in, const ListenerState& l
     double rel[3] = {src[0] - listener.pos[0], src[1] - listener.pos[1], src[2] - listener.pos[2]};
     const double distance = std::sqrt(dot3(rel, rel));
     double azimuth = 0.0;
+    SpatialResult where;  // straight ahead, for a source at the listener
     if (distance > 0.0) {
         double dir[3] = {rel[0], rel[1], rel[2]};
         normalize3(dir);
@@ -567,6 +597,11 @@ void processPanner(HostPannerNode& n, const AudioBus& in, const ListenerState& l
         cross3(right, front, upn);
         normalize3(upn);
         const double upProj = dot3(dir, upn);
+        double frontn[3] = {front[0], front[1], front[2]};
+        normalize3(frontn);
+        where.pan = static_cast<float>(dot3(dir, right));
+        where.frontBack = static_cast<float>(dot3(dir, frontn));
+        where.elevation = static_cast<float>(upProj);
         double proj[3] = {dir[0] - upProj * upn[0], dir[1] - upProj * upn[1], dir[2] - upProj * upn[2]};
         normalize3(proj);
         azimuth = std::acos(std::clamp(dot3(proj, right), -1.0, 1.0)) * 180.0 / std::numbers::pi;
@@ -604,6 +639,10 @@ void processPanner(HostPannerNode& n, const AudioBus& in, const ListenerState& l
         }
     }
     const double g = dg * cg;
+    if (n.panningModel == "HRTF") {
+        processHrtfPanner(n, in, where, g, k, out);
+        return;
+    }
     const double halfPi = std::numbers::pi / 2.0;
     float* l = out.channel(0);
     float* r = out.channel(1);

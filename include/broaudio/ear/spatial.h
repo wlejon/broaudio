@@ -1,8 +1,8 @@
 #pragma once
 
 // Binaural / stereo spatial analysis for bro.ear: measures interaural time and
-// level cues (ITD, ILD, IACC), recovers perceived azimuth via Woodworth
-// spherical-head inversion, and computes delay-aligned Mid/Side spectral
+// level cues (ITD, ILD, IACC), recovers perceived azimuth via spherical-head
+// inversion (Kuhn's 3 sin(theta) for low sounds, Woodworth's for high), and computes delay-aligned Mid/Side spectral
 // metrics so timbre and occlusion measurements are immune to ITD comb
 // filtering that plain mono mixdown introduces.
 //
@@ -16,11 +16,12 @@ namespace broaudio::ear {
 
 struct SpatialOptions {
     // Maximum interaural lag searched for ITD / IACC (seconds).
-    // Default 1.2 ms covers the Woodworth spherical-head maximum (~0.66 ms)
+    // Default 1.2 ms covers the spherical head's maximum (0.77 ms, low sounds)
     // with headroom for larger head radii or subtle filter group delay.
     double maxItdSec = 0.0012;
-    // Spherical-head radius (metres) and speed of sound (m/s) for Woodworth
-    // ITD -> azimuth inversion: |itd| = (a / c) * (|theta| + sin|theta|).
+    // Spherical-head radius (metres) and speed of sound (m/s) for the
+    // ITD -> azimuth inversion: |itd| = (a / c) * (|theta| + sin|theta|) from
+    // 2 kHz up, 3 (a / c) sin|theta| to 500 Hz, and between the two between.
     double headRadiusMeters = 0.0875;
     double speedOfSound = 343.0;
     // Number of equal time slices in the timeline (0 disables timeline).

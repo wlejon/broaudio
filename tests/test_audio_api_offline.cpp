@@ -99,6 +99,22 @@ static void test_samples_match_chromium() {
         const d = (await render((c) => { const b = c.createBuffer(1, 1000, 22050); const x = b.getChannelData(0); for (let i = 0; i < 1000; i++) x[i] = Math.sin(i / 10); const s = c.createBufferSource(); s.buffer = b; s.loop = true; s.playbackRate.value = 1.5; s.connect(c.destination); s.start(0.001); })).getChannelData(0);
         near(d[100], -0.867578, 1e-5, 'd[100]'); near(d[1000], 0.534488, 1e-5, 'd[1000]'); near(rms(d), 0.704740, 1e-5, 'rms');
     )JS");
+    runAsync("ten thousand points of automation", R"JS(
+        // A value drawn by its points, with a glide to a target and a curve among them, and what each leaves behind.
+        const b = await render((c) => { const k = c.createConstantSource(), p = k.offset; p.setValueAtTime(0, 0); for (let i = 1; i <= 10000; i++) p.linearRampToValueAtTime(i % 2, i * 1e-3); p.setTargetAtTime(5, 10.5, 0.1); p.linearRampToValueAtTime(1, 12); p.setValueCurveAtTime(new Float32Array([1, 3, 2]), 12.5, 0.2); p.linearRampToValueAtTime(4, 13); k.connect(c.destination); k.start(); }, 1, 44100 * 14);
+        const d = b.getChannelData(0), at = (t) => d[Math.round(t * 44100)];
+        near(at(5.0005), 0.5, 0.02, "between two points"); near(at(10.2), 0, 1e-3, "held"); near(at(10.6), 5 * (1 - Math.exp(-1)), 0.02, "gliding"); near(at(12.2), 1, 1e-3, "after the ramp"); near(at(12.6), 3, 0.02, "on the curve"); near(at(13.5), 4, 1e-3, "the end");
+    )JS");
+    runAsync("a panner with a head", R"JS(
+        // Noise from 60 degrees to the right, 2 m off: earlier and louder at the right ear, the more so the higher.
+        const at = async (deg, model, hz) => { const b = await render((c) => { const n = c.createBuffer(1, 4410, 44100), x = n.getChannelData(0); let s = 9; for (let i = 0; i < 4410; i++) { s = (s * 16807) % 2147483647; x[i] = s / 1073741824 - 1; } const f = c.createBiquadFilter(); f.type = hz > 1000 ? "highpass" : "lowpass"; f.frequency.value = hz; const src = c.createBufferSource(); src.buffer = n; const p = c.createPanner(); p.panningModel = model; const a = deg * Math.PI / 180; p.setPosition(2 * Math.sin(a), 0, -2 * Math.cos(a)); src.connect(f).connect(p).connect(c.destination); src.start(); }, 2); const l = b.getChannelData(0), r = b.getChannelData(1); let el = 0, er = 0, best = -1, lag = 0; for (let i = 0; i < 4410; i++) { el += l[i] ** 2; er += r[i] ** 2; } for (let d = -50; d <= 50; d++) { let c = 0; for (let i = 60; i < 4300; i++) c += r[i] * l[i + d]; if (c > best) { best = c; lag = d; } } return { lag, db: 10 * Math.log10(er / el), level: er + el }; };
+        const high = await at(60, "HRTF", 4000), low = await at(60, "HRTF", 200), left = await at(-60, "HRTF", 4000), flat = await at(60, "equalpower", 4000), front = await at(0, "HRTF", 4000), back = await at(180, "HRTF", 4000);
+        expect(high.lag > 18 && high.lag < 30 && low.lag > high.lag, "ear to ear in time: " + high.lag + ", low " + low.lag);
+        expect(high.db > 8 && low.db < 3 && low.db > 0, "shadow: " + high.db + " dB, low " + low.db);
+        expect(left.lag === -high.lag && Math.abs(left.db + high.db) < 0.1, "the other side is its mirror: " + left.lag);
+        expect(flat.lag === 0, "equal power has no delay: " + flat.lag);
+        expect(front.lag === 0 && Math.abs(front.db) < 0.01 && front.level > 1.5 * back.level, "duller behind: " + front.level / back.level);
+    )JS");
     runAsync("stereo panner, wave shaper, constant source", R"JS(
         let b = await render((c) => { const o = c.createOscillator(); const p = c.createStereoPanner(); p.pan.value = 0.3; o.connect(p).connect(c.destination); o.start(); }, 2);
         near(rms(b.getChannelData(0)), 0.369462, 1e-5, 'pan L'); near(rms(b.getChannelData(1)), 0.602907, 1e-5, 'pan R');

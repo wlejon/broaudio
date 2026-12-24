@@ -60,7 +60,18 @@ float HostAudioParam::evaluate(double t) const {
     float curVal = value;
     double curTime = 0.0;
 
-    for (size_t i = 0; i < timeline.size(); ++i) {
+    // What a point sets outright owes nothing to the points before it: start
+    // from the last such point, so a long automation costs what a short one does.
+    size_t from = static_cast<size_t>(
+        std::upper_bound(timeline.begin(), timeline.end(), t,
+                         [](double at, const ParamTimelineEvent& ev) { return at < ev.time; }) -
+        timeline.begin());
+    while (from > 0) {
+        const ParamEventType type = timeline[--from].type;
+        if (type != ParamEventType::SetTarget && type != ParamEventType::SetValueCurve) break;
+    }
+
+    for (size_t i = from; i < timeline.size(); ++i) {
         const auto& ev = timeline[i];
 
         if (ev.time > t) {

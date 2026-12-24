@@ -264,13 +264,14 @@ std::vector<float> hear(const HeardChain& c, const float* pressure, size_t count
     sr.elevation = static_cast<float>(std::sin(el));
     std::vector<float> L(n), R(n);
     const double panAngle = (static_cast<double>(sr.pan) + 1) * kPi / 4;
-    const float gl = c.head == HeardChain::kMono ? 0.70710678f : static_cast<float>(std::cos(panAngle));
-    const float gr = c.head == HeardChain::kMono ? 0.70710678f : static_cast<float>(std::sin(panAngle));
+    const bool centred = c.head == HeardChain::kMono || c.head == HeardChain::kHrtf;
+    const float gl = centred ? 0.70710678f : static_cast<float>(std::cos(panAngle));
+    const float gr = centred ? 0.70710678f : static_cast<float>(std::sin(panAngle));
     for (size_t i = 0; i < n; ++i) {
         L[i] = gl * x[i];
         R[i] = gr * x[i];
     }
-    if (c.head == HeardChain::kShadow || c.head == HeardChain::kHrtf) {
+    if (c.head == HeardChain::kShadow) {
         HeadModel hm;
         const HeadParams hp = computeHeadParams(sr, hm, rate);
         SpatialFilter f;

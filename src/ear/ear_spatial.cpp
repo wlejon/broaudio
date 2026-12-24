@@ -1,7 +1,7 @@
 // Binaural / stereo spatial analysis (include/broaudio/ear/spatial.h).
 // Uses regularized GCC-PHAT for phase-accurate ITD recovery (resistant to
 // head-shadow one-pole lowpass bias), normalized time-domain / low-mid band
-// cross-correlation for IACC, Woodworth spherical-head Newton inversion for
+// cross-correlation for IACC, spherical-head Newton inversion for
 // azimuth, and cubic fractional delay alignment for comb-free Mid/Side timbre.
 
 #include "broaudio/ear/spatial.h"
@@ -59,18 +59,23 @@ double parabolicRefine(const std::vector<double>& vals, int bestIdx) {
     return std::clamp(0.5 * (ym - yp) / denom, -0.5, 0.5);
 }
 
-// Invert Woodworth spherical-head ITD formula:
-//   |tau| * (c / a) = |theta| + sin(|theta|), theta in [0, pi/2]
-// using 6 Newton iterations (converges to < 1e-12 rad).
-double invertWoodworthDeg(double itdSec, double headRadius, double speedOfSound) {
+// The azimuth whose spherical-head ITD is `itdSec`. A sphere delays low
+// sounds more than high ones (Kuhn 1977):
+//   |tau| * (c / a) = 3 sin(theta)          to 500 Hz
+//                   = theta + sin(theta)    from 2 kHz (Woodworth)
+// blended between by the log of `hz`, the middle of what the ITD was measured
+// from. 8 Newton iterations.
+double invertHeadItdDeg(double itdSec, double hz, double headRadius, double speedOfSound) {
     if (headRadius <= 0.0 || speedOfSound <= 0.0) return 0.0;
     const double sign = itdSec < 0.0 ? -1.0 : 1.0;
-    const double maxY = kPi * 0.5 + 1.0;
+    const double high = std::clamp(std::log(std::max(hz, 1.0) / 500.0) / std::log(4.0), 0.0, 1.0);
+    const double s = high + 3.0 * (1.0 - high);   // y = high theta + s sin(theta)
+    const double maxY = high * kPi * 0.5 + s;
     const double y = std::clamp(std::fabs(itdSec) * (speedOfSound / headRadius), 0.0, maxY);
-    double theta = std::min(kPi * 0.5, y * 0.5);
-    for (int iter = 0; iter < 6; ++iter) {
-        const double f = theta + std::sin(theta) - y;
-        const double df = 1.0 + std::cos(theta);
+    double theta = std::min(kPi * 0.5, y / (high + s));
+    for (int iter = 0; iter < 8; ++iter) {
+        const double f = high * theta + s * std::sin(theta) - y;
+        const double df = high + s * std::cos(theta);
         if (df < 1e-9) break;
         theta = std::clamp(theta - f / df, 0.0, kPi * 0.5);
     }
@@ -176,13 +181,17 @@ void timeDomainXCorr(const float* L, const float* R, size_t n, int maxLag,
 // Compute regularized GCC-PHAT over overlapped blocks and low-band (<= 1800 Hz)
 // normalized cross-correlation for IACC immunity to head-shadow LP tilt.
 void computeGccAndLowIacc(const float* L, const float* R, size_t n, int sr, int maxLag,
-                          double& gccLagSamples, double& gccPeakNorm, double& lowBandIacc) {
+                          double& gccLagSamples, double& gccPeakNorm, double& lowBandIacc,
+                          double& middleHz) {
     gccLagSamples = 0.0;
+    middleHz = 0.0;
     gccPeakNorm = 0.0;
     lowBandIacc = 0.0;
     if (n < 16 || sr <= 0) return;
 
-    const int nfft = std::clamp(detail::nextPow2(std::max<int>(512, 4 * maxLag)), 512, 4096);
+    // Long enough to tell 20 Hz from 40, as far as the window goes.
+    const int nfft = std::clamp(detail::nextPow2(std::max<int>(static_cast<int>(std::min<size_t>(n, 4096)), 4 * maxLag)),
+                                512, 4096);
     const int hop = nfft / 2;
     const int bins = nfft / 2 + 1;
     const double binHz = static_cast<double>(sr) / nfft;
@@ -229,7 +238,7 @@ void computeGccAndLowIacc(const float* L, const float* R, size_t n, int sr, int 
 
     const double reg = maxCrossMag * 0.005;
     std::vector<float> gRe(nfft, 0.0f), gIm(nfft, 0.0f);
-    double weightSum = 0.0;
+    double weightSum = 0.0, logHz = 0.0, halfSum = 0.0;
     for (int k = 1; k < bins; ++k) {
         const double mag = std::hypot(crossRe[k], crossIm[k]);
         const double inv = 1.0 / (mag + reg);
@@ -238,12 +247,15 @@ void computeGccAndLowIacc(const float* L, const float* R, size_t n, int sr, int 
         gRe[k] = wr;
         gIm[k] = wi;
         weightSum += mag * inv;
+        halfSum += mag * inv;
+        logHz += mag * inv * std::log(k * binHz);
         if (k < nfft / 2) {
             gRe[nfft - k] = wr;
             gIm[nfft - k] = -wi;
             weightSum += mag * inv;
         }
     }
+    if (halfSum > 0.0) middleHz = std::exp(logHz / halfSum);
     ifft(gRe, gIm, nfft);
 
     std::vector<double> gccVals(static_cast<size_t>(2 * maxLag + 1), 0.0);
@@ -367,8 +379,8 @@ WindowMetrics analyzeWindow(const float* L, const float* R, size_t n, int channe
     double tdIacc = 0.0;
     timeDomainXCorr(acL.data(), acR.data(), n, maxLag, tdCorr, tdBestIdx, tdIacc);
 
-    double gccLag = 0.0, gccPeakNorm = 0.0, lowIacc = 0.0;
-    computeGccAndLowIacc(acL.data(), acR.data(), n, sr, maxLag, gccLag, gccPeakNorm, lowIacc);
+    double gccLag = 0.0, gccPeakNorm = 0.0, lowIacc = 0.0, middleHz = 0.0;
+    computeGccAndLowIacc(acL.data(), acR.data(), n, sr, maxLag, gccLag, gccPeakNorm, lowIacc, middleHz);
 
     m.iacc = std::clamp(std::max(tdIacc, lowIacc), 0.0, 1.0);
 
@@ -382,16 +394,16 @@ WindowMetrics analyzeWindow(const float* L, const float* R, size_t n, int channe
     }
     m.itdSec = itdSamples / static_cast<double>(sr);
 
-    // Azimuth estimation: Woodworth spherical-head inversion on ITD when a real
+    // Azimuth estimation: spherical-head inversion on ITD when a real
     // interaural delay is present, or ILD-based lateral estimate when panning is
     // pure level (equal-power / non-HRTF).
-    const double itdAz = invertWoodworthDeg(m.itdSec, opts.headRadiusMeters, opts.speedOfSound);
+    const double itdAz = invertHeadItdDeg(m.itdSec, middleHz, opts.headRadiusMeters, opts.speedOfSound);
     const double ildRef = std::fabs(m.ildHighDb) > 0.25 ? (0.65 * m.ildHighDb + 0.35 * m.ildDb) : m.ildDb;
     const double ildPan = std::tanh(ildRef / 14.0);
     const double ildAz = std::asin(std::clamp(ildPan, -1.0, 1.0)) * (180.0 / kPi);
 
     if (m.iacc >= 0.35 && std::fabs(m.itdSec) > 1.5e-5) {
-        // Strong binaural ITD cue: Woodworth inversion is geometrically exact.
+        // Strong binaural ITD cue: the sphere's geometry gives the angle.
         m.azimuthDeg = itdAz;
         // Confidence combines coherence and sign agreement with ILD.
         const double signAgree = (ildRef * m.itdSec >= -0.25e-4) ? 1.0 : 0.65;

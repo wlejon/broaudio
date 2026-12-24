@@ -242,6 +242,20 @@ inline float onePoleCoeff(float cutoffHz, int sampleRate) {
     return std::exp(-w);
 }
 
+// What stands between: a lowpass and a loss, the same at both ears.
+inline void applyOcclusion(HeadParams& hp, float occlusion, int sampleRate) {
+    if (occlusion <= 0.0f) return;
+    const float occ = std::clamp(occlusion, 0.0f, 1.0f);
+    // The cutoff sweeps down to 400 Hz at full occlusion.
+    const float occCoeff = onePoleCoeff(20000.0f * (1.0f - occ) + 400.0f * occ, sampleRate);
+    hp.coeffL = std::max(hp.coeffL, occCoeff);
+    hp.coeffR = std::max(hp.coeffR, occCoeff);
+    // Transmission loss, up to ~9 dB.
+    const float occGain = 1.0f - occ * 0.65f;
+    hp.gainL *= occGain;
+    hp.gainR *= occGain;
+}
+
 // Compute per-ear head shadow parameters from a spatial result and head model config.
 inline HeadParams computeHeadParams(const SpatialResult& sr, const HeadModel& hm, int sampleRate, float occlusion = 0.0f) {
     HeadParams hp;
@@ -305,26 +319,23 @@ inline HeadParams computeHeadParams(const SpatialResult& sr, const HeadModel& hm
         hp.gainR = 1.41421356f * std::sin(angle);
     }
 
-    if (occlusion > 0.0f) {
-        float occ = std::clamp(occlusion, 0.0f, 1.0f);
-        // Low-pass filter muffling: cutoff sweeps down to 400 Hz at full occlusion
-        float occCutoff = 20000.0f * (1.0f - occ) + 400.0f * occ;
-        float occCoeff = onePoleCoeff(occCutoff, sampleRate);
-        hp.coeffL = std::max(hp.coeffL, occCoeff);
-        hp.coeffR = std::max(hp.coeffR, occCoeff);
-        // Transmission loss attenuation (up to ~9 dB drop)
-        float occGain = 1.0f - occ * 0.65f;
-        hp.gainL *= occGain;
-        hp.gainR *= occGain;
-    }
-
+    applyOcclusion(hp, occlusion, sampleRate);
     return hp;
 }
 
-// Parametric binaural HRTF parameters: Woodworth spherical-head ITD plus
-// anthropometric pinna elevation notch and concha front/back presence peak.
+// Parametric binaural HRTF parameters: a spherical head (Woodworth's ITD and
+// the shadow of Brown and Duda's structural model, 1998), the notch of the
+// pinna that moves with elevation, and the concha's front/back presence.
+//
+// The shadow is a shelf per ear, 1 at low frequency and `alpha` at high, its
+// pole at 2 c / a (1.25 kHz): a head does not shade what is much longer than
+// it, so a low sound is placed by its times alone and a high one also by its
+// level (+6 dB at the ear it faces, -20 dB at the darkest). It takes the
+// place of computeHeadParams, whose loss is the same at every frequency.
 struct HrtfParams {
     bool enabled = false;
+    // Sphere shelves: y = b0 x + b1 x1 - a1 y1.
+    float sB0L = 1.0f, sB1L = 0.0f, sB0R = 1.0f, sB1R = 0.0f, sA1 = 0.0f;
     float itdLeftSamples = 0.0f;
     float itdRightSamples = 0.0f;
     // Pinna elevation notch biquad (DF-II transposed)
@@ -352,7 +363,8 @@ inline void designPeakingBiquad(float freqHz, float gainDb, float Q, int sampleR
 }
 } // namespace detail
 
-inline HrtfParams computeHrtfParams(const SpatialResult& sr, int sampleRate) {
+// `shadow` false leaves the head out and keeps the times and the pinna.
+inline HrtfParams computeHrtfParams(const SpatialResult& sr, int sampleRate, bool shadow = true) {
     HrtfParams out;
     out.enabled = true;
     const float fs = static_cast<float>(std::max(sampleRate, 8000));
@@ -371,6 +383,21 @@ inline HrtfParams computeHrtfParams(const SpatialResult& sr, int sampleRate) {
         out.itdRightSamples = itd;
     }
 
+    if (shadow) {
+        // The angle from each ear's own axis, darkest at 150 degrees: past
+        // that, what comes round the head on all sides meets and adds.
+        const float k = 2.0f * fs, beta = 2.0f * 343.0f / 0.0875f, inv = 1.0f / (k + beta);
+        const auto alpha = [](float cosine) {
+            return 1.05f + 0.95f * std::cos(std::acos(cosine) * (180.0f / 150.0f));
+        };
+        const float aL = alpha(-pan), aR = alpha(pan);
+        out.sB0L = (beta + aL * k) * inv;
+        out.sB1L = (beta - aL * k) * inv;
+        out.sB0R = (beta + aR * k) * inv;
+        out.sB1R = (beta - aR * k) * inv;
+        out.sA1 = (beta - k) * inv;
+    }
+
     // Anthropometric pinna elevation notch: ~6.2 kHz below -> ~8.4 kHz horizon -> ~12 kHz overhead
     const float fNotch = std::clamp(
         6200.0f + 2200.0f * (sr.elevation + 1.0f) + (sr.elevation > 0.0f ? 1400.0f * sr.elevation : 0.0f),
@@ -378,8 +405,10 @@ inline HrtfParams computeHrtfParams(const SpatialResult& sr, int sampleRate) {
     detail::designPeakingBiquad(fNotch, -7.5f, 3.2f, sampleRate,
                                 out.pB0, out.pB1, out.pB2, out.pA1, out.pA2);
 
-    // Concha front/back presence cue at 4.2 kHz (+2.5 dB front, -2.5 dB behind)
-    detail::designPeakingBiquad(4200.0f, 2.5f * std::clamp(sr.frontBack, -1.0f, 1.0f), 1.4f, sampleRate,
+    // Concha front/back presence at 4.2 kHz: +2.5 dB in front, and -7 dB
+    // behind, where the ear's own flap is in the way.
+    const float fb = std::clamp(sr.frontBack, -1.0f, 1.0f);
+    detail::designPeakingBiquad(4200.0f, fb > 0.0f ? 2.5f * fb : 7.0f * fb, fb > 0.0f ? 1.4f : 0.7f, sampleRate,
                                 out.cB0, out.cB1, out.cB2, out.cA1, out.cA2);
 
     return out;

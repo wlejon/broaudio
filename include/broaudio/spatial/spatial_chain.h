@@ -98,8 +98,8 @@ struct VoiceChainParams {
     EarlyReflectionTap reflections[kMaxEarlyReflections] = {};
 };
 
-// Per-voice binaural HRTF audio-thread state (fractional ITD delay lines +
-// pinna notch & concha presence DF-II transposed biquads).
+// Per-voice binaural HRTF audio-thread state (fractional ITD delay lines, the
+// sphere's shelves, and pinna notch & concha presence DF-II transposed biquads).
 struct HrtfState {
     static constexpr int kItdSize = 128;
     static constexpr int kItdMask = kItdSize - 1;
@@ -109,6 +109,7 @@ struct HrtfState {
     float itdCurL = 0.0f;
     float itdCurR = 0.0f;
     bool primed = false;
+    float sX1L = 0.0f, sY1L = 0.0f, sX1R = 0.0f, sY1R = 0.0f;
     float pZ1L = 0.0f, pZ2L = 0.0f, pZ1R = 0.0f, pZ2R = 0.0f;
     float cZ1L = 0.0f, cZ2L = 0.0f, cZ1R = 0.0f, cZ2R = 0.0f;
 };

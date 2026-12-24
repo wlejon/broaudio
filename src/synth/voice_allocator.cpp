@@ -128,13 +128,14 @@ int VoiceAllocator::noteOn(int note, float velocity, double when)
     // Initialize per-voice modulation state (note number, velocity, LFO phases)
     engine_.setVoiceNote(slot.voiceId, note, velocity);
 
+    // The velocity is its gain, unless the setup below chooses another.
+    engine_.setGain(slot.voiceId, velocity);
+
     // Let the user configure the voice (waveform, bus, ADSR, etc.)
     if (voiceSetup_) {
         voiceSetup_(slot.voiceId, note, velocity);
     }
 
-    // Set gain from velocity and start
-    engine_.setGain(slot.voiceId, velocity);
     engine_.startVoice(slot.voiceId, time);
 
     return slot.voiceId;

@@ -55,6 +55,7 @@ void refreshSource(broaudio::Engine& e, LiveSource& s, double t) {
 
     float gain = at(s.ownGain, t, 1.0f);
     for (const auto& g : s.pathGains) gain *= at(g, t, 1.0f);
+    gain *= unpannedGain(s, t);
     const float pitch = at(s.pitch, t, 1.0f) * centsToRatio(at(s.detune, t, 0.0f));
 
     if (s.kind == LiveSource::Kind::Voice) {
@@ -119,6 +120,13 @@ void applyDirectTarget(broaudio::Engine& e, const HostAudioParam& p, float v) {
 }
 
 } // namespace
+
+float unpannedGain(const LiveSource& s, double t) {
+    if (!s.mono || s.pathPan || s.position[0]) return 1.0f;
+    float left, right;
+    broaudio::panGains(std::clamp(at(s.ownPan, t, 0.0f), -1.0f, 1.0f), left, right);
+    return 1.0f / std::max(left, right);
+}
 
 void syncAudioParamValue(HostAudioParam* p, float val) {
     p->value = std::clamp(val, p->minValue, p->maxValue);

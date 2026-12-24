@@ -13,8 +13,6 @@
 
 namespace broaudio {
 
-static constexpr float VOICE_AMPLITUDE = 0.1f;
-
 void Engine::generateSamples(int numFrames, const BusList& buses)
 {
     auto currentVoices = voices_.load();
@@ -74,7 +72,7 @@ void Engine::generateSamples(int numFrames, const BusList& buses)
                 voice.envStage = EnvStage::Attack;
                 voice.envLevel = 0.0f;
                 voice.smoothGain.init(sampleRate_);
-                voice.smoothGain.snap(VOICE_AMPLITUDE * voice.gain.load(std::memory_order_relaxed));
+                voice.smoothGain.snap(voice.gain.load(std::memory_order_relaxed));
                 voice.smoothPan.init(sampleRate_);
                 voice.smoothPan.snap(voice.pan.load(std::memory_order_relaxed));
                 voice.smoothFreq.init(sampleRate_);
@@ -115,7 +113,7 @@ void Engine::generateSamples(int numFrames, const BusList& buses)
         }
 
         voice.smoothFreq.set(voice.frequency.load(std::memory_order_relaxed));
-        voice.smoothGain.set(VOICE_AMPLITUDE * voice.gain.load(std::memory_order_relaxed));
+        voice.smoothGain.set(voice.gain.load(std::memory_order_relaxed));
         voice.smoothPan.set(voice.pan.load(std::memory_order_relaxed));
         float pitchBendSemitones = voice.pitchBend.load(std::memory_order_relaxed);
         float attRate = voice.attackRate.load(std::memory_order_relaxed);

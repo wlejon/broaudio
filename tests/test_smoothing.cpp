@@ -100,8 +100,9 @@ TEST(voice_gain_change_ramps) {
 
     // After rendering enough for the smoother to settle (~50ms), should be near 0
     engine.renderBlock(4096);
+    engine.renderBlock(1024);  // (the peak above holds the ramp)
     float peakSettled = engine.getBusPeakL(Engine::MASTER_BUS_ID);
-    ASSERT_LT(peakSettled, 0.05f);
+    ASSERT_LT(peakSettled, 0.001f);
 
     PASS();
 }
@@ -165,8 +166,9 @@ TEST(bus_gain_change_ramps) {
 
     // After settling, should be near zero
     engine.renderBlock(4096);
+    engine.renderBlock(1024);  // (the peak above holds the ramp)
     peak = engine.getBusPeakL(Engine::MASTER_BUS_ID);
-    ASSERT_LT(peak, 0.05f);
+    ASSERT_LT(peak, 0.001f);
 
     PASS();
 }

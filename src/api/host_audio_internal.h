@@ -232,6 +232,7 @@ struct LiveSource {
     ParamRef pitch;          // oscillator frequency / buffer playbackRate
     ParamRef detune;         // cents on top of pitch
     float rateScale = 1.0f;  // playback: buffer sample rate / engine rate
+    bool mono = true;        // one channel, which the engine pans into two
     ParamRef ownGain;        // oscillator's own gain param
     ParamRef ownPan;         // oscillator's own pan param
     std::vector<ParamRef> pathGains;
@@ -243,6 +244,11 @@ struct LiveSource {
     float lastPos[3] = {0.0f, 0.0f, 0.0f};
     bool posWritten = false;
 };
+
+// What a source's gain is multiplied by on its way to the engine. The engine
+// pans every mono source with equal power, 3 dB down in the centre; that is a
+// panner node's sound, and a source with none on its path plays at full level.
+float unpannedGain(const LiveSource& s, double t);
 
 // A BiquadFilterNode's slot: cutoff = frequency * 2^(detune/1200).
 struct LiveFilter {

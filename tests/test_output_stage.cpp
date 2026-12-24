@@ -176,7 +176,7 @@ TEST(hearing_compress_spares_loud_moments) {
     // compress 1: a quiet sound gets the whole lift, a loud one almost none.
     auto lifted = [](float gain) {
         Rig r(1000.0f, gain);
-        // A voice at 0.5 plays near -32 dBFS: master 2 and the group at 4
+        // A voice at 0.05 plays near -32 dBFS: master 2 and the group at 4
         // (+18 dB) bring it near -14 dBFS rms.
         r.e.setMasterGain(2.0f);
         r.e.output().edit([](OutputConfig& c) { c.groups[static_cast<int>(SoundGroup::Effects)].volume = 4.0f; });
@@ -187,8 +187,8 @@ TEST(hearing_compress_spares_loud_moments) {
         });
         return rmsDb(r.take(0.3f, 0.5f), 0) - before;
     };
-    ASSERT_NEAR(lifted(0.001f), 12.0f, 0.5f);   // near -68 dBFS
-    ASSERT_LT(lifted(0.5f), 1.5f);               // near -14 dBFS
+    ASSERT_NEAR(lifted(0.0001f), 12.0f, 0.5f);   // near -68 dBFS
+    ASSERT_LT(lifted(0.05f), 1.5f);               // near -14 dBFS
     PASS();
 }
 

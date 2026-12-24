@@ -292,6 +292,45 @@ static void test_validation_and_defaults() {
 
 // start() and stop() in the same tick: the stop is newer than the start, so
 // the note ends (it used to be cleared by the start and ring on).
+// Web Audio's levels: a source plays at the product of its gains, and a mono
+// one is 3 dB down in the centre only where a panner is on its path.
+static void test_source_levels() {
+    runScript("sources play at the level their gains say", withPrelude(R"JS(
+        const heard = (make, viaPanner) => {
+            const s = make();
+            const g = ctx.createGain();
+            g.gain.value = 0.1;
+            s.connect(g);
+            if (viaPanner) g.connect(ctx.createStereoPanner()).connect(ctx.destination);
+            else g.connect(ctx.destination);
+            s.start();
+            ctx.renderBlock(4096);
+            ctx.startRecording({ channels: 2, seconds: 1 });
+            ctx.renderBlock(4096);
+            const p = peak(ctx.stopRecording(), 0, 8192);
+            s.stop();
+            ctx.renderBlock(16384);
+            return p / 0.1;
+        };
+        const buffer = (channels) => () => {
+            const b = ctx.createBuffer(channels, ctx.sampleRate, ctx.sampleRate);
+            for (let c = 0; c < channels; c++) {
+                const d = b.getChannelData(c);
+                for (let i = 0; i < d.length; i++) d[i] = Math.sin(2 * Math.PI * 441 * i / ctx.sampleRate);
+            }
+            const s = ctx.createBufferSource();
+            s.buffer = b;
+            return s;
+        };
+        ctx.masterGain = 1;
+        near(heard(() => ctx.createOscillator()), 1, 0.01, "an oscillator");
+        near(heard(buffer(1)), 1, 0.01, "a mono buffer");
+        near(heard(buffer(2)), 1, 0.01, "a stereo buffer");
+        near(heard(() => ctx.createOscillator(), true), Math.SQRT1_2, 0.01, "a centred, panned oscillator");
+        return "SUCCESS";
+    )JS"));
+}
+
 static void test_start_stop_same_tick() {
     runScript("OscillatorNode start + stop in one tick is silent", withPrelude(R"JS(
         const osc = ctx.createOscillator();
@@ -301,7 +340,7 @@ static void test_start_stop_same_tick() {
         osc.stop();
         ctx.renderBlock(4096);                     // the 40 ms release runs out
         const tail = peak(ctx.renderBlock(4096), 0, 4096);
-        expect(tail < 1e-4, "start+stop in one tick left the voice sounding: " + tail);
+        expect(tail < 1e-3, "start+stop in one tick left the voice sounding: " + tail);
 
         // A noteOff followed by a noteOn in one tick still retriggers.
         const v = ctx.createOscillator();
@@ -582,6 +621,7 @@ int main() {
         test_biquad_off_until_connected();
         test_typed_array_args();
         test_validation_and_defaults();
+        test_source_levels();
         test_start_stop_same_tick();
         test_buffer_source_stop_and_ended();
         test_buffer_source_binds_master_effects();

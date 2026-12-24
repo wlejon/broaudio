@@ -560,6 +560,8 @@ void decorateAudioBufferSourceNodeProto(ObjectBuilder& b) {
 
             float gain = 1.0f;
             for (const auto& g : live->pathGains) gain *= g->evaluate(curTime);
+            live->mono = channels == 1;
+            gain *= unpannedGain(*live, curTime);
 
             broaudio::Engine::ClipPlayOptions opts;
             opts.gain = gain;

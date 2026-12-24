@@ -297,6 +297,12 @@ inline HeadParams computeHeadParams(const SpatialResult& sr, const HeadModel& hm
             hp.coeffL = nearCoeff;
             hp.coeffR = farCoeff;
         }
+    } else {
+        // No head: the plain equal-power pan, against the centre the engine
+        // has already placed the source in.
+        const float angle = (std::clamp(sr.pan, -1.0f, 1.0f) + 1.0f) * 0.78539816f;
+        hp.gainL = 1.41421356f * std::cos(angle);
+        hp.gainR = 1.41421356f * std::sin(angle);
     }
 
     if (occlusion > 0.0f) {

@@ -133,6 +133,7 @@ struct Mp4AacDecoder::Impl {
         // Output frame i of a decode from packet s is media frame
         // time(s) + i; the edit list's media_time is the priming.
         skip = info.editMediaTime > 0 ? toFrames(static_cast<uint64_t>(info.editMediaTime)) : 0;
+        if (info.length && replicated) skip += 2 * 481;
         const uint64_t all = toFrames(endTime);
         const uint64_t avail = all > skip ? all - skip : 0;
         if (info.editDuration && info.movieTimescale)

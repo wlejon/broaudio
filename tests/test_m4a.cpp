@@ -192,6 +192,26 @@ TEST(high_efficiency)
     g_testsPassed++;
 }
 
+// Two seconds of a sine from 0, 440 Hz, encoded by macOS, whose padding is a
+// remark (iTunSMPB): the sound is where it was, over the core and past the
+// delay of its band replication.
+TEST(padding_in_a_remark)
+{
+    const AudioFileData d = loadAudioFile((std::string(BROAUDIO_TEST_FIXTURES) + "/tone_he_padded.m4a").c_str());
+    ASSERT_TRUE(d.valid());
+    ASSERT_EQ(d.numFrames, 96000);
+    double s = 0, c = 0;
+    for (int i = 24000; i < 72000; ++i) {
+        const double a = 2 * 3.14159265358979 * 440 * i / 48000;
+        s += d.samples[static_cast<size_t>(i) * 2] * std::sin(a);
+        c += d.samples[static_cast<size_t>(i) * 2] * std::cos(a);
+    }
+    const double ms = std::atan2(c, s) / (2 * 3.14159265358979 * 0.44);
+    std::printf("  %.3f ms out\n", ms);
+    ASSERT_TRUE(std::fabs(ms) < 0.1);
+    g_testsPassed++;
+}
+
 TEST(what_is_refused)
 {
     const auto why = [](std::vector<uint8_t> config) {

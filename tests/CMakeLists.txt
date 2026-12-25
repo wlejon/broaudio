@@ -54,6 +54,10 @@ set(BROAUDIO_TESTS
     test_mic_tap
     test_audio_device
     test_audio_system
+    test_voice_processor
+    test_voice_capture
+    test_voice_noise
+    test_voice_playout
     test_midi_input
     test_ear
     test_ear_fit
@@ -101,6 +105,8 @@ target_include_directories(test_verified_dsp_kernel PRIVATE ${PROJECT_SOURCE_DIR
 
 # Its driver is scripted, through the private interface.
 target_include_directories(test_audio_system PRIVATE ${PROJECT_SOURCE_DIR}/src)
+# The transform and the reference line behind the voice processor.
+target_include_directories(test_voice_processor PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_executable(audio_system_probe audio_system_probe.cpp)
 target_link_libraries(audio_system_probe PRIVATE broaudio)
 

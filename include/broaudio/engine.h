@@ -65,6 +65,14 @@ public:
     const std::shared_ptr<AudioSystem>& audioSystem() const { return system_; }
     // Playback / mic stream state: rate, period, latency, current device.
     // Default-constructed when that stream is not open.
+    // Moves the playback to a device by its DeviceInfo id; empty: the default,
+    // followed as it changes. Main thread.
+    void setOutputDevice(const std::string& id)
+    {
+        deviceConfig_.outputDevice = id;
+        if (stream_) stream_->setOutput(StreamOutput{.device = id});
+    }
+    const std::string& outputDevice() const { return deviceConfig_.outputDevice; }
     StreamSideInfo outputStreamInfo() const;
     StreamSideInfo inputStreamInfo() const;
     DeviceStreamStats outputStreamStats() const;
@@ -455,6 +463,8 @@ public:
 
     using SynthPlayOptions = EngineSynthPlayOptions;
     int playSynth(std::shared_ptr<const SynthGraph> graph, const SynthPlayOptions& opts);
+    // Plays a program's own stereo source (clip/playback_source.h) from the next block.
+    int playSource(std::shared_ptr<PlaybackSource> source, float gain = 1.0f, int busId = MASTER_BUS_ID);
     // Note-off: the voice's holding envelopes move on to their release (a
     // looping voice crossfades into its release tail).
     void releaseSynth(int instanceId);

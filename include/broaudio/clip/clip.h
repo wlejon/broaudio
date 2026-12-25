@@ -1,5 +1,6 @@
 #pragma once
 
+#include "broaudio/clip/playback_source.h"
 #include "broaudio/dsp/smoother.h"
 #include "broaudio/spatial/listener.h"
 #include "broaudio/spatial/spatial_chain.h"
@@ -174,6 +175,8 @@ struct ClipPlayback {
     // A synthesis playback (Engine::playSynth): the voice is the source
     // stage, and there is no clip (clipId 0). Set before publication.
     std::shared_ptr<SynthVoice> synth;
+    // A program's own source (Engine::playSource): stereo, and no clip either.
+    std::shared_ptr<PlaybackSource> source;
 
     ClipPlayback() = default;
     ClipPlayback(const ClipPlayback&) = delete;

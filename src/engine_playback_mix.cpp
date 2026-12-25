@@ -122,7 +122,7 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
         if (!pb.playing.load(std::memory_order_relaxed)) continue;
 
         AudioClip* clip = nullptr;
-        if (!pb.synth) {
+        if (!pb.synth && !pb.source) {
             for (auto& cl : *currentClips) {
                 if (cl->id == pb.clipId) { clip = cl.get(); break; }
             }
@@ -167,7 +167,7 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
         }
 
         VoiceChainParams P;
-        P.channels = clip && clip->channels == 2 ? 2 : 1;
+        P.channels = pb.source || (clip && clip->channels == 2) ? 2 : 1;
         P.bus = targetBuf;
         float rate = pb.rate.load(std::memory_order_relaxed);
         P.pan = pb.pan.load(std::memory_order_relaxed);
@@ -281,6 +281,8 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
             } else {
                 std::memset(srcL, 0, static_cast<size_t>(numFrames) * sizeof(float));
             }
+        } else if (pb.source) {
+            ended = !pb.source->render(srcL, srcR, numFrames);
         } else if (clip->streaming) {
             sourceStream(&pb, clip, rate, numFrames, srcL, srcR);
         } else {

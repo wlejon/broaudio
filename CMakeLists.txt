@@ -194,6 +194,16 @@ add_library(broaudio STATIC
     src/device/audio_system.cpp
     src/device/device_stream.cpp
     src/device/driver_null.cpp
+    src/device/driver_null_devices.cpp
+    src/bus_output.cpp
+    src/voice/echo_canceller.cpp
+    src/voice/voice_filter.cpp
+    src/voice/voice_gain.cpp
+    src/voice/voice_processor.cpp
+    src/voice/voice_capture.cpp
+    src/voice/voice_disturbance.cpp
+    src/voice/voice_hum.cpp
+    src/voice/voice_playout.cpp
     src/rcu.cpp
     src/dsp/jit/jit_bus_builder.cpp
     src/dsp/jit/jit_bus_pipeline.cpp

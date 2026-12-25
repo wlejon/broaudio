@@ -140,7 +140,7 @@ void Engine::setSpatialMaxPropagationDelay(float seconds)
     auto clips = clips_.load();
     for (auto& pb : *playbacks_.load()) {
         if (!pb->propagationDelay.load(std::memory_order_relaxed)) continue;
-        int channels = 1;
+        int channels = pb->source ? 2 : 1;
         for (auto& c : *clips) {
             if (c->id == pb->clipId) { channels = c->channels; break; }
         }
@@ -155,7 +155,7 @@ void Engine::setPlaybackSpatialPropagationDelay(int instanceId, bool enabled)
     if (!pb) return;
     if (enabled) {
         auto clip = findClip(pb->clipId);
-        ensureDelayBuffer(*pb, clip ? clip->channels : 1);
+        ensureDelayBuffer(*pb, clip ? clip->channels : pb->source ? 2 : 1);
     }
     pb->propagationDelay.store(enabled, std::memory_order_release);
 }
@@ -178,7 +178,7 @@ void Engine::setPlaybackEarlyReflections(int instanceId, const EarlyReflectionTa
     const int clamped = (taps && count > 0) ? std::min(count, kMaxEarlyReflections) : 0;
     if (clamped > 0) {
         auto clip = findClip(pb->clipId);
-        ensureDelayBuffer(*pb, clip ? clip->channels : 1);
+        ensureDelayBuffer(*pb, clip ? clip->channels : pb->source ? 2 : 1);
         pb->propagationDelay.store(true, std::memory_order_release);
     }
     const uint32_t s = pb->reflectionSeq.load(std::memory_order_relaxed);

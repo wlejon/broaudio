@@ -1,5 +1,6 @@
-// No device: a timer thread stands in for one. The Null driver is made of these,
-// and a stream whose output has no device runs on one meanwhile.
+// No device: a timer thread stands in for one. The Null driver
+// (driver_null_devices.cpp) is made of these, and a stream whose output has no
+// device runs on one meanwhile.
 
 #include "driver.h"
 
@@ -112,32 +113,6 @@ private:
     std::thread thread_;
 };
 
-class NullDriver final : public Driver {
-public:
-    AudioApi api() const override { return AudioApi::Null; }
-    void onChanged(std::function<void()>) override {}
-    std::vector<DeviceInfo> devices(DeviceFlow flow) override
-    {
-        DeviceInfo d;
-        d.id = "null";
-        d.name = flow == DeviceFlow::Output ? "No output" : "No input";
-        d.flow = flow;
-        d.isDefault = true;
-        return {d};
-    }
-    std::unique_ptr<Endpoint> open(const EndpointSpec& spec, const EndpointCallbacks& callbacks,
-                                   std::string*) override
-    {
-        EndpointFormat f;
-        f.sampleRate = spec.sampleRate;
-        f.channels = spec.channels;
-        f.periodSeconds = spec.periodSeconds;
-        f.deviceId = f.clock = "null";
-        f.deviceName = spec.flow == DeviceFlow::Output ? "No output" : "No input";
-        return createTimerEndpoint(spec.flow, f, callbacks, spec.simulatedLatencySeconds);
-    }
-};
-
 } // namespace
 
 std::unique_ptr<Endpoint> createTimerEndpoint(DeviceFlow flow, const EndpointFormat& format,
@@ -145,7 +120,5 @@ std::unique_ptr<Endpoint> createTimerEndpoint(DeviceFlow flow, const EndpointFor
 {
     return std::make_unique<TimerEndpoint>(flow, format, callbacks, latencySeconds);
 }
-
-std::unique_ptr<Driver> createNullDriver() { return std::make_unique<NullDriver>(); }
 
 } // namespace broaudio::detail

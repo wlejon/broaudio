@@ -50,6 +50,22 @@ int Engine::playSynth(std::shared_ptr<const SynthGraph> graph, const SynthPlayOp
     return id;
 }
 
+int Engine::playSource(std::shared_ptr<PlaybackSource> source, float gain, int busId)
+{
+    if (!source) return -1;
+    std::lock_guard<std::mutex> lock(mediaWriteMutex_);
+    auto pb = std::make_shared<ClipPlayback>();
+    const int id = pb->id = nextPlaybackId_++;
+    pb->source = std::move(source);
+    pb->gain.store(gain, std::memory_order_relaxed);
+    pb->busId.store(busId, std::memory_order_relaxed);
+    pb->playing.store(true, std::memory_order_relaxed);
+    auto newList = std::make_shared<PlaybackList>(*playbacks_.load());
+    newList->push_back(std::move(pb));
+    playbacks_.store(std::move(newList));
+    return id;
+}
+
 void Engine::releaseSynth(int instanceId)
 {
     if (auto pb = findPlayback(instanceId)) {

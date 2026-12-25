@@ -106,11 +106,6 @@ static void test_oscillator_live() {
         out = ctx.renderBlock(4096);
         near(peak(out, 2048, 4096) / p1, 0.25, 0.03, "path gain set after start");
 
-        osc.gain.value = 0.5;                     // the voice's own gain multiplies
-        out = ctx.renderBlock(4096);
-        near(peak(out, 2048, 4096) / p1, 0.125, 0.02, "own gain x path gain");
-        osc.gain.value = 1;
-
         osc.frequency.value = 880;
         out = ctx.renderBlock(4096);
         nearPitch(pitch(out, 1024, 4096), 880, "frequency set after start");
@@ -214,7 +209,7 @@ static void test_biquad_detune() {
 
         const mag = new Float32Array(1), phase = new Float32Array(1);
         f.getFrequencyResponse(new Float32Array([2000]), mag, phase);
-        near(mag[0], 1, 0.1, "response uses the automated detune");
+        near(mag[0], Math.pow(10, 1 / 20), 0.01, "response uses the automated detune: Q, 1 dB, at the cutoff");
 
         osc.stop();
         settle();

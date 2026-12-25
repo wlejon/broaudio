@@ -50,9 +50,10 @@ WorkletContextRef openScope(HostAudioWorklet& w, Value self, Value context) {
     ctx->scope = std::make_shared<WorkletScope>(host, contextSampleRate(context), !offline);
     ctx->worklet.set(self);
     ctx->realm = ev::currentRealm();
+    ctx->live = liveContextOf(context);
     w.scope = ctx->scope;
     ev::Persistent port(makeWorkletPort(host, [scope = ctx->scope](std::shared_ptr<WorkletMessage> m) {
-        scope->post([m](WorkletRealm& realm, WorkletMixer&) { realm.postMessage(0, *m); });
+        scope->post([m](WorkletRealm& realm) { realm.postMessage(0, *m); });
     }, ctx->portClosed));
     ev::setProperty(self, "port", port.get());
     workletContexts().push_back(ctx);
@@ -110,7 +111,7 @@ Value addModule(Value self_, std::span<const Value> a) {
     entry.waiting.push_back(promise);
     if (entry.id == 0) {
         entry.id = ctx->nextId++;
-        ctx->scope->post([id = entry.id, module = std::move(module)](WorkletRealm& realm, WorkletMixer&) {
+        ctx->scope->post([id = entry.id, module = std::move(module)](WorkletRealm& realm) {
             realm.addModule(id, module);
         });
     }
@@ -126,18 +127,7 @@ Value makeParamMap(const WorkletProcessorInfo& info, const std::vector<ParamRef>
     ObjectBuilder map(made.value);
     ev::Persistent set(ev::getProperty(map.get(), "set"));
     for (size_t i = 0; i < params.size(); ++i) {
-        ObjectBuilder param(makeAudioParamValue(params[i]));
-        const ParamRef ref = params[i];
-        param.accessor("automationRate",
-            [ref](Value, std::span<const Value>) { return ev::fromUtf8(ref->kRate ? "k-rate" : "a-rate"); },
-            [ref](Value, std::span<const Value> a) -> Value {
-                const std::string rate = a.empty() ? std::string() : ev::toUtf8(a[0]);
-                if (rate == "a-rate" || rate == "k-rate") {
-                    ref->kRate = rate == "k-rate";
-                    workletParamChanged(ref.get());
-                }
-                return ev::undefined();
-            });
+        ev::Persistent param(makeAudioParamValue(params[i]));
         ev::Persistent name(ev::fromUtf8(info.params[i].name));
         const Value args[2] = {name.get(), param.get()};
         const ev::CallResult r = ev::call(set.get(), map.get(), std::span<const Value>(args, 2));
@@ -202,13 +192,28 @@ std::shared_ptr<WorkletMessage> cloneOptions(const NodeOptions& o) {
     return audioWorkletHost()->serialize(b.get(), {});
 }
 
+// The context's graph is rendered on the worklet's thread from now on.
+void renderOnWorklet(LiveContext& live, const std::shared_ptr<WorkletScope>& scope) {
+    auto* e = existingAudioEngine();
+    if (!live.output || !e) return;
+    if (std::string_view(e->audioBackendName()) == "none") {
+        live.output->renderInline(scope);
+    } else {
+        live.output->handOver();
+        scope->drive(live.output);
+    }
+}
+
+// Back to the audio callback, that thread rendering no more.
+void takeBack(WorkletContext& ctx) {
+    if (const LiveContextRef live = ctx.live.lock(); live && live->output) live->output->takeBack();
+}
+
 Value constructNode(Value self_, std::span<const Value> a) {
     ev::Persistent self(self_);
     if (a.size() < 2) return ev::throwTypeError("AudioWorkletNode: 2 arguments required");
     ev::Persistent context(a[0]);
-    if (!hostAudioContextOf(context.get()) && !isOfflineContext(context.get())) {
-        return ev::throwTypeError("AudioWorkletNode: the first argument must be a BaseAudioContext");
-    }
+    AudioGraph& graph = requireGraph(context.get(), "AudioWorkletNode");
     const std::string name = ev::toUtf8(a[1]);
     ev::Persistent options(a.size() > 2 ? a[2] : ev::undefined());
     HostAudioWorklet* w = workletOf(ev::getProperty(context.get(), "_audioWorklet"));
@@ -223,42 +228,30 @@ Value constructNode(Value self_, std::span<const Value> a) {
     const std::shared_ptr<WorkletMessage> cloned = cloneOptions(o);
     if (!cloned) return throwDomException("DataCloneError", "AudioWorkletNode: the options cannot be cloned");
 
-    OfflineNodeScope scope(context.get());
-    auto* node = new HostAudioWorkletNode();
-    node->base.nodeType = AudioNodeType::AudioWorklet;
-    node->scope = ctx->scope;
-    node->shared = std::make_shared<WorkletNodeShared>();
-    WorkletNodeShared& shared = *node->shared;
-    shared.id = ctx->nextId++;
-    shared.processor = name;
-    shared.inputs = o.inputs;
-    shared.outputs = o.outputs;
-    shared.outputChannels = o.outputChannels;
+    auto ref = std::make_shared<WorkletNodeShared>();
+    ref->id = ctx->nextId++;
+    ref->processor = name;
+    ref->inputs = o.inputs;
+    ref->outputs = o.outputs;
+    ref->outputChannels = o.outputChannels;
+    std::vector<ParamRef> params;
     for (const WorkletParamInfo& p : info.params) {
-        shared.paramNames.push_back(p.name);
-        ParamRef ref = makeAudioParam(AudioParamTarget::Generic, -1, p.defaultValue, p.minValue, p.maxValue,
-                                      p.defaultValue);
-        ref->kRate = p.kRate;
-        node->params.push_back(std::move(ref));
+        ref->paramNames.push_back(p.name);
+        params.push_back(makeAudioParam(p.defaultValue, p.minValue, p.maxValue));
+        params.back()->kRate = p.kRate;
     }
-    const std::shared_ptr<WorkletNodeShared> ref = node->shared;
-    const std::vector<ParamRef> params = node->params;
-    ObjectBuilder b(g_audioWorkletNodeClass.make(node, [](void* p) {
-        auto* n = static_cast<HostAudioWorkletNode*>(p);
-        n->shared->released.store(true, std::memory_order_release);
-        delete n;
-    }));
-    // `class MyNode extends AudioWorkletNode`: the instance is a MyNode.
-    if (ev::isObject(self.get())) {
-        const Value proto = ev::getPrototype(self.get());
-        if (ev::isObject(proto) && ev::toBits(proto) != ev::toBits(g_audioWorkletNodeClass.prototype())) {
-            b.obj.set(ev::setPrototype(b.get(), proto));
-        }
-    }
+    auto render = std::make_shared<RenderNode>(AudioNodeType::AudioWorklet, static_cast<int>(o.inputs),
+                                               static_cast<int>(o.outputs));
+    render->worklet = ref;
+    auto host = std::make_unique<HostAudioWorkletNode>();
+    host->scope = ctx->scope;
+    host->node = joinGraph(graph, std::move(render), params);
+    ObjectBuilder b(g_audioWorkletNodeClass.make(static_cast<HostAudioNode*>(host.release()), hostAudioNodeDtor));
+    b.obj.set(asSubclass(self.get(), g_audioWorkletNodeClass, b.get()));
     if (ev::isObject(o.parameterData.get())) {
         for (size_t i = 0; i < params.size(); ++i) {
             const Value v = ev::getProperty(o.parameterData.get(), info.params[i].name);
-            if (!ev::isUndefined(v)) syncAudioParamValue(params[i].get(), static_cast<float>(ev::toDouble(v)));
+            if (!ev::isUndefined(v)) setAudioParamValue(params[i], static_cast<float>(ev::toDouble(v)));
         }
     }
     b.set("context", context.get());
@@ -269,35 +262,24 @@ Value constructNode(Value self_, std::span<const Value> a) {
     entry.shared = ref;
     b.set("port", makeWorkletPort(audioWorkletHost(),
         [scope = ctx->scope, id = ref->id](std::shared_ptr<WorkletMessage> m) {
-            scope->post([m, id](WorkletRealm& realm, WorkletMixer&) { realm.postMessage(id, *m); });
+            scope->post([m, id](WorkletRealm& realm) { realm.postMessage(id, *m); });
         }, entry.portClosed));
-    scope.finish(b.get());
-    if (ev::isObject(options.get())) {
-        for (const char* key : {"channelCount", "channelCountMode", "channelInterpretation"}) {
-            const ev::Persistent v(ev::getProperty(options.get(), key));
-            if (ev::isUndefined(v.get())) continue;
-            if (std::string_view(key) == "channelCount" && !(ev::toDouble(v.get()) >= 1 && ev::toDouble(v.get()) <= 32)) {
-                return throwNotSupportedError("AudioWorkletNode: channelCount must be in 1..32");
-            }
-            const std::string text = ev::isString(v.get()) ? ev::toUtf8(v.get()) : std::string();
-            HostAudioNode& h = workletNodeOf(b.get())->base;
-            if (std::string_view(key) == "channelCount") {
-                h.channelCount = static_cast<uint32_t>(ev::toDouble(v.get()));
-            } else if (std::string_view(key) == "channelCountMode") {
-                h.channelCountMode = text == "explicit" ? HostAudioNode::kModeExplicit
-                                     : text == "clamped-max" ? HostAudioNode::kModeClampedMax
-                                                             : HostAudioNode::kModeMax;
-            } else {
-                h.discrete = text == "discrete";
-            }
-        }
-    }
+    applyNodeOptions(b.get(), options.get(), {});
 
-    ctx->scope->post([ref, cloned](WorkletRealm& realm, WorkletMixer&) { realm.createProcessor(ref, *cloned); });
+    ctx->scope->post([ref, cloned](WorkletRealm& realm) { realm.createProcessor(ref, *cloned); });
     entry.node.set(b.get());
-    if (ctx->scope->live()) entry.pin.set(b.get());
+    if (const LiveContextRef live = ctx->live.lock()) {
+        entry.pin.set(b.get());
+        renderOnWorklet(*live, ctx->scope);
+    } else {
+        // An offline context keeps its nodes for the rendering.
+        ev::Persistent kept(ev::getProperty(context.get(), "_worklets"));
+        if (!ev::isObject(kept.get())) kept.set(ev::makeArray(0));
+        const uint32_t n = saturateU32(ev::toDouble(ev::getProperty(kept.get(), "length")));
+        kept.set(ev::setElement(kept.get(), n, b.get()));
+        ev::setProperty(context.get(), "_worklets", kept.get());
+    }
     ctx->nodes.push_back(std::move(entry));
-    rerouteWorklets();
     return b.get();
 }
 
@@ -349,7 +331,7 @@ void endContext(WorkletContext& ctx, const std::string& reason) {
         nodes.emplace_back(n.node.get());
         n.pin.set(ev::undefined());
     }
-    releaseWorkletRoute(ctx);
+    takeBack(ctx);
     for (const ev::Persistent& n : nodes) dispatchProcessorError(n.get(), "Error", "the AudioWorklet ended: " + reason);
 }
 
@@ -386,11 +368,10 @@ void handleEvent(WorkletContext& ctx, const WorkletEvent& e) {
 
 // Ends a context's worklets and joins their thread.
 void closeContext(const WorkletContextRef& ctx) {
-    releaseWorkletRoute(*ctx);
     ctx->dead = true;
     ctx->scope->stop();
+    takeBack(*ctx);
     ctx->nodes.clear();
-    ctx->records.clear();
     ctx->modules.clear();
     ctx->hold.set(ev::undefined());
     std::erase(workletContexts(), ctx);
@@ -415,18 +396,13 @@ WorkletContextRef workletContextFor(const WorkletScope* scope) {
     return nullptr;
 }
 
-WorkletContextRef openWorkletContext(Value contextValue) {
+std::shared_ptr<WorkletScope> offlineWorkletScope(Value contextValue) {
     ev::Persistent context(contextValue);
-    if (!audioWorkletHost()) return nullptr;
-    ev::Persistent object(audioWorkletOf(context.get()));
-    HostAudioWorklet* w = workletOf(object.get());
-    if (!w) return nullptr;
-    WorkletContextRef ctx = w->scope ? workletContextFor(w->scope.get()) : openScope(*w, object.get(), context.get());
-    return ctx && !ctx->dead ? ctx : nullptr;
-}
-
-void holdWorkletContext(const WorkletScope* scope, Value context) {
-    if (const WorkletContextRef c = workletContextFor(scope)) c->hold.set(context);
+    const HostAudioWorklet* w = workletOf(ev::getProperty(context.get(), "_audioWorklet"));
+    const WorkletContextRef c = w && w->scope ? workletContextFor(w->scope.get()) : nullptr;
+    if (!c || c->dead || c->nodes.empty()) return nullptr;
+    c->hold.set(context.get());
+    return c->scope;
 }
 
 void WeakObject::set(Value v) {
@@ -447,17 +423,9 @@ Value WeakObject::get() const {
     return r.thrown ? ev::undefined() : r.value;
 }
 
-bool workletPorts(const HostAudioNode* node, uint32_t& inputs, uint32_t& outputs) {
-    if (!node || node->nodeType != AudioNodeType::AudioWorklet) return false;
-    const auto& shared = *reinterpret_cast<const HostAudioWorkletNode*>(node)->shared;
-    inputs = shared.inputs;
-    outputs = shared.outputs;
-    return true;
-}
-
 Value audioWorkletOf(Value contextValue) {
     ev::Persistent context(contextValue);
-    if (!hostAudioContextOf(context.get()) && !isOfflineContext(context.get())) return ev::undefined();
+    if (!contextGraph(context.get())) return ev::undefined();
     const Value have = ev::getProperty(context.get(), "_audioWorklet");
     if (workletOf(have)) return have;
     ObjectBuilder b(g_audioWorkletClass.make(new HostAudioWorklet(),
@@ -478,35 +446,40 @@ void tickAudioWorklets() {
     // Handlers run JS, which may add contexts and nodes: work on a copy, and
     // look nodes up again for each event.
     const std::vector<WorkletContextRef> contexts = workletContexts();
-    size_t gone = 0;
     for (const WorkletContextRef& c : contexts) {
         const std::vector<WorkletEvent> events = c->scope->takeEvents();
         for (const WorkletEvent& e : events)
             if (!c->dead) handleEvent(*c, e);
         c->hold.set(ev::undefined());
 
-        gone += std::erase_if(c->nodes, [&](const WorkletNodeEntry& n) {
+        std::erase_if(c->nodes, [&](const WorkletNodeEntry& n) {
             if (!n.shared->released.load(std::memory_order_acquire)) return false;
-            c->scope->post([id = n.shared->id](WorkletRealm& realm, WorkletMixer&) { realm.destroyProcessor(id); });
+            c->scope->post([id = n.shared->id](WorkletRealm& realm) { realm.destroyProcessor(id); });
             return true;
         });
-        gone += std::erase_if(c->records, [](const auto& r) { return r->released.load(std::memory_order_acquire); });
+        // A live node is kept while its processor has more to say or something
+        // is connected to it.
+        if (!c->live.lock()) continue;
+        for (WorkletNodeEntry& n : c->nodes) {
+            const Value object = ev::isObject(n.pin.get()) ? n.pin.get() : n.node.get();
+            const HostAudioWorkletNode* host = workletNodeOf(object);
+            const bool sounds = host && (n.shared->active.load(std::memory_order_acquire) ||
+                                         (host->graph() && host->graph()->hears(*host->node)));
+            n.pin.set(sounds ? object : ev::undefined());
+        }
     }
-    if (gone > 0) rerouteWorklets();
-    tickWorkletRoutes();
     for (const WorkletContextRef& c : contexts) {
         // Only this list still has it: neither the AudioWorklet nor a node nor
         // a port is left.
         const bool waiting = std::any_of(c->modules.begin(), c->modules.end(),
                                          [](const auto& m) { return !m.second.waiting.empty(); });
-        if (!waiting && c->nodes.empty() && c->route.stream < 0 && c->scope.use_count() == 1) closeContext(c);
+        if (!waiting && c->nodes.empty() && c->scope.use_count() == 1) closeContext(c);
     }
 }
 
 void stopAudioWorklets() {
     const std::vector<WorkletContextRef> contexts = workletContexts();
     for (const WorkletContextRef& c : contexts) closeContext(c);
-    releaseAllWorkletRouting();
 }
 
 void installAudioWorkletGlobals() {

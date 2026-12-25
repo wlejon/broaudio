@@ -1,26 +1,37 @@
-// Live params: recompute engine state from AudioParams whenever one changes
-// and on every tick, so value sets and scheduled automation reach sources
-// that are already playing (host_audio_internal.h describes the model).
+// The live graphs (host_audio_live.h): how one reaches the engine, and what
+// the JS thread does for all of them each tick.
 
-#include "host_audio_internal.h"
+#include "host_audio_live.h"
+#include "host_audio_worklet.h"
 
 #include <algorithm>
-#include <cmath>
+#include <utility>
 
 namespace broaudio::api {
 
 namespace {
 
+// Frames of outside sound a graph rendered ahead keeps waiting, so that a
+// callback that has taken its output but not yet given its input never leaves
+// it short.
+constexpr int64_t kAheadInput = 1024;
+
+int64_t quantumUp(int64_t frames) { return (frames + kRenderQuantum - 1) / kRenderQuantum * kRenderQuantum; }
+
 struct PlayingHold {
-    std::shared_ptr<LiveSource> source;
-    ev::Persistent node;  // the AudioBufferSourceNode or OscillatorNode, for onended
+    GraphNodeRef node;
+    ev::Persistent object;
+};
+
+struct MicFeed {
+    std::weak_ptr<GraphNode> node;
+    broaudio::MicTapId tap = broaudio::kInvalidMicTapId;
 };
 
 struct LiveRegistry {
-    std::vector<std::weak_ptr<LiveSource>> sources;
-    std::vector<std::weak_ptr<LiveFilter>> filters;
-    std::vector<std::weak_ptr<HostAudioParam>> automated;
+    std::vector<std::weak_ptr<LiveContext>> contexts;
     std::vector<PlayingHold> playing;
+    std::vector<MicFeed> mics;
     std::vector<std::pair<ev::Persistent, std::string>> queuedEvents;
 };
 
@@ -32,216 +43,224 @@ LiveRegistry& registry() {
     return *r;
 }
 
-template <typename T>
-void pruneExpired(std::vector<std::weak_ptr<T>>& v) {
-    v.erase(std::remove_if(v.begin(), v.end(), [](const std::weak_ptr<T>& w) { return w.expired(); }),
-            v.end());
+template <typename Fn>
+void forEachContext(Fn&& fn) {
+    auto& contexts = registry().contexts;
+    for (size_t i = 0; i < contexts.size();) {
+        const LiveContextRef c = contexts[i].lock();
+        if (!c || c->graph->closed) {
+            contexts.erase(contexts.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        fn(*c);
+        ++i;
+    }
 }
 
-float at(const ParamRef& p, double t, float fallback) {
-    return p ? p->evaluate(t) : fallback;
-}
+}  // namespace
 
-float centsToRatio(float cents) {
-    return cents == 0.0f ? 1.0f : std::pow(2.0f, cents / 1200.0f);
-}
+// ---- LiveOutput -----------------------------------------------------------------
 
-bool differs(float a, float b) {
-    return std::fabs(a - b) > 1e-7f * std::max(1.0f, std::fabs(b));
-}
+LiveOutput::LiveOutput(const broaudio::Engine& engine, std::shared_ptr<Renderer> renderer)
+    : engine_(engine), renderer_(std::move(renderer)) {}
 
-void refreshSource(broaudio::Engine& e, LiveSource& s, double t) {
-    if (s.ended || s.id < 0) return;
-
-    float gain = at(s.ownGain, t, 1.0f);
-    for (const auto& g : s.pathGains) gain *= at(g, t, 1.0f);
-    gain *= unpannedGain(s, t);
-    const float pitch = at(s.pitch, t, 1.0f) * centsToRatio(at(s.detune, t, 0.0f));
-
-    if (s.kind == LiveSource::Kind::Voice) {
-        if (differs(gain, s.lastGain)) { e.setGain(s.id, gain); s.lastGain = gain; }
-        if (differs(pitch, s.lastPitch)) { e.setFrequency(s.id, pitch); s.lastPitch = pitch; }
-        const float pan = std::clamp(at(s.ownPan, t, 0.0f) + at(s.pathPan, t, 0.0f), -1.0f, 1.0f);
-        if (differs(pan, s.lastPan)) { e.setVoicePan(s.id, pan); s.lastPan = pan; }
-    } else {
-        if (differs(gain, s.lastGain)) { e.setPlaybackGain(s.id, gain); s.lastGain = gain; }
-        const float rate = pitch * s.rateScale;
-        if (differs(rate, s.lastPitch)) { e.setPlaybackRate(s.id, rate); s.lastPitch = rate; }
-        if (s.pathPan) {
-            const float pan = std::clamp(at(s.pathPan, t, 0.0f), -1.0f, 1.0f);
-            if (differs(pan, s.lastPan)) { e.setPlaybackPan(s.id, pan); s.lastPan = pan; }
+void LiveOutput::renderQuantum(WorkletRealm* realm, int64_t inputWaiting) {
+    const broaudio::Listener& l = engine_.listener();
+    const bromath::Vec3 pos = l.position(), forward = l.forward(), up = l.up();
+    const ListenerState listener{{pos.x, pos.y, pos.z}, {forward.x, forward.y, forward.z}, {up.x, up.y, up.z}};
+    renderer_->applyPublished();
+    const AudioBus* bus = renderer_->renderQuantum(listener, realm, inputWaiting);
+    float pairs[kRenderQuantum * 2] = {};
+    if (bus) {
+        const float* left = bus->channel(0);
+        const float* right = bus->channel(bus->channels > 1 ? 1 : 0);
+        for (int i = 0; i < kRenderQuantum; ++i) {
+            pairs[i * 2] = left[i];
+            pairs[i * 2 + 1] = right[i];
         }
     }
+    ring_.push(pairs, static_cast<size_t>(kRenderQuantum) * 2);
+}
 
-    if (s.position[0]) {
-        float p[3];
-        for (int i = 0; i < 3; ++i) p[i] = at(s.position[i], t, 0.0f);
-        if (!s.posWritten || differs(p[0], s.lastPos[0]) || differs(p[1], s.lastPos[1]) ||
-            differs(p[2], s.lastPos[2])) {
-            if (s.kind == LiveSource::Kind::Voice) e.setVoiceSpatialPosition(s.id, p[0], p[1], p[2]);
-            else e.setPlaybackSpatialPosition(s.id, p[0], p[1], p[2]);
-            std::copy(p, p + 3, s.lastPos);
-            s.posWritten = true;
+void LiveOutput::discard(int64_t frames) {
+    float pairs[kRenderQuantum * 2];
+    while (frames > 0) {
+        const size_t n = static_cast<size_t>(std::min<int64_t>(frames, kRenderQuantum));
+        if (ring_.pop(pairs, n * 2) == 0) return;
+        frames -= static_cast<int64_t>(n);
+    }
+}
+
+void LiveOutput::render(float* stereo, int frames, uint64_t start) {
+    const int driver = driver_.load(std::memory_order_acquire);
+    if (driver != kWorklet) {
+        const int64_t first = static_cast<int64_t>(start), end = first + frames;
+        if (renderer_->frame - queued() != first) {
+            // The beginning, or time the graph was not asked for: its clock is
+            // the engine's.
+            discard(queued());
+            renderer_->frame = first / kRenderQuantum * kRenderQuantum;
+            const int64_t skip = first - renderer_->frame;
+            if (skip > 0) {
+                renderQuantum(nullptr, end - renderer_->frame + 2 * kRenderQuantum);
+                discard(skip);
+            }
         }
+        // What came in for this block is there; what a quantum reads past the
+        // block's end is not, so inputs run two quanta late: one for that,
+        // and one more behind it, by which the graph knows they go on.
+        const auto inputWaiting = [&] { return end - renderer_->frame + 2 * kRenderQuantum; };
+        if (const auto scope = inline_.lock(); scope && queued() < frames) {
+            scope->runSync([&](WorkletRealm& realm) {
+                while (queued() < frames) {
+                    renderQuantum(&realm, inputWaiting());
+                    realm.endQuantum();
+                }
+            });
+        }
+        const int64_t want = driver == kHandingOver ? frames + kWorkletLead : frames;
+        while (queued() < want) renderQuantum(nullptr, inputWaiting());
+    }
+
+    float pairs[kRenderQuantum * 2];
+    int left = frames;
+    while (left > 0) {
+        const size_t want = static_cast<size_t>(std::min(left, kRenderQuantum)) * 2;
+        const size_t got = ring_.pop(pairs, want);
+        for (size_t i = 0; i < got; ++i) stereo[i] += pairs[i];
+        stereo += got;
+        left -= static_cast<int>(got / 2);
+        if (got < want) break;
+    }
+    if (left > 0) missed_.fetch_add(left, std::memory_order_release);
+    if (driver == kHandingOver) driver_.store(kWorklet, std::memory_order_release);
+}
+
+void LiveOutput::handOver() {
+    int callback = kCallback;
+    driver_.compare_exchange_strong(callback, kHandingOver, std::memory_order_acq_rel);
+}
+
+void LiveOutput::renderInline(std::weak_ptr<WorkletScope> scope) { inline_ = std::move(scope); }
+
+void LiveOutput::takeBack() {
+    inline_.reset();
+    driver_.store(kCallback, std::memory_order_release);
+}
+
+void LiveOutput::renderAhead(WorkletRealm& realm) {
+    if (driver_.load(std::memory_order_acquire) != kWorklet) return;
+    const int64_t missed = missed_.load(std::memory_order_acquire) - caughtUp_;
+    if (missed > 0) {
+        // The engine's clock went on without the graph: go on from the clock,
+        // with more in hand.
+        caughtUp_ += missed;
+        const int64_t past = quantumUp(missed);
+        const float silence[kRenderQuantum * 2] = {};
+        ring_.push(silence, static_cast<size_t>(past - missed) * 2);
+        renderer_->frame += past;
+        lead_ = std::min(lead_ + 512, kWorkletMaxLead);
+    }
+    while (queued() < lead_) {
+        renderQuantum(&realm, kAheadInput);
+        realm.endQuantum();
     }
 }
 
-void refreshFilter(broaudio::Engine& e, LiveFilter& f, double t) {
-    if (f.slot < 0) return;
-    const float freq = at(f.frequency, t, 350.0f) * centsToRatio(at(f.detune, t, 0.0f));
-    if (differs(freq, f.lastFrequency)) {
-        e.setFilterFrequency(f.slot, freq);
-        f.lastFrequency = freq;
+// ---- Contexts -------------------------------------------------------------------
+
+AudioGraph* contextGraph(Value context) {
+    if (const LiveContextRef live = liveContextOf(context)) return live->graph.get();
+    return offlineContextGraph(context);
+}
+
+AudioGraph& requireGraph(Value context, const char* who) {
+    AudioGraph* g = contextGraph(context);
+    if (!g) ev::throwTypeError(std::string(who) + ": the first argument must be a BaseAudioContext");
+    return *g;
+}
+
+int contextSampleRate(Value context) {
+    if (const AudioGraph* g = contextGraph(context)) return static_cast<int>(g->sampleRate());
+    auto* e = getAudioEngine();
+    return e ? e->sampleRate() : 48000;
+}
+
+LiveContextRef liveContextOf(Value context) {
+    const HostAudioContext* c = hostAudioContextOf(context);
+    return c ? c->live : nullptr;
+}
+
+bool otherLiveContexts(const LiveContextRef& than) {
+    bool any = false;
+    forEachContext([&](LiveContext& c) { any = any || &c != than.get(); });
+    return any;
+}
+
+LiveContextRef openLiveContext() {
+    auto c = std::make_shared<LiveContext>();
+    auto* e = getAudioEngine();
+    c->graph = std::make_unique<AudioGraph>(e ? e->sampleRate() : 48000, nullptr);
+    c->graph->destination()->edit().channelCountMode = NodeSettings::kModeExplicit;  // stereo
+    if (e) {
+        c->output = std::make_shared<LiveOutput>(*e, c->graph->renderer());
+        e->addGraphSource(c->output);
     }
+    registry().contexts.push_back(c);
+    return c;
 }
 
-// The targets a param drives on its own (one param, one engine setter).
-// Everything composite -- voice pitch/gain/pan, playback rate/gain/pan, the
-// filter cutoff, panner position -- is a LiveSource / LiveFilter's job.
-void applyDirectTarget(broaudio::Engine& e, const HostAudioParam& p, float v) {
-    if (p.targetId < 0) return;
-    switch (p.target) {
-        case AudioParamTarget::FilterQ:             e.setFilterQ(p.targetId, v); break;
-        case AudioParamTarget::FilterGain:          e.setFilterGain(p.targetId, v); break;
-        case AudioParamTarget::DelayTime:           e.setDelayTime(v); break;
-        case AudioParamTarget::VoiceAttack:         e.setAttackTime(p.targetId, v); break;
-        case AudioParamTarget::VoiceDecay:          e.setDecayTime(p.targetId, v); break;
-        case AudioParamTarget::VoiceSustain:        e.setSustainLevel(p.targetId, v); break;
-        case AudioParamTarget::VoiceRelease:        e.setReleaseTime(p.targetId, v); break;
-        case AudioParamTarget::VoicePitchBend:      e.setVoicePitchBend(p.targetId, v); break;
-        case AudioParamTarget::CompressorThreshold:
-            e.setBusCompressorThreshold(p.targetId, compressorThresholdLinear(v));
-            break;
-        case AudioParamTarget::CompressorRatio:     e.setBusCompressorRatio(p.targetId, v); break;
-        case AudioParamTarget::CompressorAttack:    e.setBusCompressorAttack(p.targetId, v * 1000.0f); break;
-        case AudioParamTarget::CompressorRelease:   e.setBusCompressorRelease(p.targetId, v * 1000.0f); break;
-        default: break;
-    }
+void closeLiveContext(const LiveContextRef& live) {
+    if (!live || live->graph->closed) return;
+    live->graph->closed = true;
+    if (auto* e = existingAudioEngine(); e && live->output) e->removeGraphSource(live->output.get());
 }
 
-} // namespace
-
-float unpannedGain(const LiveSource& s, double t) {
-    if (!s.mono || s.pathPan || s.position[0]) return 1.0f;
-    float left, right;
-    broaudio::panGains(std::clamp(at(s.ownPan, t, 0.0f), -1.0f, 1.0f), left, right);
-    return 1.0f / std::max(left, right);
+void holdPlayingSource(const GraphNodeRef& node, Value object) {
+    node->playing = true;
+    if (node->graph && node->graph->live()) registry().playing.push_back(PlayingHold{node, ev::Persistent(object)});
 }
 
-void syncAudioParamValue(HostAudioParam* p, float val) {
-    p->value = std::clamp(val, p->minValue, p->maxValue);
-    if (p->clock) return;  // an offline context's: its render reads it
-    workletParamChanged(p);
+void feedFromMic(const GraphNodeRef& node) {
     auto* e = getAudioEngine();
     if (!e) return;
-    applyDirectTarget(*e, *p, p->value);
-    refreshLiveParams(e->currentTime());
+    MicFeed feed;
+    feed.node = node;
+    feed.tap = e->addMicTap(broaudio::MicTapConfig{}, [ring = node->render->input->ring](const float* samples, int count) {
+        const size_t n = static_cast<size_t>(std::max(count, 0));
+        if (ring->availableWrite() >= n) ring->push(samples, n);
+    });
+    if (feed.tap != broaudio::kInvalidMicTapId) registry().mics.push_back(std::move(feed));
 }
 
-void paramTimelineChanged(const ParamRef& p) {
-    if (!p || p->clock) return;
-    workletParamChanged(p.get());
-    if (!p->timeline.empty()) noteAutomatedParam(p);
-    auto* e = getAudioEngine();
-    if (!e) return;
-    const double t = e->currentTime();
-    applyDirectTarget(*e, *p, p->evaluate(t));
-    refreshLiveParams(t);
-}
-
-void registerLiveSource(const std::shared_ptr<LiveSource>& src) {
-    auto& r = registry();
-    pruneExpired(r.sources);
-    r.sources.push_back(src);
-}
-
-void registerLiveFilter(const std::shared_ptr<LiveFilter>& filter) {
-    auto& r = registry();
-    pruneExpired(r.filters);
-    r.filters.push_back(filter);
-}
-
-void noteAutomatedParam(const ParamRef& param) {
-    if (!param) return;
-    auto& r = registry();
-    for (const auto& w : r.automated) {
-        if (w.lock() == param) return;
-    }
-    pruneExpired(r.automated);
-    r.automated.push_back(param);
-}
-
-void holdPlayingSource(const std::shared_ptr<LiveSource>& src, Value node) {
-    registry().playing.push_back(PlayingHold{src, ev::Persistent(node)});
-}
-
-void refreshLiveParams(double t) {
-    refreshMediaElementSources(t);
-    auto& r = registry();
-    if (r.sources.empty() && r.filters.empty() && r.automated.empty()) return;
-    auto* e = existingAudioEngine();
-    if (!e) return;
-
-    for (size_t i = 0; i < r.automated.size();) {
-        ParamRef p = r.automated[i].lock();
-        if (!p || p->timeline.empty()) {
-            r.automated.erase(r.automated.begin() + static_cast<std::ptrdiff_t>(i));
-            continue;
-        }
-        applyDirectTarget(*e, *p, p->evaluate(t));
-        ++i;
-    }
-    for (size_t i = 0; i < r.filters.size();) {
-        auto f = r.filters[i].lock();
-        if (!f) {
-            r.filters.erase(r.filters.begin() + static_cast<std::ptrdiff_t>(i));
-            continue;
-        }
-        refreshFilter(*e, *f, t);
-        ++i;
-    }
-    for (size_t i = 0; i < r.sources.size();) {
-        auto s = r.sources[i].lock();
-        if (!s || s->ended) {
-            r.sources.erase(r.sources.begin() + static_cast<std::ptrdiff_t>(i));
-            continue;
-        }
-        refreshSource(*e, *s, t);
-        ++i;
-    }
+void flushLiveGraphs() {
+    forEachContext([](LiveContext& c) { c.graph->flush(/*now=*/true); });
 }
 
 void tickLiveParams() {
     auto& r = registry();
-    auto* e = existingAudioEngine();
-    if (!e) return;
-    refreshLiveParams(e->currentTime());
-    if (!r.queuedEvents.empty()) {
-        auto queued = std::move(r.queuedEvents);
-        r.queuedEvents.clear();
-        for (auto& [target, type] : queued) dispatchTargetEvent(target.get(), type.c_str(), ev::undefined());
-    }
-    if (r.playing.empty()) return;
+    forEachContext([](LiveContext& c) { c.graph->tick(); });
+    tickMediaElementSources();
+    std::erase_if(r.mics, [](const MicFeed& m) {
+        const GraphNodeRef node = m.node.lock();
+        if (node && node->graph && !node->graph->closed) return false;
+        if (auto* e = existingAudioEngine()) e->removeMicTap(m.tap);
+        return true;
+    });
 
-    // Take the finished holds out first: an onended handler runs JS that
-    // may start another source onto this list.
+    // Handlers run JS, which may start another source or queue another event:
+    // take what there is out first.
+    auto queued = std::exchange(r.queuedEvents, {});
+    for (auto& [target, type] : queued) dispatchTargetEvent(target.get(), type.c_str(), ev::undefined());
+
     std::vector<ev::Persistent> ended;
-    for (size_t i = 0; i < r.playing.size();) {
-        LiveSource& s = *r.playing[i].source;
-        const auto state = s.kind == LiveSource::Kind::Playback ? e->getPlaybackState(s.id)
-                         : e->voiceOver(s.id)                   ? broaudio::Engine::PlaybackState::Finished
-                                                                : broaudio::Engine::PlaybackState::Playing;
-        if (state == broaudio::Engine::PlaybackState::Invalid ||
-            state == broaudio::Engine::PlaybackState::Finished) {
-            s.ended = true;
-            ended.push_back(std::move(r.playing[i].node));
-            r.playing.erase(r.playing.begin() + static_cast<std::ptrdiff_t>(i));
-        } else {
-            ++i;
-        }
-    }
-
-    // `onended`, then any addEventListener('ended', ...) listeners.
+    std::erase_if(r.playing, [&](PlayingHold& h) {
+        if (!h.node->graph || h.node->graph->closed) return true;
+        if (!h.node->render->ended.load(std::memory_order_acquire)) return false;
+        h.node->playing = false;
+        ended.push_back(std::move(h.object));
+        return true;
+    });
     for (auto& node : ended) dispatchTargetEvent(node.get(), "ended", ev::undefined());
 }
 
@@ -249,13 +268,17 @@ void queueTargetEvent(Value target, const char* type) {
     registry().queuedEvents.emplace_back(ev::Persistent(target), type);
 }
 
-void shutdownLiveParams() {
+void shutdownLiveGraphs() {
     auto& r = registry();
     r.playing.clear();
     r.queuedEvents.clear();
-    r.sources.clear();
-    r.filters.clear();
-    r.automated.clear();
+    if (auto* e = existingAudioEngine()) {
+        for (const MicFeed& m : r.mics) e->removeMicTap(m.tap);
+        for (const auto& w : r.contexts)
+            if (const LiveContextRef c = w.lock()) closeLiveContext(c);
+    }
+    r.mics.clear();
+    r.contexts.clear();
 }
 
-} // namespace broaudio::api
+}  // namespace broaudio::api

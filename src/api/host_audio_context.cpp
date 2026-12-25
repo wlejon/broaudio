@@ -9,6 +9,8 @@ namespace broaudio::api {
 
 HostClass g_audioContextClass;
 
+HostAudioContext::~HostAudioContext() { closeLiveContext(live); }
+
 void hostAudioContextDtor(void* p) {
     delete static_cast<HostAudioContext*>(p);
 }
@@ -22,41 +24,55 @@ HostAudioContext* hostAudioContextOf(Value v) {
 
 Value makeAudioContextValue() {
     auto* ctx = new HostAudioContext();
-    ctx->state = "running";
+    ctx->live = openLiveContext();
     auto* e = getAudioEngine();
     if (e) e->setMasterPaused(false);
     ObjectBuilder b(g_audioContextClass.make(ctx, hostAudioContextDtor));
 
-    b.set("destination", makeDestinationNodeValue());
-    b.set("listener", makeListenerValue());
+    b.set("destination", makeDestinationNodeValue(b.get()));
+    b.set("listener", makeListenerValue(*contextGraph(b.get())));
     b.set("onstatechange", ev::null());
 
     return b.get();
 }
 
 // The node factories and decodeAudioData: BaseAudioContext's members, on
-// AudioContext and OfflineAudioContext alike. On an offline context each
-// node is made under its OfflineNodeScope: it takes nothing from the engine
-// and joins that context's graph (host_audio_offline.cpp).
+// AudioContext and OfflineAudioContext alike.
 void decorateBaseAudioContextMembers(ObjectBuilder& b) {
     b.accessor("audioWorklet", [](Value self, std::span<const Value>) { return audioWorkletOf(self); });
-    b.def("createGain", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeGainNodeValue());
-    });
+    const auto factory = [&b](const char* name, Value (*make)(Value context, Value options)) {
+        b.def(name, 0, [name, make](Value self, std::span<const Value>) {
+            requireGraph(self, name);
+            return make(self, ev::undefined());
+        });
+    };
+    factory("createGain", makeGainNodeValue);
+    factory("createOscillator", makeOscillatorNodeValue);
+    factory("createConstantSource", makeConstantSourceNodeValue);
+    factory("createBufferSource", makeAudioBufferSourceNodeValue);
+    factory("createBiquadFilter", makeBiquadFilterNodeValue);
+    factory("createAnalyser", makeAnalyserNodeValue);
+    factory("createPanner", makePannerNodeValue);
+    factory("createStereoPanner", makeStereoPannerNodeValue);
+    factory("createDynamicsCompressor", makeDynamicsCompressorNodeValue);
+    factory("createWaveShaper", makeWaveShaperNodeValue);
+    factory("createConvolver", makeConvolverNodeValue);
 
-    b.def("createOscillator", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        // The receiver is a plain copy: unwrap it before the node allocates.
-        HostAudioContext* ctx = hostAudioContextOf(self_);
-        Value oscVal = makeOscillatorNodeValue();
-        if (ctx) {
-            HostOscillatorNode* osc = oscOf(oscVal);
-            if (osc && osc->voiceId >= 0) {
-                ctx->voiceIds.push_back(osc->voiceId);
-            }
-        }
-        return scope.finish(oscVal);
+    b.def("createDelay", 1, [](Value self, std::span<const Value> a) {
+        requireGraph(self, "createDelay");
+        return makeDelayNodeValue(self, hasArg(a, 0) ? numAt(a, 0) : 1.0);
+    });
+    b.def("createChannelSplitter", 1, [](Value self, std::span<const Value> a) {
+        requireGraph(self, "createChannelSplitter");
+        return makeChannelSplitterNodeValue(self, hasArg(a, 0) ? numAt(a, 0) : 6.0);
+    });
+    b.def("createChannelMerger", 1, [](Value self, std::span<const Value> a) {
+        requireGraph(self, "createChannelMerger");
+        return makeChannelMergerNodeValue(self, hasArg(a, 0) ? numAt(a, 0) : 6.0);
+    });
+    b.def("createIIRFilter", 2, [](Value self, std::span<const Value> a) {
+        requireGraph(self, "createIIRFilter");
+        return makeIIRFilterNodeValue(self, a.empty() ? ev::undefined() : a[0], a.size() < 2 ? ev::undefined() : a[1]);
     });
 
     b.def("createPeriodicWave", 3, [](Value, std::span<const Value> a) -> Value {
@@ -73,27 +89,7 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
             !readFloatArrayArg(a[1], FloatArrayArg::Float32OrPlain, "createPeriodicWave: imag", imag)) {
             return ev::undefined();
         }
-        // Web Audio requires equal lengths; the shorter half is zero-padded
-        // instead, as `new PeriodicWave` does.
-        size_t count = std::max(real.size(), imag.size());
-        real.resize(count, 0.0f);
-        imag.resize(count, 0.0f);
-        return makePeriodicWaveValue(real.data(), imag.data(), static_cast<int>(count), disableNorm);
-    });
-
-    b.def("createBiquadFilter", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeBiquadFilterNodeValue());
-    });
-
-    b.def("createAnalyser", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeAnalyserNodeValue());
-    });
-
-    b.def("createBufferSource", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeAudioBufferSourceNodeValue());
+        return makePeriodicWaveValue(std::move(real), std::move(imag), disableNorm);
     });
 
     b.def("createBuffer", 3, [](Value self_, std::span<const Value> a) {
@@ -103,49 +99,6 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
         // (no resampling), not a fixed 44100.
         int sr = hasArg(a, 2) ? i32At(a, 2) : contextSampleRate(self_);
         return makeAudioBufferValue(ch, len, sr);
-    });
-
-    b.def("createPanner", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makePannerNodeValue());
-    });
-
-    b.def("createStereoPanner", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeStereoPannerNodeValue());
-    });
-
-    b.def("createDelay", 1, [](Value self_, std::span<const Value> a) {
-        double maxTime = !a.empty() ? numAt(a, 0) : 1.0;
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeDelayNodeValue(maxTime));
-    });
-
-    b.def("createDynamicsCompressor", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeDynamicsCompressorNodeValue());
-    });
-
-    b.def("createWaveShaper", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeWaveShaperNodeValue());
-    });
-
-    b.def("createConvolver", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeConvolverNodeValue());
-    });
-
-    b.def("createChannelSplitter", 1, [](Value self_, std::span<const Value> a) {
-        int outputs = !a.empty() ? i32At(a, 0) : 6;
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeChannelSplitterNodeValue(outputs));
-    });
-
-    b.def("createChannelMerger", 1, [](Value self_, std::span<const Value> a) {
-        int inputs = !a.empty() ? i32At(a, 0) : 6;
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeChannelMergerNodeValue(inputs));
     });
 
     // decodeAudioData
@@ -396,13 +349,11 @@ void decorateAudioContextProto(ObjectBuilder& b) {
             ctx->state = "closed";
             queueTargetEvent(self_, "statechange");
             closeAudioWorklet(self_);
+            ctx = hostAudioContextOf(self_);
+            closeLiveContext(ctx->live);
+            // The engine is every context's: it rests with the last.
             auto* e = getAudioEngine();
-            if (e) {
-                for (int vid : ctx->voiceIds) {
-                    e->stopVoice(vid, 0.0);
-                    e->removeVoice(vid);
-                }
-                ctx->voiceIds.clear();
+            if (e && !otherLiveContexts(ctx->live)) {
                 e->stopMicCapture();
                 e->stopRecording();
                 e->setMasterPaused(true);
@@ -417,10 +368,6 @@ void decorateAudioContextProto(ObjectBuilder& b) {
     decorateBaseAudioContextMembers(b);
 
     registerAudioContextMedia(b);
-
-    b.def("createMediaElementSource", 1, [](Value, std::span<const Value> a) -> Value {
-        return makeMediaElementSourceNodeValue(a.empty() ? ev::undefined() : a[0]);
-    });
 
     b.def("createVoiceAllocator", 1, [](Value, std::span<const Value> a) {
         return makeVoiceAllocatorValue(a.empty() ? 16 : i32At(a, 0));
@@ -800,161 +747,26 @@ void installAudioGlobals() {
         decorateAudioContextProto);
     g_audioContextClass.alias("webkitAudioContext");
 
-    // 2. AudioNode & AudioParam
-    g_audioNodeClass.install("AudioNode", 0, nullptr, decorateAudioNodeProto);
+    // 2. The nodes, their params and AudioBuffer
+    installAudioNodeGlobals();
     installAudioParamClass();
-
-    // 2b. AudioDestinationNode (`ctx.destination`; not constructible from JS)
-    g_audioDestinationNodeClass.install("AudioDestinationNode", 0, nullptr,
-                                        decorateAudioDestinationNodeProto);
-    g_audioDestinationNodeClass.inherit(g_audioNodeClass);
-
-    // 3. GainNode
-    g_gainNodeClass.install("GainNode", 0,
-        [](Value, std::span<const Value>) { return makeGainNodeValue(); },
-        nullptr);
-    g_gainNodeClass.inherit(g_audioNodeClass);
-
-    // 4. OscillatorNode
-    g_oscillatorNodeClass.install("OscillatorNode", 0,
-        [](Value, std::span<const Value>) { return makeOscillatorNodeValue(); },
-        decorateOscillatorNodeProto);
-    g_oscillatorNodeClass.inherit(g_audioNodeClass);
-
-    // 5. AudioBuffer
     installAudioBufferClass();
-
-    // 6. AudioBufferSourceNode
-    g_audioBufferSourceNodeClass.install("AudioBufferSourceNode", 0,
-        [](Value, std::span<const Value>) { return makeAudioBufferSourceNodeValue(); },
-        decorateAudioBufferSourceNodeProto);
-    g_audioBufferSourceNodeClass.inherit(g_audioNodeClass);
-
-    // 7. BiquadFilterNode
-    g_biquadFilterNodeClass.install("BiquadFilterNode", 0,
-        [](Value, std::span<const Value>) { return makeBiquadFilterNodeValue(); },
-        decorateBiquadFilterNodeProto);
-    g_biquadFilterNodeClass.inherit(g_audioNodeClass);
-
-    // 8. AnalyserNode
-    g_analyserNodeClass.install("AnalyserNode", 0,
-        [](Value, std::span<const Value>) { return makeAnalyserNodeValue(); },
-        decorateAnalyserNodeProto);
-    g_analyserNodeClass.inherit(g_audioNodeClass);
-
-    // 9. PannerNode & StereoPannerNode
-    g_pannerNodeClass.install("PannerNode", 0,
-        [](Value, std::span<const Value>) { return makePannerNodeValue(); },
-        decoratePannerNodeProto);
-    g_pannerNodeClass.inherit(g_audioNodeClass);
-
-    g_stereoPannerNodeClass.install("StereoPannerNode", 0,
-        [](Value, std::span<const Value>) { return makeStereoPannerNodeValue(); },
-        decorateStereoPannerNodeProto);
-    g_stereoPannerNodeClass.inherit(g_audioNodeClass);
-
-    // 10. DelayNode
-    g_delayNodeClass.install("DelayNode", 0,
-        [](Value, std::span<const Value> a) {
-            double maxDelay = a.empty() ? 1.0 : numAt(a, 0);
-            return makeDelayNodeValue(maxDelay);
-        },
-        decorateDelayNodeProto);
-    g_delayNodeClass.inherit(g_audioNodeClass);
-
-    // 11. DynamicsCompressorNode
-    g_dynamicsCompressorNodeClass.install("DynamicsCompressorNode", 0,
-        [](Value, std::span<const Value>) { return makeDynamicsCompressorNodeValue(); },
-        decorateDynamicsCompressorNodeProto);
-    g_dynamicsCompressorNodeClass.inherit(g_audioNodeClass);
-
-    // 12. WaveShaperNode
-    g_waveShaperNodeClass.install("WaveShaperNode", 0,
-        [](Value, std::span<const Value>) { return makeWaveShaperNodeValue(); },
-        decorateWaveShaperNodeProto);
-    g_waveShaperNodeClass.inherit(g_audioNodeClass);
-
-    // 13. ConvolverNode
-    g_convolverNodeClass.install("ConvolverNode", 0,
-        [](Value, std::span<const Value>) { return makeConvolverNodeValue(); },
-        decorateConvolverNodeProto);
-    g_convolverNodeClass.inherit(g_audioNodeClass);
-
-    // 14. ChannelSplitterNode & ChannelMergerNode
-    g_channelSplitterNodeClass.install("ChannelSplitterNode", 0,
-        [](Value, std::span<const Value> a) {
-            int outputs = a.empty() ? 6 : i32At(a, 0);
-            return makeChannelSplitterNodeValue(outputs);
-        },
-        decorateChannelSplitterNodeProto);
-    g_channelSplitterNodeClass.inherit(g_audioNodeClass);
-
-    g_channelMergerNodeClass.install("ChannelMergerNode", 0,
-        [](Value, std::span<const Value> a) {
-            int inputs = a.empty() ? 6 : i32At(a, 0);
-            return makeChannelMergerNodeValue(inputs);
-        },
-        decorateChannelMergerNodeProto);
-    g_channelMergerNodeClass.inherit(g_audioNodeClass);
-
-    // 14b. OfflineAudioContext and the nodes only it makes
-    // (host_audio_offline.cpp).
+    installAudioSourceGlobals();
+    installAudioFilterGlobals();
+    installAudioAnalyserGlobals();
+    installAudioSpatialGlobals();
+    installAudioEffectGlobals();
     installOfflineAudioGlobals();
 
-    // 15. PeriodicWave
-    g_periodicWaveClass.install("PeriodicWave", 0,
-        [](Value, std::span<const Value> a) {
-            // Two forms: Web Audio's `new PeriodicWave(ctx, {real, imag,
-            // disableNormalization})`, and the positional
-            // `new PeriodicWave(real, imag, {disableNormalization})`.
-            // The halves are copied out, so a later property read (which may
-            // allocate) cannot leave them stale. A missing half (or undefined
-            // / null) is empty; any other non-array is a TypeError.
-            std::vector<float> rStorage, iStorage;
-            auto half = [](Value v, const char* what, std::vector<float>& out) {
-                if (ev::isUndefined(v) || ev::isNull(v)) return true;
-                return readFloatArrayArg(v, FloatArrayArg::Float32OrPlain, what, out);
-            };
-            ev::Persistent options;
-            if (!a.empty() && hostAudioContextOf(a[0])) {
-                if (a.size() >= 2 && ev::isObject(a[1])) {
-                    options.set(a[1]);
-                    ev::Persistent real(ev::getProperty(options.get(), "real"));
-                    if (!half(real.get(), "PeriodicWave: options.real", rStorage)) return ev::undefined();
-                    ev::Persistent imag(ev::getProperty(options.get(), "imag"));
-                    if (!half(imag.get(), "PeriodicWave: options.imag", iStorage)) return ev::undefined();
-                }
-            } else {
-                if (!half(a.empty() ? ev::undefined() : a[0], "PeriodicWave: real", rStorage) ||
-                    !half(a.size() >= 2 ? a[1] : ev::undefined(), "PeriodicWave: imag", iStorage)) {
-                    return ev::undefined();
-                }
-                if (a.size() >= 3 && ev::isObject(a[2])) options.set(a[2]);
-            }
-            const size_t rCount = rStorage.size(), iCount = iStorage.size();
-            bool disableNorm = false;
-            if (ev::isObject(options.get())) {
-                Value dn = ev::getProperty(options.get(), "disableNormalization");
-                if (!ev::isUndefined(dn)) disableNorm = ev::toBool(dn);
-            }
-            // A shorter (or missing) half is zero-padded to the longer one;
-            // makePeriodicWaveValue reads `count` values from each.
-            size_t count = std::max(rCount, iCount);
-            rStorage.resize(count, 0.0f);
-            iStorage.resize(count, 0.0f);
-            return makePeriodicWaveValue(rStorage.data(), iStorage.data(),
-                                         static_cast<int>(count), disableNorm);
-        },
-        decoratePeriodicWaveProto);
-
-    // 16. Synth & Sequencer Globals
+    // 3. MediaStream, AudioWorklet, the synth and the sequencer
     installAudioSynthGlobals();
+    installAudioMediaStreamGlobals();
     installAudioMediaElementGlobals();
     installAudioWorkletGlobals();
     installAudioSequencerGlobals();
     installAudioVerifiedDspGlobals();
 
-    // 17. getUserMedia: starts engine mic capture and resolves with a
+    // 4. getUserMedia: starts engine mic capture and resolves with a
     // MediaStream (for createMediaStreamSource), or rejects with
     // Error("Failed to access microphone"). Installed as the global
     // `__nativeGetUserMedia` and, when the realm already has a `navigator`,

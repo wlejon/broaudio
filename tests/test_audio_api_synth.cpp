@@ -226,6 +226,29 @@ static void test_play() {
 }
 
 static void test_loops_and_impulses() {
+    runScript("reconfigureSynth sets what it names and keeps the rest", withPrelude(R"JS(
+        const g = ctx.createSynthGraph({ layers: { a: { gain: 0, nodes: { o: { type: 'osc', freq: 200, gain: 0.5 } }, output: 'o' } } });
+        const level = () => { ctx.renderBlock(2048); const d = ctx.renderBlock(4096); let p = 0, z = 0; for (let i = 1; i < d.length; i++) { p = Math.max(p, Math.abs(d[i])); if (d[i - 1] < 0 && d[i] >= 0) z++; } return [p, z * ctx.sampleRate / d.length]; };
+        const id = ctx.playSynth(g, { persistent: true });
+        const threw = (fn) => { try { fn(); } catch (e) { return e; } return null; };
+        if (level()[0] > 1e-4) throw new Error("silent as made");
+        if (ctx.reconfigureSynth(id, { 'a.gain': 0.5 }) !== true) throw new Error("reconfigured");
+        const one = level();
+        if (!(one[0] > 0.02) || Math.abs(one[1] - 200) > 15) throw new Error("its gain set: " + one);
+        ctx.reconfigureSynth(id, { 'o.freq': 800 });
+        const two = level();
+        if (Math.abs(two[0] / one[0] - 1) > 0.1 || Math.abs(two[1] - 800) > 15) throw new Error("its pitch set, its gain kept: " + two + " after " + one);
+        const e = threw(() => ctx.reconfigureSynth(id, { 'o.nothing': 1 }));
+        if (!(e instanceof TypeError) || !e.message.includes("params.o.nothing")) throw new Error("an unknown name: " + e);
+        if (!(threw(() => ctx.reconfigureSynth(id, g, {})) instanceof TypeError)) throw new Error("a graph for params");
+        const loop = ctx.playSynth(g, { loop: { length: 0.5 } });
+        if (!(threw(() => ctx.reconfigureSynth(loop, { 'a.gain': 1 })) instanceof TypeError)) throw new Error("a loop");
+        if (ctx.reconfigureSynth(123456, { 'a.gain': 1 }) !== false) throw new Error("an unknown id");
+        ctx.stopClip(id); ctx.stopClip(loop);
+        ctx.renderBlock(4096);
+        return "SUCCESS";
+    )JS"));
+
     runScript("loops, impulses and short-clip loudness", withPrelude(R"JS(
         const rattle = new SynthGraph({ nodes: {
             r: { type: "impulses", shape: "decay", rate: 14, jitter: 0.5, length: 0.004, ampJitter: 0.4 },

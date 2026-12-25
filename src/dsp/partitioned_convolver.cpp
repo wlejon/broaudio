@@ -171,6 +171,16 @@ void PartitionedConvolver::processWet(const float* inL, const float* inR,
     }
 }
 
+void PartitionedConvolver::processBlock(const float* inL, const float* inR, float* outL, float* outR)
+{
+    const size_t bytes = static_cast<size_t>(B_) * sizeof(float);
+    std::memcpy(time_[0].data() + B_, inL, bytes);
+    std::memcpy(time_[1].data() + B_, inR, bytes);
+    processBlock();
+    std::memcpy(outL, outBlk_[0].data(), bytes);
+    std::memcpy(outR, outBlk_[1].data(), bytes);
+}
+
 void PartitionedConvolver::processInterleaved(float* buf, int n, ParamRamp& mix)
 {
     float* curL = time_[0].data() + B_;

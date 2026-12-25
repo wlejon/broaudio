@@ -1,46 +1,61 @@
+// AnalyserNode: the graph's thread keeps the latest samples of what it hears,
+// and the spectrum is made here when a script asks.
+
 #include "host_audio_internal.h"
+
+#include <numbers>
 
 namespace broaudio::api {
 
+namespace {
+
 HostClass g_analyserNodeClass;
 
-void hostAnalyserDtor(void* p) {
-    delete static_cast<HostAnalyserNode*>(p);
-}
+constexpr int kMostFft = 32768;
 
-// The latest `n` samples of what the analyser taps (source: 0 output,
-// 1 mic, 2 both), into `dst`.
-static void readAnalyserSource(const HostAnalyserNode* analyser, float* dst, int n) {
-    auto* e = getAudioEngine();
-    if (!e || n <= 0) return;
-    if (analyser->source == 2) {
-        if (analyser->hasConnectedInput && analyser->inputTapBuffer) {
-            analyser->inputTapBuffer->readLatest(dst, n);
-        } else {
-            e->outputBuffer().readLatest(dst, n);
-        }
-        if (!e->isMicMuted()) {
-            std::vector<float> mic(static_cast<size_t>(n), 0.0f);
-            e->micBuffer().readLatest(mic.data(), n);
-            for (int i = 0; i < n; i++) dst[i] += mic[i];
-        }
-        return;
-    }
-    if (analyser->source == 1) {
-        e->micBuffer().readLatest(dst, n);
-        return;
-    }
-    if (analyser->hasConnectedInput && analyser->inputTapBuffer) {
-        analyser->inputTapBuffer->readLatest(dst, n);
-    } else {
+// The latest `n` samples of what the analyser reads (its `source`: 0 what is
+// connected, 1 the microphone, 2 both).
+void readAnalyserSource(const HostAnalyserNode* analyser, float* dst, int n) {
+    const AudioGraph* graph = analyser->graph();
+    auto* e = existingAudioEngine();
+    if (graph && (!graph->live() || graph->hears(*analyser->node))) {
+        if (analyser->source != 1) analyser->node->render->analysis->readLatest(dst, n);
+    } else if (e && analyser->source != 1) {
+        // Nothing is connected: the engine's whole output.
         e->outputBuffer().readLatest(dst, n);
     }
+    if (!e || analyser->source == 0 || (analyser->source == 2 && e->isMicMuted())) return;
+    std::vector<float> mic(static_cast<size_t>(n), 0.0f);
+    e->micBuffer().readLatest(mic.data(), n);
+    for (int i = 0; i < n; ++i) dst[i] += mic[static_cast<size_t>(i)];
 }
 
-void decorateMediaStreamSourceNodeProto(ObjectBuilder&) {
-    // connect(analyser) -> analyser.source = 1 is handled by the shared
-    // AudioNode.connect (see decorateAudioNodeProto).
+// Web Audio's smoothed spectrum of the latest fftSize samples: fftSize / 2
+// magnitudes, made once for each time the clock shows.
+const std::vector<float>& spectrumOf(HostAnalyserNode& analyser) {
+    const int n = analyser.fftSize;
+    const size_t half = static_cast<size_t>(n) / 2;
+    std::vector<float>& mags = analyser.smoothedMagnitudes;
+    const double now = analyser.graph() ? analyser.graph()->now() : 0.0;
+    if (mags.size() != half) mags.assign(half, 0.0f);
+    // (The microphone's sound comes in without the clock.)
+    else if (analyser.source == 0 && now == analyser.analysedAt) return mags;
+    analyser.analysedAt = now;
+
+    std::vector<float> real(static_cast<size_t>(n), 0.0f), imag(static_cast<size_t>(n), 0.0f);
+    readAnalyserSource(&analyser, real.data(), n);
+    for (int i = 0; i < n; ++i) {
+        const double at = 2.0 * std::numbers::pi * i / n;
+        real[static_cast<size_t>(i)] *= static_cast<float>(0.42 - 0.5 * std::cos(at) + 0.08 * std::cos(2.0 * at));
+    }
+    broaudio::fft(real.data(), imag.data(), n);
+    const float keep = analyser.smoothingTimeConstant;
+    for (size_t k = 0; k < half; ++k)
+        mags[k] = keep * mags[k] + (1.0f - keep) * std::hypot(real[k], imag[k]) / static_cast<float>(n);
+    return mags;
 }
+
+float toDecibels(float magnitude) { return 20.0f * std::log10(magnitude); }
 
 void decorateAnalyserNodeProto(ObjectBuilder& b) {
     b.accessor("source",
@@ -70,7 +85,7 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
                    if (sz >= 32 && sz <= 32768 && (sz & (sz - 1)) == 0) {
                        analyser->fftSize = sz;
                    } else {
-                       ev::throwRangeError("AnalyserNode.fftSize must be a power of 2 between 32 and 32768");
+                       throwDomException("IndexSizeError", "AnalyserNode.fftSize must be a power of 2 between 32 and 32768");
                    }
                    return ev::undefined();
                });
@@ -89,7 +104,9 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
                [](Value self_, std::span<const Value> a) {
                    HostAnalyserNode* analyser = analyserOf(self_);
                    if (!analyser) return ev::undefined();
-                   analyser->minDecibels = static_cast<float>(numAt(a, 0));
+                   const float v = static_cast<float>(numAt(a, 0));
+                   if (!(v < analyser->maxDecibels)) throwDomException("IndexSizeError", "AnalyserNode.minDecibels must be under maxDecibels");
+                   analyser->minDecibels = v;
                    return ev::undefined();
                });
 
@@ -102,7 +119,9 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
                [](Value self_, std::span<const Value> a) {
                    HostAnalyserNode* analyser = analyserOf(self_);
                    if (!analyser) return ev::undefined();
-                   analyser->maxDecibels = static_cast<float>(numAt(a, 0));
+                   const float v = static_cast<float>(numAt(a, 0));
+                   if (!(v > analyser->minDecibels)) throwDomException("IndexSizeError", "AnalyserNode.maxDecibels must be over minDecibels");
+                   analyser->maxDecibels = v;
                    return ev::undefined();
                });
 
@@ -115,7 +134,9 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
                [](Value self_, std::span<const Value> a) {
                    HostAnalyserNode* analyser = analyserOf(self_);
                    if (!analyser) return ev::undefined();
-                   analyser->smoothingTimeConstant = static_cast<float>(std::clamp(numAt(a, 0), 0.0, 1.0));
+                   const double v = numAt(a, 0);
+                   if (!(v >= 0.0 && v <= 1.0)) throwDomException("IndexSizeError", "AnalyserNode.smoothingTimeConstant must be in 0..1");
+                   analyser->smoothingTimeConstant = static_cast<float>(v);
                    return ev::undefined();
                });
 
@@ -125,35 +146,10 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
         ev::TypedArrayInfo info = outArrayArg(a.empty() ? ev::undefined() : a[0], ev::elements::Float32,
                                               "AnalyserNode.getFloatFrequencyData: array", "a Float32Array");
         if (!info) return ev::undefined();
-
-        int n = analyser->fftSize;
-        int halfN = n / 2;
-        std::vector<float> real(n, 0.0f), imag(n, 0.0f);
-        readAnalyserSource(analyser, real.data(), n);
-
-        for (int i = 0; i < n; i++) {
-            float w = 0.42f - 0.5f * std::cos(2.0f * static_cast<float>(M_PI) * i / (n - 1))
-                            + 0.08f * std::cos(4.0f * static_cast<float>(M_PI) * i / (n - 1));
-            real[i] *= w;
-        }
-
-        broaudio::fft(real.data(), imag.data(), n);
-
-        if (analyser->smoothedMagnitudes.size() != static_cast<size_t>(halfN)) {
-            analyser->smoothedMagnitudes.assign(halfN, -100.0f);
-        }
-
-        float sm = std::clamp(analyser->smoothingTimeConstant, 0.0f, 1.0f);
-        std::vector<float> outData(halfN);
-        for (int i = 0; i < halfN; i++) {
-            float mag = std::sqrt(real[i] * real[i] + imag[i] * imag[i]) / (n / 2.0f);
-            float db = (mag > 1e-6f) ? 20.0f * std::log10(mag) : -100.0f;
-            analyser->smoothedMagnitudes[i] = sm * analyser->smoothedMagnitudes[i] + (1.0f - sm) * db;
-            outData[i] = analyser->smoothedMagnitudes[i];
-        }
-
-        size_t count = std::min(static_cast<size_t>(info.elementCount), static_cast<size_t>(halfN));
-        std::memcpy(info.data, outData.data(), count * sizeof(float));
+        const std::vector<float>& mags = spectrumOf(*analyser);
+        const size_t count = std::min(static_cast<size_t>(info.elementCount), mags.size());
+        auto* out = reinterpret_cast<float*>(info.data);
+        for (size_t k = 0; k < count; ++k) out[k] = toDecibels(mags[k]);
         return ev::undefined();
     });
 
@@ -163,41 +159,12 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
         ev::TypedArrayInfo info = outArrayArg(a.empty() ? ev::undefined() : a[0], ev::elements::Uint8,
                                               "AnalyserNode.getByteFrequencyData: array", "a Uint8Array");
         if (!info) return ev::undefined();
-
-        int n = analyser->fftSize;
-        int halfN = n / 2;
-        std::vector<float> real(n, 0.0f), imag(n, 0.0f);
-        readAnalyserSource(analyser, real.data(), n);
-
-        for (int i = 0; i < n; i++) {
-            float w = 0.42f - 0.5f * std::cos(2.0f * static_cast<float>(M_PI) * i / (n - 1))
-                            + 0.08f * std::cos(4.0f * static_cast<float>(M_PI) * i / (n - 1));
-            real[i] *= w;
-        }
-
-        broaudio::fft(real.data(), imag.data(), n);
-
-        if (analyser->smoothedMagnitudes.size() != static_cast<size_t>(halfN)) {
-            analyser->smoothedMagnitudes.assign(halfN, -100.0f);
-        }
-
-        float sm = std::clamp(analyser->smoothingTimeConstant, 0.0f, 1.0f);
-        float minDb = analyser->minDecibels;
-        float maxDb = analyser->maxDecibels;
-        float range = (maxDb > minDb) ? (maxDb - minDb) : 1.0f;
-
-        std::vector<uint8_t> outData(halfN);
-        for (int i = 0; i < halfN; i++) {
-            float mag = std::sqrt(real[i] * real[i] + imag[i] * imag[i]) / (n / 2.0f);
-            float db = (mag > 1e-6f) ? 20.0f * std::log10(mag) : -100.0f;
-            analyser->smoothedMagnitudes[i] = sm * analyser->smoothedMagnitudes[i] + (1.0f - sm) * db;
-            float norm = (analyser->smoothedMagnitudes[i] - minDb) / range;
-            norm = std::clamp(norm, 0.0f, 1.0f);
-            outData[i] = static_cast<uint8_t>(norm * 255.0f);
-        }
-
-        size_t count = std::min(static_cast<size_t>(info.elementCount), static_cast<size_t>(halfN));
-        std::memcpy(info.data, outData.data(), count);
+        const std::vector<float>& mags = spectrumOf(*analyser);
+        const size_t count = std::min(static_cast<size_t>(info.elementCount), mags.size());
+        const float least = analyser->minDecibels, range = analyser->maxDecibels - least;
+        auto* out = reinterpret_cast<uint8_t*>(info.data);
+        for (size_t k = 0; k < count; ++k)
+            out[k] = static_cast<uint8_t>(std::clamp(255.0f / range * (toDecibels(mags[k]) - least), 0.0f, 255.0f));
         return ev::undefined();
     });
 
@@ -230,8 +197,7 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
 
         std::vector<uint8_t> outData(n);
         for (int i = 0; i < n; i++) {
-            float s = std::clamp(real[i], -1.0f, 1.0f);
-            outData[i] = static_cast<uint8_t>((s * 0.5f + 0.5f) * 255.0f);
+            outData[i] = static_cast<uint8_t>(std::clamp(128.0f * (1.0f + real[i]), 0.0f, 255.0f));
         }
 
         size_t count = std::min(static_cast<size_t>(info.elementCount), static_cast<size_t>(n));
@@ -240,11 +206,17 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
     });
 }
 
-Value makeAnalyserNodeValue() {
-    auto* analyser = new HostAnalyserNode();
-    analyser->base.nodeType = AudioNodeType::Analyser;
-    analyser->inputTapBuffer = std::make_shared<broaudio::AnalysisBuffer>(16384);
-    return g_analyserNodeClass.make(analyser, hostAnalyserDtor);
+}  // namespace
+
+Value makeAnalyserNodeValue(Value context, Value) {
+    auto render = std::make_shared<RenderNode>(AudioNodeType::Analyser, 1, 1);
+    render->analysis = std::make_shared<broaudio::AnalysisBuffer>(kMostFft);
+    return makeAudioNode(context, g_analyserNodeClass, std::make_unique<HostAnalyserNode>(), std::move(render));
+}
+
+void installAudioAnalyserGlobals() {
+    installNodeClass(g_analyserNodeClass, "AnalyserNode", makeAnalyserNodeValue, decorateAnalyserNodeProto,
+                     {"fftSize", "maxDecibels", "minDecibels", "smoothingTimeConstant"});
 }
 
 } // namespace broaudio::api

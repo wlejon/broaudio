@@ -62,11 +62,10 @@ static std::string withPrelude(const char* body) {
     return std::string("(function() {") + kPrelude + body + "\n})()";
 }
 
-// DynamicsCompressorNode.threshold is dB; the bus compressor takes a linear
-// level. The node's -24 dB default used to reach the bus as -24, which the
-// bus clamps to 0 -- a compressor that squashes everything.
-static void test_compressor_units() {
-    runScript("DynamicsCompressorNode params reach the master compressor in its units", withPrelude(R"JS(
+// A DynamicsCompressorNode works on what is connected to it, with Web Audio's
+// defaults and units; the engine's own master compressor is another thing.
+static void test_compressor() {
+    runScript("DynamicsCompressorNode", withPrelude(R"JS(
         const comp = ctx.createDynamicsCompressor();
         near(comp.threshold.value, -24, 1e-6, "threshold default (dB)");
         near(comp.threshold.minValue, -100, 1e-6, "threshold min");
@@ -78,45 +77,29 @@ static void test_compressor_units() {
         near(comp.ratio.maxValue, 20, 1e-6, "ratio max");
         near(comp.attack.value, 0.003, 1e-6, "attack default (s)");
         near(comp.release.value, 0.25, 1e-6, "release default (s)");
+        expect(comp.reduction === 0, "nothing reduced yet: " + comp.reduction);
 
-        comp.threshold.value = -12;
-        comp.connect(ctx.destination);
-        expect(ctx.getBusCompressorEnabled(0), "connect enables the master compressor");
-        near(ctx.getBusCompressorThreshold(0), Math.pow(10, -12 / 20), 1e-4, "-12 dB as a linear level");
-        near(ctx.getBusCompressorRatio(0), 12, 1e-4, "ratio");
-        near(ctx.getBusCompressorAttack(0), 3, 1e-3, "attack in ms");
-        near(ctx.getBusCompressorRelease(0), 250, 1e-3, "release in ms");
-
-        // A started path binds the params to the master bus: later sets and
-        // automation reach it, in the bus's units.
         const osc = ctx.createOscillator();
-        osc.connect(comp);
+        osc.connect(comp).connect(ctx.destination);
         osc.start();
-        near(ctx.getBusCompressorThreshold(0), Math.pow(10, -12 / 20), 1e-4, "start() keeps the threshold linear");
-        comp.threshold.value = -40;
-        near(ctx.getBusCompressorThreshold(0), Math.pow(10, -40 / 20), 1e-5, "live threshold set");
-        comp.threshold.setValueAtTime(-6, 0);
-        near(ctx.getBusCompressorThreshold(0), Math.pow(10, -6 / 20), 1e-4, "threshold automation");
-        comp.release.value = 0.5;
-        near(ctx.getBusCompressorRelease(0), 500, 1e-3, "live release in ms");
-        ctx.renderBlock(1024);
+        ctx.renderBlock(8192);
+        expect(!ctx.getBusCompressorEnabled(0), "the master bus's own compressor is left alone");
+        const deep = comp.reduction;
+        expect(deep < -6, "a full-scale tone is reduced: " + deep);
+        comp.threshold.value = 0;
+        comp.knee.value = 0;
+        for (let k = 0; k < 24; k++) ctx.renderBlock(4096);
+        near(comp.reduction, 0, 0.5, "not over a threshold of 0 dB, once released");
         osc.stop();
         comp.disconnect();
-        expect(!ctx.getBusCompressorEnabled(0), "disconnect disables it");
         ctx.renderBlock(1024);
         return "SUCCESS";
     )JS"));
 }
 
-// A BiquadFilterNode owns a master filter slot, but creating one must not
-// change the sound: the slot runs only while the node is connected.
-static void test_biquad_off_until_connected() {
-    runScript("BiquadFilterNode filters only while connected", withPrelude(R"JS(
-        function enabledSlots() {
-            let n = 0;
-            for (let s = 0; s < 4; s++) if (ctx.getBusFilterEnabled(0, s)) n++;
-            return n;
-        }
+// A filter filters what is connected to it and nothing beside it.
+static void test_biquad_on_its_own_path() {
+    runScript("BiquadFilterNode filters its own path", withPrelude(R"JS(
         function level() {
             ctx.renderBlock(4096);
             return peak(ctx.renderBlock(4096), 0, 4096);
@@ -128,19 +111,17 @@ static void test_biquad_off_until_connected() {
         const open = level();
         expect(open > 1e-3, "5 kHz tone audible: " + open);
 
-        const before = enabledSlots();
         const f = ctx.createBiquadFilter();       // lowpass 350 Hz
-        expect(enabledSlots() === before, "creating the node leaves its slot off");
-        near(level() / open, 1, 0.1, "creating a lowpass leaves a 5 kHz tone alone");
-
         f.connect(ctx.destination);
-        expect(enabledSlots() === before + 1, "connect() switches the slot on");
+        near(level() / open, 1, 0.01, "a lowpass beside it leaves the tone alone");
+        osc.disconnect();
+        osc.connect(f);
         const cut = level();
-        expect(cut < open * 0.25, "connected, the lowpass cuts 5 kHz: " + cut + " vs " + open);
-
+        expect(cut < open * 0.25, "through the lowpass, 5 kHz is cut: " + cut + " vs " + open);
         f.disconnect();
-        expect(enabledSlots() === before, "disconnect() switches it off again");
-        near(level() / open, 1, 0.1, "disconnected, the tone is back");
+        expect(level() < 1e-4, "and gone with the filter's own connection");
+        osc.connect(ctx.destination);
+        near(level() / open, 1, 0.01, "past the filter, the tone is back");
         osc.stop();
         ctx.renderBlock(4096);
         return "SUCCESS";
@@ -195,12 +176,11 @@ static void test_typed_array_args() {
         ctx.createPeriodicWave([0, 1], [0, 0]);
         ctx.createPeriodicWave(new Float32Array([0, 1, 0.5]), new Float32Array([0, 0]));
         rejects("new PeriodicWave(ctx, {real})", (x) => new PeriodicWave(ctx, { real: x, imag: [0, 0] }));
-        rejects("new PeriodicWave(real, imag)", (x) => new PeriodicWave(x, [0, 0]));
+        expectThrows(() => new PeriodicWave([0, 1], [0, 0]), TypeError, "new PeriodicWave without a context");
         const pw = new PeriodicWave(ctx, { real: [0, 1], imag: [0, 0], disableNormalization: true });
         const osc = ctx.createOscillator();
         osc.setPeriodicWave(pw);
         osc.setPeriodicWave(new PeriodicWave(ctx, { imag: [0, 1] }));
-        osc.setPeriodicWave(new PeriodicWave([0, 1], [0, 0]));
 
         const ws = ctx.createWaveShaper();
         rejects("WaveShaper curve", (x) => { ws.curve = x; });
@@ -323,6 +303,7 @@ static void test_source_levels() {
             return s;
         };
         ctx.masterGain = 1;
+        for (let k = 0; k < 12; k++) ctx.renderBlock(4096);   // the limiter lets go of what came before
         near(heard(() => ctx.createOscillator()), 1, 0.01, "an oscillator");
         near(heard(buffer(1)), 1, 0.01, "a mono buffer");
         near(heard(buffer(2)), 1, 0.01, "a stereo buffer");
@@ -338,22 +319,19 @@ static void test_start_stop_same_tick() {
         osc.connect(ctx.destination);
         osc.start();
         osc.stop();
-        ctx.renderBlock(4096);                     // the 40 ms release runs out
         const tail = peak(ctx.renderBlock(4096), 0, 4096);
         expect(tail < 1e-3, "start+stop in one tick left the voice sounding: " + tail);
 
-        // A noteOff followed by a noteOn in one tick still retriggers.
-        const v = ctx.createOscillator();
-        v.connect(ctx.destination);
-        v.start();
+        // On a voice, a noteOff followed by a noteOn in one tick retriggers.
+        const id = ctx.createVoice();
+        ctx.startVoice(id);
         ctx.renderBlock(1024);
-        v.stop();
-        const id = v.voiceId;
-        ctx.startVoice(id);                        // restart after the release was issued
+        ctx.stopVoice(id);
+        ctx.startVoice(id);
         ctx.renderBlock(4096);
         const held = peak(ctx.renderBlock(4096), 0, 4096);
         expect(held > 1e-2, "a start after a stop in one tick keeps the note: " + held);
-        v.stop();
+        ctx.removeVoice(id);
         ctx.renderBlock(4096);
         return "SUCCESS";
     )JS"));
@@ -440,26 +418,23 @@ static void test_buffer_source_stop_and_ended() {
     )JS"));
 }
 
-// A buffer source's start() binds Delay / DynamicsCompressor params to the
-// master bus, as an oscillator's does: later sets reach the bus.
-static void test_buffer_source_binds_master_effects() {
-    runScript("AudioBufferSourceNode start binds delay and compressor params live", withPrelude(R"JS(
-        const b = ctx.createBuffer(1, sr, sr);
-        const src = ctx.createBufferSource();
+// Delay and compressor on one source's path: heard there, and live.
+static void test_effects_on_a_path() {
+    runScript("DelayNode delays its own path", withPrelude(R"JS(
+        const b = ctx.createBuffer(1, 64, sr);
+        b.getChannelData(0).fill(0.5);
+        const src = ctx.createBufferSource(), delay = ctx.createDelay(2);
         src.buffer = b;
-        const delay = ctx.createDelay(2);
-        const comp = ctx.createDynamicsCompressor();
-        delay.delayTime.value = 0.2;
-        src.connect(delay).connect(comp).connect(ctx.destination);
-        const before = ctx.getBusDelayTime(0);
+        delay.delayTime.value = 2048 / sr;
+        src.connect(delay).connect(ctx.destination);
+        const before = ctx.getBusDelayEnabled(0);
         src.start();
-        delay.delayTime.value = 0.4;
-        near(ctx.getBusDelayTime(0) / before, 2, 0.01, "delayTime is live on the master bus");
-        comp.ratio.value = 4;
-        near(ctx.getBusCompressorRatio(0), 4, 1e-4, "compressor ratio is live on the master bus");
-        src.stop();
+        const out = ctx.renderBlock(4096);
+        expect(peak(out, 0, 2040) < 1e-4, "nothing before the delay: " + peak(out, 0, 2040));
+        // (The master limiter looks ahead, so the output is a little later.)
+        expect(peak(out, 2048, 2048 + 64 + 512) > 0.05, "the burst after it");
+        expect(ctx.getBusDelayEnabled(0) === before, "the master bus's own delay is left alone");
         delay.disconnect();
-        comp.disconnect();
         ctx.renderBlock(1024);
         return "SUCCESS";
     )JS"));
@@ -580,6 +555,9 @@ static void test_analyser_sees_live_source() {
         const p = peakHz(an);
         expect(p.db > -60, "analyser sees the oscillator: peak " + p.db + " dB");
         near(p.hz, 2000, 100, "analyser peak frequency");
+        // Web Audio's level: half the tone's own by the FFT, times the window's 0.42.
+        near(p.db, 20 * Math.log10(0.42 / 2), 1.5, "a full-scale tone's level");
+        expectThrows(() => { an.fftSize = 1000; }, Error, "fftSize 1000");
         const td = new Float32Array(an.fftSize);
         an.getFloatTimeDomainData(td);
         expect(peak(td, 0, td.length) > 1e-2, "time-domain data carries the tone");
@@ -617,14 +595,14 @@ int main() {
     {
         ev::RealmScope scope(realm);
         broaudio::api::installAudio();
-        test_compressor_units();
-        test_biquad_off_until_connected();
+        test_compressor();
+        test_biquad_on_its_own_path();
         test_typed_array_args();
         test_validation_and_defaults();
         test_source_levels();
         test_start_stop_same_tick();
         test_buffer_source_stop_and_ended();
-        test_buffer_source_binds_master_effects();
+        test_effects_on_a_path();
         test_analyser_sees_live_source();
         installForger();
         test_wrong_receiver();

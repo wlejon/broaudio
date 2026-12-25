@@ -118,6 +118,8 @@ struct SynthVoiceData {
     bool pushExcitation(const SynthExcitation& ev) noexcept;
     // Recompute per-layer k[] from `t` on control thread and publish lock-free.
     void publishReconfigure(const SynthGraphData& g, const SynthTrigger& t);
+    void publishParams(const SynthGraphData& g, std::span<const std::pair<int, float>> changed);
+    void publishConstants(const SynthGraphData& g);  // of `values`, which is the control thread's
     // Apply staged reconfigure on audio thread if ready.
     void pollReconfigure();
     // Clear resonator/filter/delay state on audio thread when requested (preserves exciteRing).

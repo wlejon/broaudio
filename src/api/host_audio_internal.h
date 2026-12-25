@@ -4,6 +4,7 @@
 #include "host_class.h"
 #include "object_builder.h"
 #include "host_audio_args.h"
+#include "host_audio_graph.h"
 
 #include <broaudio/dsp/biquad.h>
 #include <broaudio/dsp/delay.h>
@@ -37,6 +38,9 @@
 
 namespace broaudio::api {
 
+struct LiveContext;
+using LiveContextRef = std::shared_ptr<LiveContext>;
+
 inline constexpr uint32_t kHostAudioContextTag       = 0x41435458u; // 'ACTX'
 inline constexpr uint32_t kHostAudioNodeTag          = 0x414E4F44u; // 'ANOD'
 inline constexpr uint32_t kHostAudioParamTag         = 0x41504152u; // 'APAR'
@@ -47,156 +51,34 @@ inline constexpr uint32_t kHostModMatrixTag          = 0x4D4F444Du; // 'MODM'
 inline constexpr uint32_t kHostMidiInputTag          = 0x4D494449u; // 'MIDI'
 inline constexpr uint32_t kHostSequenceTag           = 0x53455155u; // 'SEQU'
 inline constexpr uint32_t kHostMediaStreamTag        = 0x4D535452u; // 'MSTR'
-inline constexpr uint32_t kHostMediaStreamNodeTag    = 0x4D534E44u; // 'MSND'
 
 struct HostAudioContext {
     uint32_t tag = kHostAudioContextTag;
     std::string state = "running";
-    std::vector<int> voiceIds;
+    LiveContextRef live;
+    ~HostAudioContext();
 };
 
-enum class AudioNodeType : uint8_t {
-    Destination = 0,
-    Gain,
-    Oscillator,
-    BiquadFilter,
-    Analyser,
-    BufferSource,
-    Panner,
-    StereoPanner,
-    Delay,
-    DynamicsCompressor,
-    WaveShaper,
-    Convolver,
-    ChannelSplitter,
-    ChannelMerger,
-    MediaStreamSource,
-    MediaElementSource,
-    MediaStreamDestination,
-    ConstantSource,
-    IIRFilter,
-    AudioWorklet,
-    Generic,
-};
-
-// An OfflineAudioContext's clock (host_audio_offline.cpp): the time its
-// rendering has reached. Shared by the context and every param made for it,
-// which schedule against it rather than the engine's clock.
-struct OfflineClock {
-    double time = 0.0;
-};
-
-// A node's state between an offline render's quanta (its phase, filter
-// memory, delay line, ...): host_audio_offline_graph.cpp owns the type.
-struct OfflineNodeState;
-
-// A node's native half. It holds no JS values: what a node references in JS
-// (its connect() targets, callbacks) lives as properties on its own JS
-// object, where the collector traces it, so a cycle through a node (a
-// feedback loop, a callback closing over the node) is collectable. See
-// connectTargetsOf.
+// An AudioNode's native half: its place in its context's graph
+// (host_audio_graph.h), where its settings, params and edges are. A kind that
+// a script can ask about more than the graph needs to know has a struct of its
+// own. None holds JS values: what a node references in JS (callbacks, its
+// buffer) lives as properties on its own JS object, where the collector traces
+// it.
 struct HostAudioNode {
     uint32_t tag = kHostAudioNodeTag;
-    AudioNodeType nodeType = AudioNodeType::Generic;
-    // Made by an OfflineAudioContext: rendered by its graph
-    // (host_audio_offline_graph.cpp), never by the engine.
-    bool offline = false;
-    // The channel mixing of the node's inputs (Web Audio's channelCount,
-    // channelCountMode, channelInterpretation), which the offline graph
-    // follows. 0 = max / speakers.
-    enum : uint8_t { kModeMax = 0, kModeClampedMax = 1, kModeExplicit = 2 };
-    uint32_t channelCount = 2;
-    uint8_t channelCountMode = kModeMax;
-    bool discrete = false;
-    // The output and input of each connect() edge, in the order of the
-    // node's `_targets` (output << 16 | input; 0 for an AudioParam's).
-    std::vector<uint32_t> targetPorts;
-    std::shared_ptr<OfflineNodeState> offlineState;
+    GraphNodeRef node;
+
+    HostAudioNode() = default;
+    HostAudioNode(const HostAudioNode&) = delete;
+    HostAudioNode& operator=(const HostAudioNode&) = delete;
+    // In the sweep: tells the graph, touches no JS.
+    virtual ~HostAudioNode();
+
+    AudioNodeType kind() const { return node->render->kind; }
+    AudioGraph* graph() const { return node->graph; }
+    const ParamRef& param(size_t i) const { return node->params[i]; }
 };
-
-enum class AudioParamTarget : uint8_t {
-    Generic = 0,
-    Gain,
-    VoiceFrequency,
-    VoiceDetune,
-    VoicePan,
-    FilterFrequency,
-    FilterQ,
-    FilterGain,
-    PlaybackRate,
-    PlaybackDetune,
-    FilterDetune,
-    DelayTime,
-    Pan,
-    PannerPositionX,
-    PannerPositionY,
-    PannerPositionZ,
-    PannerOrientationX,
-    PannerOrientationY,
-    PannerOrientationZ,
-    CompressorThreshold,
-    CompressorKnee,
-    CompressorRatio,
-    CompressorAttack,
-    CompressorRelease,
-    VoiceAttack,
-    VoiceDecay,
-    VoiceSustain,
-    VoiceRelease,
-    VoicePitchBend,
-};
-
-enum class ParamEventType : uint8_t {
-    SetValue,
-    LinearRamp,
-    ExponentialRamp,
-    SetTarget,
-    SetValueCurve,
-};
-
-struct ParamTimelineEvent {
-    ParamEventType type = ParamEventType::SetValue;
-    double time = 0.0;
-    double duration = 0.0;
-    float value = 0.0f;
-    float timeConstant = 0.0f;
-    std::vector<float> curve;
-};
-
-// An AudioParam's state. Shared ownership: the JS AudioParam object's handle
-// holds one reference and every node (or live source) that reads the param
-// holds another, so a node never reads a param the collector has freed — a
-// script can delete or overwrite `node.gain` without leaving the node
-// pointing at nothing.
-struct HostAudioParam {
-    AudioParamTarget target = AudioParamTarget::Generic;
-    int targetId = -1;
-    float value = 1.0f;
-    float defaultValue = 1.0f;
-    float minValue = -3.402823466e+38f;
-    float maxValue = 3.402823466e+38f;
-    // k-rate params (a buffer source's playbackRate and detune, a panner's
-    // ...) are evaluated once per render quantum, the rest per sample.
-    bool kRate = false;
-    // An offline context's param: scheduled against that context's clock.
-    std::shared_ptr<const OfflineClock> clock;
-
-    // The time a schedule call counts as "now".
-    double now() const;
-
-    std::vector<ParamTimelineEvent> timeline;
-
-    float evaluate(double t) const;
-    void addSetValue(float val, double startTime);
-    void addLinearRamp(float val, double endTime);
-    void addExponentialRamp(float val, double endTime);
-    void addSetTarget(float target, double startTime, float timeConstant);
-    void addSetValueCurve(const float* data, size_t count, double startTime, double duration);
-    void cancelScheduledValues(double cancelTime);
-    void cancelAndHoldAtTime(double cancelTime);
-};
-
-using ParamRef = std::shared_ptr<HostAudioParam>;
 
 // What an AudioParam JS object's handle carries.
 struct HostAudioParamHandle {
@@ -212,114 +94,44 @@ struct HostAudioParamHandle {
 };
 
 // ---------------------------------------------------------------------------
-// Live params (host_audio_live.cpp)
+// The live graphs (host_audio_live.cpp)
 //
-// Engine state that is a function of AudioParams -- a voice's frequency is
-// frequency * 2^(detune/1200), its gain the product of its own gain and every
-// GainNode on its path, a filter slot's cutoff frequency * 2^(detune/1200) --
-// is recomputed from the params whenever one changes and on every tick, so
-// value sets and scheduled automation reach sources that are already
-// playing. Automation is evaluated at control rate: once per host tick
-// (tickAsyncJobs) and once per 128-frame render quantum inside
-// ctx.renderBlock; the engine's parameter smoothers interpolate between.
+// An AudioContext's graph is a source of the engine's mix: the audio callback
+// renders it (host_audio_live.h), and the JS thread publishes what a script
+// changed when its turn is over, on every tick and before ctx.renderBlock.
 // ---------------------------------------------------------------------------
 
-// A playing (or, for an oscillator, playable) source and the params that
-// shape it. Built by start()'s graph walk; the path fields describe the
-// nodes downstream of the source (gains multiply, the stereo pan and panner
-// position apply). Holds no JS values.
-struct LiveSource {
-    enum class Kind : uint8_t { Voice, Playback };
-    Kind kind = Kind::Voice;
-    int id = -1;             // engine voice id / playback id
-    ParamRef pitch;          // oscillator frequency / buffer playbackRate
-    ParamRef detune;         // cents on top of pitch
-    float rateScale = 1.0f;  // playback: buffer sample rate / engine rate
-    bool mono = true;        // one channel, which the engine pans into two
-    ParamRef ownGain;        // oscillator's own gain param
-    ParamRef ownPan;         // oscillator's own pan param
-    std::vector<ParamRef> pathGains;
-    ParamRef pathPan;        // a StereoPannerNode's pan on the path
-    ParamRef position[3];    // a PannerNode's position on the path
-    bool ended = false;
-    // Last values written, so a refresh that changes nothing writes nothing.
-    float lastGain = -1.0f, lastPitch = -1.0f, lastPan = -2.0f;
-    float lastPos[3] = {0.0f, 0.0f, 0.0f};
-    bool posWritten = false;
-};
+// A context's graph by its JS object, AudioContext's or OfflineAudioContext's;
+// null for anything else.
+AudioGraph* contextGraph(Value context);
+// The same; a TypeError in `who`'s name for anything else.
+AudioGraph& requireGraph(Value context, const char* who);
+// The sample rate a context renders at; the engine's for anything else.
+int contextSampleRate(Value context);
 
-// What a source's gain is multiplied by on its way to the engine. The engine
-// pans every mono source with equal power, 3 dB down in the centre; that is a
-// panner node's sound, and a source with none on its path plays at full level.
-float unpannedGain(const LiveSource& s, double t);
-
-// A BiquadFilterNode's slot: cutoff = frequency * 2^(detune/1200).
-struct LiveFilter {
-    int slot = -1;
-    ParamRef frequency;
-    ParamRef detune;
-    float lastFrequency = -1.0f;
-};
-
-// DynamicsCompressorNode.threshold is in dB, as Web Audio defines it; the
-// engine's bus compressor takes its threshold as a linear amplitude (0..1).
-inline float compressorThresholdLinear(float thresholdDb) {
-    return std::pow(10.0f, thresholdDb / 20.0f);
-}
-
-// While an OfflineAudioContext's factory makes a node (host_audio_offline.cpp):
-// that context's clock, else null. The node and param makers read it: an
-// offline node takes nothing from the engine (no voice, no filter slot) and
-// its params schedule on the clock and drive no engine state.
-std::shared_ptr<const OfflineClock> offlineCreationClock();
-
-// Registration. The registry keeps weak references (the node owns its
-// LiveSource / LiveFilter) except for playing sources, below.
-void registerLiveSource(const std::shared_ptr<LiveSource>& src);
-void registerLiveFilter(const std::shared_ptr<LiveFilter>& filter);
-// A param got a timeline: evaluate it every tick until the timeline empties.
-void noteAutomatedParam(const ParamRef& param);
-// A param's timeline was edited: note it for per-tick evaluation and apply
-// its value at the current time. Leaves `param->value` (the value the
-// timeline's first ramp starts from) alone.
-void paramTimelineChanged(const ParamRef& param);
-// A buffer source or oscillator that started playing: the registry holds it (and roots its
-// JS node, as Web Audio keeps a playing source alive) until its playback ends
-// or is stopped, then calls the node's `onended` on the next tick.
-void holdPlayingSource(const std::shared_ptr<LiveSource>& src, Value node);
-// Recompute and write every live source, filter and automated param at
-// engine time `t`. Never runs JS.
-void refreshLiveParams(double t);
-// refreshLiveParams(now), then dispatch `onended` for finished sources
-// (runs JS). What the host tick and renderBlock call.
+LiveContextRef openLiveContext();
+void closeLiveContext(const LiveContextRef& live);
+// Whether another AudioContext is open.
+bool otherLiveContexts(const LiveContextRef& than);
+// A source of a live graph that has begun: it counts as playing, and its JS
+// node is held, as Web Audio keeps a playing source alive, until it has ended;
+// then `ended` is fired at it. Nothing for an offline graph's.
+void holdPlayingSource(const GraphNodeRef& node, Value object);
+// The microphone's captured frames into `node`'s input, until it is gone.
+void feedFromMic(const GraphNodeRef& node);
+// Every live graph's changes to its renderer now, whether or not this turn of
+// the program is over.
+void flushLiveGraphs();
+// Once per host tick, and after ctx.renderBlock: the graphs' own upkeep,
+// queued events, `ended` of the sources that have. Runs JS.
 void tickLiveParams();
-// Drop the playing holds without running JS (shutdownAudio).
-void shutdownLiveParams();
+// Drop every live graph and hold without running JS (shutdownAudio).
+void shutdownLiveGraphs();
 // The engine if one exists, without creating the default one.
 broaudio::Engine* existingAudioEngine();
 
-struct HostGainNode {
-    HostAudioNode base;
-    ParamRef gainParam;
-};
-
-struct HostOscillatorNode {
-    HostAudioNode base;
-    int voiceId = -1;
+struct HostOscillatorNode : HostAudioNode {
     std::string type = "sine";
-    bool started = false;
-    bool stopped = false;
-    ParamRef frequencyParam;
-    ParamRef detuneParam;
-    ParamRef gainParam;
-    ParamRef panParam;
-    std::shared_ptr<LiveSource> live;  // registered at creation: the voice exists from then
-    // start() / stop() times (an offline node's schedule) and the custom
-    // wave setPeriodicWave gave it.
-    double startTime = -1.0;
-    double stopTime = 1e300;
-    std::vector<float> waveReal, waveImag;
-    bool waveNormalize = true;
 };
 
 struct HostPeriodicWave {
@@ -327,33 +139,19 @@ struct HostPeriodicWave {
     std::vector<float> real;
     std::vector<float> imag;
     bool disableNormalization = false;
-    std::shared_ptr<broaudio::WavetableBank> wavetable;
 };
 
-struct HostBiquadFilterNode {
-    HostAudioNode base;
-    int slot = -1;
-    std::string type = "lowpass";
-    ParamRef frequencyParam;
-    ParamRef detuneParam;
-    ParamRef qParam;
-    ParamRef gainParam;
-    std::shared_ptr<LiveFilter> live;
-};
-
-struct HostAnalyserNode {
-    HostAudioNode base;
+struct HostAnalyserNode : HostAudioNode {
     int fftSize = 2048;
     float minDecibels = -100.0f;
     float maxDecibels = -30.0f;
     float smoothingTimeConstant = 0.8f;
-    // What the analyser taps: 0 = engine output, 1 = microphone, 2 = both
-    // summed (mic only while it is not muted). A MediaStreamAudioSourceNode
-    // connect()ed to the analyser sets 1; the `source` property sets any.
+    // What it reads: 0 = what is connected to it, and with nothing connected
+    // the engine's whole output; 1 = the microphone; 2 = both summed (the
+    // microphone only while it is not muted).
     int source = 0;
     std::vector<float> smoothedMagnitudes;
-    std::shared_ptr<broaudio::AnalysisBuffer> inputTapBuffer;
-    bool hasConnectedInput = false;
+    double analysedAt = -1.0;  // the context time they were made at
 };
 
 // An AudioBuffer's host copy. Shared like HostAudioParam: the JS object's
@@ -363,6 +161,8 @@ struct HostAudioBuffer {
     int length = 0;
     int sampleRate = 48000;
     std::vector<std::vector<float>> channels;
+    // The contents as a node last took them (bufferPcm).
+    std::shared_ptr<const PcmData> pcm;
 };
 
 using BufferRef = std::shared_ptr<HostAudioBuffer>;
@@ -381,100 +181,13 @@ struct HostAudioBufferHandle {
     std::vector<ev::Persistent> channelViews;
 };
 
-struct HostAudioBufferSourceNode {
-    HostAudioNode base;
-    BufferRef buffer;
-    ParamRef playbackRateParam;
-    ParamRef detuneParam;
-    bool loop = false;
-    double loopStart = 0.0;
-    double loopEnd = 0.0;
-    int clipId = -1;
-    int playbackId = -1;
-    int playSampleRate = 0;  // the started buffer's rate: loop points are converted with it
-    bool started = false;
-    bool stopped = false;
-    std::shared_ptr<LiveSource> live;  // set by start()
-    // start(when, offset, duration) and stop(when), for an offline node.
-    double startTime = -1.0;
-    double startOffset = 0.0;
-    double startDuration = -1.0;  // none
-    double stopTime = 1e300;
-};
-
-// ConstantSourceNode (an offline context's): `offset` on its output while
-// started.
-struct HostConstantSourceNode {
-    HostAudioNode base;
-    ParamRef offsetParam;
-    bool started = false;
-    double startTime = -1.0;
-    double stopTime = 1e300;
-};
-
-// IIRFilterNode (an offline context's): the coefficients as given.
-struct HostIIRFilterNode {
-    HostAudioNode base;
-    std::vector<double> feedforward, feedback;
-};
-
-struct HostPannerNode {
-    HostAudioNode base;
-    std::string panningModel = "equalpower";
-    std::string distanceModel = "inverse";
-    float refDistance = 1.0f;
-    float maxDistance = 10000.0f;
-    float rolloffFactor = 1.0f;
-    float coneInnerAngle = 360.0f;
-    float coneOuterAngle = 360.0f;
-    float coneOuterGain = 0.0f;
-    float posX = 0.0f, posY = 0.0f, posZ = 0.0f;
-    float orientX = 1.0f, orientY = 0.0f, orientZ = 0.0f;
-    ParamRef positionParams[3];     // positionX / Y / Z
-    ParamRef orientationParams[3];  // orientationX / Y / Z
-};
-
-struct HostStereoPannerNode {
-    HostAudioNode base;
-    ParamRef panParam;
-    float pan = 0.0f;
-};
-
-struct HostDelayNode {
-    HostAudioNode base;
-    ParamRef delayTimeParam;
-    double maxDelayTime = 1.0;
-};
-
-struct HostDynamicsCompressorNode {
-    HostAudioNode base;
-    ParamRef thresholdParam;
-    ParamRef kneeParam;
-    ParamRef ratioParam;
-    ParamRef attackParam;
-    ParamRef releaseParam;
-    float reduction = 0.0f;
-    float envelope = 0.0f;
-};
-
-struct HostWaveShaperNode {
-    HostAudioNode base;
-    std::vector<float> curve;
-    std::string oversample = "none";
-};
-
-struct HostConvolverNode {
-    HostAudioNode base;
-    BufferRef buffer;
+struct HostConvolverNode : HostAudioNode {
     bool normalize = true;
 };
 
-// A source's start() reaching a master-bus effect node (Delay, Dynamics-
-// Compressor, WaveShaper, Convolver): switch the bus effect on from the
-// node's params at engine time `t`, and bind a Delay's / compressor's params
-// to the master bus so later sets and automation reach it live. Any other
-// node type is ignored. (host_audio_nodes.cpp)
-void engageMasterEffect(broaudio::Engine& eng, HostAudioNode* node, double t);
+struct HostWaveShaperNode : HostAudioNode {
+    std::string oversample = "none";
+};
 
 // Fire event `type` at a node or context: its `on<type>` property, then the
 // listeners added with addEventListener, each called with this = the target
@@ -487,16 +200,6 @@ void decorateEventTargetMembers(ObjectBuilder& b);
 // Fire `type` at `target` on the next tick (tickLiveParams), as the context's
 // statechange is queued after the change it reports.
 void queueTargetEvent(Value target, const char* type);
-
-struct HostChannelSplitterNode {
-    HostAudioNode base;
-    int numberOfOutputs = 6;
-};
-
-struct HostChannelMergerNode {
-    HostAudioNode base;
-    int numberOfInputs = 6;
-};
 
 struct HostVoiceAllocator {
     uint32_t tag = kHostVoiceAllocatorTag;
@@ -529,10 +232,6 @@ struct HostMediaStream {
     uint32_t tag = kHostMediaStreamTag;
 };
 
-struct HostMediaStreamAudioSourceNode {
-    HostAudioNode base;
-};
-
 // ---------------------------------------------------------------------------
 // HostClass Declarations (extern)
 // ---------------------------------------------------------------------------
@@ -542,56 +241,27 @@ extern HostClass g_audioDestinationNodeClass;
 extern HostClass g_audioParamClass;
 extern HostClass g_audioContextClass;
 extern HostClass g_audioBufferClass;
-extern HostClass g_gainNodeClass;
-extern HostClass g_oscillatorNodeClass;
 extern HostClass g_periodicWaveClass;
-extern HostClass g_biquadFilterNodeClass;
-extern HostClass g_analyserNodeClass;
-extern HostClass g_audioBufferSourceNodeClass;
-extern HostClass g_pannerNodeClass;
-extern HostClass g_stereoPannerNodeClass;
-extern HostClass g_delayNodeClass;
-extern HostClass g_dynamicsCompressorNodeClass;
-extern HostClass g_waveShaperNodeClass;
-extern HostClass g_convolverNodeClass;
-extern HostClass g_channelSplitterNodeClass;
-extern HostClass g_channelMergerNodeClass;
 extern HostClass g_voiceAllocatorClass;
 extern HostClass g_modMatrixClass;
 extern HostClass g_midiInputClass;
 extern HostClass g_sequenceClass;
 extern HostClass g_mediaStreamClass;
-extern HostClass g_mediaStreamAudioSourceNodeClass;
-extern HostClass g_mediaElementAudioSourceNodeClass;
 
 // ---------------------------------------------------------------------------
 // Destructors
 // ---------------------------------------------------------------------------
 
 void hostAudioContextDtor(void* p);
-void hostAudioNodeDtor(void* p);
+void hostAudioNodeDtor(void* p);  // every node class's
 void hostAudioParamDtor(void* p);
 void hostAudioBufferDtor(void* p);
-void hostGainDtor(void* p);
-void hostOscillatorDtor(void* p);
 void hostPeriodicWaveDtor(void* p);
-void hostBiquadFilterDtor(void* p);
-void hostAnalyserDtor(void* p);
-void hostAudioBufferSourceDtor(void* p);
-void hostPannerDtor(void* p);
-void hostStereoPannerDtor(void* p);
-void hostDelayDtor(void* p);
-void hostDynamicsCompressorDtor(void* p);
-void hostWaveShaperDtor(void* p);
-void hostConvolverDtor(void* p);
-void hostChannelSplitterDtor(void* p);
-void hostChannelMergerDtor(void* p);
 void hostVoiceAllocatorDtor(void* p);
 void hostModMatrixDtor(void* p);
 void hostMidiInputDtor(void* p);
 void hostSequenceDtor(void* p);
 void hostMediaStreamDtor(void* p);
-void hostMediaStreamAudioSourceNodeDtor(void* p);
 
 // ---------------------------------------------------------------------------
 // Unwrap Helpers
@@ -607,96 +277,93 @@ BufferRef hostAudioBufferRef(Value v);
 // undefined when there is none (never asked for, or `v` is not an
 // AudioBuffer). Allocates nothing.
 Value audioBufferChannelView(Value v, int ch);
+// The contents of AudioBuffer `v` now, as a node takes them; the last taken
+// when nothing changed since. Null when `v` is not one. Allocates nothing in
+// the JS heap.
+std::shared_ptr<const PcmData> bufferPcm(Value v);
 HostPeriodicWave* hostPeriodicWaveOf(Value v);
 
-template <typename T>
+template <typename T = HostAudioNode>
 T* nodeOfKind(Value v, AudioNodeType kind) {
     HostAudioNode* n = hostAudioNodeOf(v);
-    if (!n || n->nodeType != kind) return nullptr;
-    return reinterpret_cast<T*>(n);
+    return n && n->kind() == kind ? static_cast<T*>(n) : nullptr;
 }
 
-inline HostOscillatorNode* oscOf(Value v) {
-    return nodeOfKind<HostOscillatorNode>(v, AudioNodeType::Oscillator);
-}
-inline HostBiquadFilterNode* filterOf(Value v) {
-    return nodeOfKind<HostBiquadFilterNode>(v, AudioNodeType::BiquadFilter);
-}
-inline HostAnalyserNode* analyserOf(Value v) {
-    return nodeOfKind<HostAnalyserNode>(v, AudioNodeType::Analyser);
-}
-inline HostAudioBufferSourceNode* bufSrcOf(Value v) {
-    return nodeOfKind<HostAudioBufferSourceNode>(v, AudioNodeType::BufferSource);
-}
-inline HostPannerNode* pannerOf(Value v) {
-    return nodeOfKind<HostPannerNode>(v, AudioNodeType::Panner);
-}
-inline HostStereoPannerNode* stereoPannerOf(Value v) {
-    return nodeOfKind<HostStereoPannerNode>(v, AudioNodeType::StereoPanner);
-}
-inline HostDelayNode* delayOf(Value v) {
-    return nodeOfKind<HostDelayNode>(v, AudioNodeType::Delay);
-}
-inline HostDynamicsCompressorNode* compressorOf(Value v) {
-    return nodeOfKind<HostDynamicsCompressorNode>(v, AudioNodeType::DynamicsCompressor);
-}
-inline HostWaveShaperNode* waveShaperOf(Value v) {
-    return nodeOfKind<HostWaveShaperNode>(v, AudioNodeType::WaveShaper);
-}
-inline HostConvolverNode* convolverOf(Value v) {
-    return nodeOfKind<HostConvolverNode>(v, AudioNodeType::Convolver);
-}
-inline HostChannelSplitterNode* channelSplitterOf(Value v) {
-    return nodeOfKind<HostChannelSplitterNode>(v, AudioNodeType::ChannelSplitter);
-}
-inline HostChannelMergerNode* channelMergerOf(Value v) {
-    return nodeOfKind<HostChannelMergerNode>(v, AudioNodeType::ChannelMerger);
-}
+inline HostOscillatorNode* oscOf(Value v) { return nodeOfKind<HostOscillatorNode>(v, AudioNodeType::Oscillator); }
+inline HostAnalyserNode* analyserOf(Value v) { return nodeOfKind<HostAnalyserNode>(v, AudioNodeType::Analyser); }
+inline HostWaveShaperNode* waveShaperOf(Value v) { return nodeOfKind<HostWaveShaperNode>(v, AudioNodeType::WaveShaper); }
+inline HostConvolverNode* convolverOf(Value v) { return nodeOfKind<HostConvolverNode>(v, AudioNodeType::Convolver); }
 
 HostVoiceAllocator* hostVoiceAllocatorOf(Value v);
 HostModMatrix* hostModMatrixOf(Value v);
 HostMidiInput* hostMidiInputOf(Value v);
 HostSequence* hostSequenceOf(Value v);
 HostMediaStream* hostMediaStreamOf(Value v);
-HostMediaStreamAudioSourceNode* hostMediaStreamNodeOf(Value v);
 
 // ---------------------------------------------------------------------------
 // Helpers & Node Value Creators
 // ---------------------------------------------------------------------------
 
-void syncAudioParamValue(HostAudioParam* p, float val);
-// A param's state alone (no JS object yet); a node keeps the ref and hands
-// makeAudioParamValue(ref) to the property it exposes the param under.
-ParamRef makeAudioParam(AudioParamTarget target, int targetId,
-                        float initialVal, float minVal, float maxVal, float defaultVal);
+// `param.value = val`: what was scheduled is dropped.
+void setAudioParamValue(const ParamRef& p, float val);
+ParamRef makeAudioParam(float value, float minValue, float maxValue);
 Value makeAudioParamValue(const ParamRef& param);
-Value makeAudioParamValue(AudioParamTarget target, int targetId,
-                          float initialVal, float minVal, float maxVal, float defaultVal);
 
-// Core node creators & decorators (host_audio_nodes.cpp / host_audio_analyser.cpp)
+inline constexpr float kMostFloat = 3.402823466e+38f;
+
+// A param of a kind of node, in the order Renderer::process reads them.
+struct ParamSpec {
+    const char* name;
+    float value;
+    float minValue = -kMostFloat;
+    float maxValue = kMostFloat;
+    bool alwaysKRate = false;
+};
+// Joins `host` (its own, new) to `graph` as `render`, with the channel mixing
+// Web Audio gives its kind, and makes its JS object: `context` and each param
+// are properties of it.
+Value makeAudioNode(Value context, HostClass& cls, std::unique_ptr<HostAudioNode> host,
+                    std::shared_ptr<RenderNode> render, std::span<const ParamSpec> params = {});
+// Joins `render` to `graph` with the channel mixing Web Audio gives its kind.
+GraphNodeRef joinGraph(AudioGraph& graph, std::shared_ptr<RenderNode> render, std::vector<ParamRef> params);
+// `class Mine extends GainNode`: `node`, which `cls` made, as the Mine that
+// `instance` (its constructor's receiver) is.
+Value asSubclass(Value instance, HostClass& cls, Value node);
+// A node constructor, `new X(context, options)`: `make` checks the context, and
+// each of `members` that the options have is then set on the node, a param's
+// value or the property of that name. So are the three channel mixing members.
+void installNodeClass(HostClass& cls, const char* name, Value (*make)(Value context, Value options),
+                      std::function<void(ObjectBuilder&)> decorate, std::vector<const char*> members);
+void applyNodeOptions(Value node, Value options, const std::vector<const char*>& members);
+// A member of an options object, or `fallback` when there is none.
+double numberOption(Value options, const char* name, double fallback);
+
+// AudioNode and GainNode (host_audio_nodes.cpp), the sources
+// (host_audio_sources.cpp), AnalyserNode (host_audio_analyser.cpp)
 void decorateAudioNodeProto(ObjectBuilder& b);
-void decorateAudioParamProto(ObjectBuilder& b);
 void installAudioParamClass();
-void decorateOscillatorNodeProto(ObjectBuilder& b);
-void decoratePeriodicWaveProto(ObjectBuilder& b);
-void decorateBiquadFilterNodeProto(ObjectBuilder& b);
-void decorateAnalyserNodeProto(ObjectBuilder& b);
-void decorateMediaStreamSourceNodeProto(ObjectBuilder& b);
-Value makeGainNodeValue();
-Value makeOscillatorNodeValue();
-Value makePeriodicWaveValue(const float* real, const float* imag, int count, bool disableNorm);
-Value makeBiquadFilterNodeValue();
-Value makeAnalyserNodeValue();
+void installAudioNodeGlobals();
+void installAudioSourceGlobals();
+void installAudioAnalyserGlobals();
+Value makeGainNodeValue(Value context, Value options);
+Value makeOscillatorNodeValue(Value context, Value options);
+Value makeConstantSourceNodeValue(Value context, Value options);
+Value makeAudioBufferSourceNodeValue(Value context, Value options);
+Value makePeriodicWaveValue(std::vector<float> real, std::vector<float> imag, bool disableNorm);
+
+// BiquadFilterNode and IIRFilterNode (host_audio_filters.cpp)
+void installAudioFilterGlobals();
+Value makeBiquadFilterNodeValue(Value context, Value options);
+Value makeIIRFilterNodeValue(Value context, Value feedforward, Value feedback);
+Value makeAnalyserNodeValue(Value context, Value options);
 
 // Buffer creators & decorators (host_audio_buffer.cpp)
 void decorateAudioBufferProto(ObjectBuilder& b);
-void decorateAudioBufferSourceNodeProto(ObjectBuilder& b);
 Value makeAudioBufferValue(int channels, int length, int sampleRate);
 // The global AudioBuffer class on the calling thread, once. installAudio
 // mounts it with the rest of Web Audio; installSynthGraph mounts it alone so
 // render() works in a worker realm, which has no AudioContext.
 void installAudioBufferClass();
-Value makeAudioBufferSourceNodeValue();
 
 // Context creators & decorators (host_audio_context.cpp)
 void decorateAudioContextProto(ObjectBuilder& b);
@@ -706,68 +373,27 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b);
 Value makeAudioContextValue();
 
 // OfflineAudioContext (host_audio_offline.cpp)
-// The sample rate a context renders at: an OfflineAudioContext's own, else
-// the engine's.
-int contextSampleRate(Value context);
-// A node factory call on `context` (a receiver, or a node constructor's
-// context argument). When it is an OfflineAudioContext, the nodes made while
-// the scope lives are that context's (offlineCreationClock) and finish()
-// marks one offline, records it in the context's graph and sets its
-// `context`; for any other value both do nothing.
-class OfflineNodeScope {
-public:
-    explicit OfflineNodeScope(Value context);
-    ~OfflineNodeScope();
-    OfflineNodeScope(const OfflineNodeScope&) = delete;
-    OfflineNodeScope& operator=(const OfflineNodeScope&) = delete;
-    Value finish(Value node);
-
-private:
-    ev::Persistent context_;
-    std::shared_ptr<const OfflineClock> previous_;
-    bool active_ = false;
-};
-// OfflineAudioContext, OfflineAudioCompletionEvent, ConstantSourceNode and
-// IIRFilterNode on the global object.
 void installOfflineAudioGlobals();
+AudioGraph* offlineContextGraph(Value context);
 extern HostClass g_offlineAudioContextClass;
-extern HostClass g_constantSourceNodeClass;
-extern HostClass g_iirFilterNodeClass;
 
-// Spatial creators & decorators (host_audio_spatial.cpp)
-void decoratePannerNodeProto(ObjectBuilder& b);
-void decorateStereoPannerNodeProto(ObjectBuilder& b);
-void decorateAudioDestinationNodeProto(ObjectBuilder& b);
-Value makeDestinationNodeValue();
-Value makeListenerValue();
-Value makePannerNodeValue();
-Value makeStereoPannerNodeValue();
-// Pull a PannerNode's position/orientation AudioParams (evaluated at `when`)
-// into its HostPannerNode, so `panner.positionX.value = x` (or a scheduled
-// ramp) is what a source started through the panner is placed at. Reads
-// properties, so it may allocate.
-void syncPannerFromParams(Value pannerObj, double when);
-// A node's connect() targets, in connection order. They live on the node's
-// JS object as the `_targets` array (a traced edge, not a host root); this
-// reads them back rooted. Allocates.
-std::vector<ev::Persistent> connectTargetsOf(Value nodeObj);
-// Queue the audio nodes `nodeObj` is connected to for a start()-time graph
-// walk, syncing any PannerNode among them from its params first. Allocates.
-void pushConnectedTargets(Value nodeObj, std::vector<ev::Persistent>& queue, double when);
+// Panners, the destination and the listener (host_audio_spatial.cpp)
+void installAudioSpatialGlobals();
+Value makeDestinationNodeValue(Value context);
+// The context's AudioListener; its params are the graph's.
+Value makeListenerValue(AudioGraph& graph);
+Value makePannerNodeValue(Value context, Value options);
+Value makeStereoPannerNodeValue(Value context, Value options);
 
-// DSP creators & decorators (host_audio_dsp.cpp)
-void decorateDelayNodeProto(ObjectBuilder& b);
-void decorateDynamicsCompressorNodeProto(ObjectBuilder& b);
-void decorateWaveShaperNodeProto(ObjectBuilder& b);
-void decorateConvolverNodeProto(ObjectBuilder& b);
-void decorateChannelSplitterNodeProto(ObjectBuilder& b);
-void decorateChannelMergerNodeProto(ObjectBuilder& b);
-Value makeDelayNodeValue(double maxDelayTime = 1.0);
-Value makeDynamicsCompressorNodeValue();
-Value makeWaveShaperNodeValue();
-Value makeConvolverNodeValue();
-Value makeChannelSplitterNodeValue(int numberOfOutputs = 6);
-Value makeChannelMergerNodeValue(int numberOfInputs = 6);
+// Delay, compressor, shaper, convolver, splitter and merger
+// (host_audio_effects.cpp), and the bus methods (host_audio_dsp.cpp)
+void installAudioEffectGlobals();
+Value makeDelayNodeValue(Value context, double maxDelayTime);
+Value makeDynamicsCompressorNodeValue(Value context, Value options);
+Value makeWaveShaperNodeValue(Value context, Value options);
+Value makeConvolverNodeValue(Value context, Value options);
+Value makeChannelSplitterNodeValue(Value context, double numberOfOutputs);
+Value makeChannelMergerNodeValue(Value context, double numberOfInputs);
 void registerAudioContextBuses(ObjectBuilder& b);
 
 // Synth creators & globals (host_audio_synth.cpp)
@@ -780,42 +406,26 @@ Value makeMidiInputValue();
 // `_allocator`) so update() can run the allocator's voice-setup callback.
 Value makeSequenceValue(Value allocatorObj);
 Value makeMediaStreamValue();
-Value makeMediaStreamAudioSourceNodeValue();
 
-// MediaElementAudioSourceNode (host_audio_media_element.cpp). The walk follows
-// the edges and is for when one changed; the refresh evaluates the params.
+// MediaElementAudioSourceNode (host_audio_media_element.cpp).
 void installAudioMediaElementGlobals();
-Value makeMediaElementSourceNodeValue(Value element);
-void walkMediaElementSources();
-void refreshMediaElementSources(double t);
+Value makeMediaElementSourceNodeValue(Value context, Value element);
+// A node of `nodeClass` for the sound of what plays into `out`: from now on
+// into the node alone. It lives as long as `out` does.
+Value makeOutputSourceNodeValue(Value context, std::shared_ptr<MediaElementOutput> out, HostClass& nodeClass);
+void tickMediaElementSources();
 void shutdownMediaElementSources();
-struct MediaElementRoute {
-    ev::Persistent node;
-    std::shared_ptr<MediaElementOutput> output;
-};
-std::vector<MediaElementRoute> mediaElementRoutes();
-// A node of `nodeClass` for the sound that `out` says how loud to play. It
-// lives as long as `out` does.
-Value makeOutputSourceNodeValue(std::shared_ptr<MediaElementOutput> out, HostClass& nodeClass);
 
 // MediaStreamAudioSourceNode of any MediaStream, and
 // MediaStreamAudioDestinationNode (host_audio_media_stream.cpp).
 void installAudioMediaStreamGlobals();
-Value makeMediaStreamSourceValue(Value stream);
 void registerAudioContextMedia(ObjectBuilder& b);
 
-// AudioWorklet (host_audio_worklet.h). What the rest of the graph tells it: a
-// live source started, `source`'s edges changed, a live param's value or
-// timeline changed.
+// AudioWorklet (host_audio_worklet.h).
 void installAudioWorkletGlobals();
 Value audioWorkletOf(Value context);
-void workletSourceStarted(Value node, const std::shared_ptr<LiveSource>& live);
-void workletGraphChanged(Value source);
-void workletParamChanged(const HostAudioParam* param);
 void tickAudioWorklets();
 void closeAudioWorklet(Value context);
-// An AudioWorkletNode's input and output counts; false for any other node.
-bool workletPorts(const HostAudioNode* node, uint32_t& inputs, uint32_t& outputs);
 void registerAudioContextVoice(ObjectBuilder& b);
 void registerAudioContextClips(ObjectBuilder& b);
 // The rest of the AudioContext surface, one file each: short ADSR names,

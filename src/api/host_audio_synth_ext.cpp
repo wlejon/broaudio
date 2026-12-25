@@ -112,16 +112,9 @@ void registerAudioContextSynthExt(ObjectBuilder& b) {
             return ev::undefined();
         }
 
-        // Render in 128-frame quanta (the Web Audio render quantum) and
-        // evaluate param automation between them, so a ramp scheduled over
-        // this block moves within it rather than jumping at its end.
-        constexpr int kQuantum = 128;
-        for (int done = 0; done < numFrames;) {
-            const int step = std::min(kQuantum, numFrames - done);
-            refreshLiveParams(e->currentTime());
-            e->renderBlock(step);
-            done += step;
-        }
+        // What this script has changed is heard from the block's first frame.
+        flushLiveGraphs();
+        e->renderBlock(numFrames);
 
         int cap = e->outputBuffer().capacity();
         int n = std::min(numFrames, cap);
@@ -143,8 +136,8 @@ void registerAudioContextSynthExt(ObjectBuilder& b) {
             result.set(makeFloat32Array(out));
         }
 
-        // Automation at the block's end, and `onended` for the buffer
-        // sources that finished in it (runs JS, so the result is rooted).
+        // `onended` for the sources that finished in it (runs JS, so the
+        // result is rooted).
         tickLiveParams();
         return result.get();
     });

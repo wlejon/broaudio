@@ -45,7 +45,7 @@ void shutdownAudio() {
     shutdownActiveMic();
     shutdownActiveLoopback();
     shutdownAsyncJobs();
-    shutdownLiveParams();
+    shutdownLiveGraphs();
     shutdownMediaElementSources();
     if (s_defaultEngine) {
         s_defaultEngine->shutdown();

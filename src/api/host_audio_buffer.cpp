@@ -1,58 +1,17 @@
+// AudioBuffer: its host copy, the Float32Arrays getChannelData() hands out, and
+// its contents as a node takes them.
+
 #include "host_audio_internal.h"
-#include "host_audio_dsp.h"
-#include <broaudio/dsp/convolution_reverb.h>
-#include <broaudio/dsp/resampler.h>
-#include <broaudio/io/audio_file.h>
+
 #include <cstring>
 #include <new>
 
 namespace broaudio::api {
 
 HostClass g_audioBufferClass;
-HostClass g_audioBufferSourceNodeClass;
 
 void hostAudioBufferDtor(void* p) {
     delete static_cast<HostAudioBufferHandle*>(p);
-}
-
-void hostAudioBufferSourceDtor(void* p) {
-    auto* src = static_cast<HostAudioBufferSourceNode*>(p);
-    if (src) {
-        // Runs in the sweep: never create the default engine from here.
-        auto* e = existingAudioEngine();
-        if (e) {
-            if (src->playbackId >= 0) e->stopPlayback(src->playbackId);
-            if (src->clipId >= 0) e->deleteClip(src->clipId);
-        }
-        delete src;
-    }
-}
-
-// The node's loop window in clip frames, Web Audio's rules: a window with
-// loopStart >= 0, loopEnd > 0 and loopStart < loopEnd loops
-// [loopStart, min(loopEnd, duration)); any other loops the whole buffer
-// (0, 0 -- the engine's "whole region").
-static void loopFrames(const HostAudioBufferSourceNode& src, int frames, int* startF, int* endF) {
-    *startF = 0;
-    *endF = 0;
-    const double sr = src.playSampleRate;
-    if (sr <= 0.0 || !(src.loopStart >= 0.0) || !(src.loopEnd > 0.0) || !(src.loopStart < src.loopEnd)) {
-        return;
-    }
-    const double s = std::min(src.loopStart * sr, static_cast<double>(frames));
-    const double en = std::min(src.loopEnd * sr, static_cast<double>(frames));
-    if (!(s < en)) return;
-    *startF = static_cast<int>(std::lround(s));
-    *endF = static_cast<int>(std::lround(en));
-}
-
-// Push a moved loop window to the playing instance.
-static void updateLiveLoop(const HostAudioBufferSourceNode& src) {
-    auto* e = existingAudioEngine();
-    if (!e || src.playbackId < 0 || !src.buffer) return;
-    int s = 0, en = 0;
-    loopFrames(src, src.buffer->length, &s, &en);
-    e->setPlaybackLoopPoints(src.playbackId, s, en);
 }
 
 static HostAudioBufferHandle* bufferHandleOf(Value v) {
@@ -76,6 +35,45 @@ Value audioBufferChannelView(Value v, int ch) {
 BufferRef hostAudioBufferRef(Value v) {
     HostAudioBufferHandle* h = bufferHandleOf(v);
     return h ? h->buffer : nullptr;
+}
+
+std::shared_ptr<const PcmData> bufferPcm(Value v) {
+    HostAudioBuffer* buf = hostAudioBufferOf(v);
+    if (!buf) return nullptr;
+    const size_t frames = static_cast<size_t>(std::max(buf->length, 0));
+    // Each channel is the view the script may have written into, or the host's
+    // copy when it never asked for one.
+    struct Channel {
+        const float* data = nullptr;
+        size_t count = 0;
+    };
+    std::vector<Channel> channels(static_cast<size_t>(std::max(buf->numberOfChannels, 0)));
+    for (size_t c = 0; c < channels.size(); ++c) {
+        const Value view = audioBufferChannelView(v, static_cast<int>(c));
+        const ev::TypedArrayInfo info = isFloat32Array(view) ? ev::typedArrayInfo(view) : ev::TypedArrayInfo{};
+        if (info && info.data) {
+            channels[c] = {reinterpret_cast<const float*>(info.data), std::min<size_t>(info.elementCount, frames)};
+        } else if (c < buf->channels.size()) {
+            channels[c] = {buf->channels[c].data(), std::min(buf->channels[c].size(), frames)};
+        }
+    }
+    const auto unchanged = [&] {
+        for (size_t c = 0; c < channels.size(); ++c)
+            if (channels[c].count != frames ||
+                (frames > 0 && std::memcmp(buf->pcm->channels[c].data(), channels[c].data, frames * sizeof(float)) != 0))
+                return false;
+        return true;
+    };
+    if (buf->pcm && unchanged()) return buf->pcm;
+    auto pcm = std::make_shared<PcmData>();
+    pcm->rate = buf->sampleRate;
+    pcm->frames = frames;
+    for (const Channel& c : channels) {
+        std::vector<float>& out = pcm->channels.emplace_back(frames, 0.0f);
+        std::copy_n(c.data, c.count, out.begin());
+    }
+    buf->pcm = std::move(pcm);
+    return buf->pcm;
 }
 
 void decorateAudioBufferProto(ObjectBuilder& b) {
@@ -281,360 +279,6 @@ void installAudioBufferClass() {
             return makeAudioBufferValue(channels, length, sampleRate);
         },
         decorateAudioBufferProto);
-}
-
-void decorateAudioBufferSourceNodeProto(ObjectBuilder& b) {
-    b.accessor("buffer",
-               [](Value self_, std::span<const Value>) {
-                   Value v = ev::getProperty(self_, "_buffer");
-                   return ev::isUndefined(v) ? ev::null() : v;
-               },
-               [](Value self_, std::span<const Value> a) {
-                   HostAudioBufferSourceNode* src = bufSrcOf(self_);
-                   if (!src) return ev::undefined();
-                   const bool clear = a.empty() || ev::isNull(a[0]) || ev::isUndefined(a[0]);
-                   if (!clear && !hostAudioBufferOf(a[0])) {
-                       return ev::throwTypeError("AudioBufferSourceNode.buffer must be an AudioBuffer or null");
-                   }
-                   // Unwrap before the write: setProperty moves the heap.
-                   src->buffer = clear ? nullptr : hostAudioBufferRef(a[0]);
-                   ev::setProperty(self_, "_buffer", clear ? ev::null() : a[0]);
-                   return ev::undefined();
-               });
-
-    b.accessor("loop",
-               [](Value self_, std::span<const Value>) {
-                   HostAudioBufferSourceNode* src = bufSrcOf(self_);
-                   if (!src) return ev::undefined();
-                   return ev::fromBool(src->loop);
-               },
-               [](Value self_, std::span<const Value> a) {
-                   HostAudioBufferSourceNode* src = bufSrcOf(self_);
-                   if (!src) return ev::undefined();
-                   src->loop = boolAt(a, 0);
-                   if (src->base.offline) return ev::undefined();
-                   auto* e = getAudioEngine();
-                   if (e && src->playbackId >= 0) {
-                       e->setPlaybackLoop(src->playbackId, src->loop);
-                   }
-                   return ev::undefined();
-               });
-
-    b.accessor("loopStart",
-               [](Value self_, std::span<const Value>) {
-                   HostAudioBufferSourceNode* src = bufSrcOf(self_);
-                   if (!src) return ev::undefined();
-                   return ev::fromDouble(src->loopStart);
-               },
-               [](Value self_, std::span<const Value> a) {
-                   HostAudioBufferSourceNode* src = bufSrcOf(self_);
-                   if (!src) return ev::undefined();
-                   src->loopStart = numAt(a, 0);
-                   updateLiveLoop(*src);
-                   return ev::undefined();
-               });
-
-    b.accessor("loopEnd",
-               [](Value self_, std::span<const Value>) {
-                   HostAudioBufferSourceNode* src = bufSrcOf(self_);
-                   if (!src) return ev::undefined();
-                   return ev::fromDouble(src->loopEnd);
-               },
-               [](Value self_, std::span<const Value> a) {
-                   HostAudioBufferSourceNode* src = bufSrcOf(self_);
-                   if (!src) return ev::undefined();
-                   src->loopEnd = numAt(a, 0);
-                   updateLiveLoop(*src);
-                   return ev::undefined();
-               });
-
-    b.def("start", 3, [](Value thisValue, std::span<const Value> a) -> Value {
-        HostAudioBufferSourceNode* src = bufSrcOf(thisValue);
-        if (!src) return ev::undefined();
-        auto* e = src->base.offline ? nullptr : getAudioEngine();
-        if (!e && !src->base.offline) return ev::undefined();
-        if (src->started) return throwInvalidStateError("AudioBufferSourceNode cannot be started more than once");
-
-        // start(when = 0, offset = 0, duration): seconds, as Web Audio
-        // defines them -- `when` on the context clock (past = now), `offset`
-        // into the buffer, `duration` of buffer content to play (loops
-        // included) before the source ends.
-        const double when = hasArg(a, 0) ? numAt(a, 0) : 0.0;
-        const double offset = hasArg(a, 1) ? numAt(a, 1) : 0.0;
-        const bool hasDuration = hasArg(a, 2);
-        const double duration = hasDuration ? numAt(a, 2) : 0.0;
-        if (!(when >= 0.0)) return ev::throwRangeError("start: when must be a non-negative number");
-        if (!(offset >= 0.0)) return ev::throwRangeError("start: offset must be a non-negative number");
-        if (hasDuration && !(duration >= 0.0)) {
-            return ev::throwRangeError("start: duration must be a non-negative number");
-        }
-        src->started = true;
-        if (src->base.offline) {
-            // An offline context's render plays it (host_audio_offline_graph.cpp).
-            src->startTime = when;
-            src->startOffset = offset;
-            src->startDuration = hasDuration ? duration : -1.0;
-            return ev::undefined();
-        }
-
-        // Every getProperty below may allocate: the node and its buffer are
-        // read back through Persistents, never through a held Value.
-        ev::Persistent self(thisValue);
-        ev::Persistent bufVal(ev::getProperty(self.get(), "_buffer"));
-        HostAudioBuffer* hostBuf = hostAudioBufferOf(bufVal.get());
-        if (hostBuf && hostBuf->length > 0 && hostBuf->numberOfChannels > 0) {
-            int channels = hostBuf->numberOfChannels;
-            int frames = hostBuf->length;
-            std::vector<std::vector<float>> chData(channels);
-            for (int c = 0; c < channels; ++c) {
-                chData[c].resize(frames, 0.0f);
-                Value arr = audioBufferChannelView(bufVal.get(), c);
-                if (isFloat32Array(arr)) {
-                    ev::TypedArrayInfo info = ev::typedArrayInfo(arr);
-                    if (info && info.data) {
-                        size_t count = std::min(static_cast<size_t>(frames), static_cast<size_t>(info.elementCount));
-                        std::memcpy(chData[c].data(), info.data, count * sizeof(float));
-                    }
-                } else if (c < static_cast<int>(hostBuf->channels.size())) {
-                    chData[c] = hostBuf->channels[c];
-                }
-            }
-
-            std::vector<float> interleaved(frames * channels);
-            for (int f = 0; f < frames; ++f) {
-                for (int c = 0; c < channels; ++c) {
-                    interleaved[f * channels + c] = chData[c][f];
-                }
-            }
-
-            // Traverse downstream connected nodes. Filters, delays,
-            // convolvers, the waveshaper and compressor are rendered into the
-            // clip here; gain, stereo pan and panner position stay live on
-            // the playback's LiveSource (host_audio_live.cpp).
-            auto live = std::make_shared<LiveSource>();
-            live->kind = LiveSource::Kind::Playback;
-            live->pitch = src->playbackRateParam;
-            live->detune = src->detuneParam;
-            bool hasSpatial = false;
-            HostPannerNode* pannerNode = nullptr;
-
-            double curTime = e->currentTime();
-            int sr = e->sampleRate();
-            std::vector<ev::Persistent> queue;
-            std::vector<HostAudioNode*> visited;
-            pushConnectedTargets(self.get(), queue, curTime);
-
-            while (!queue.empty()) {
-                ev::Persistent curObj = std::move(queue.back());
-                queue.pop_back();
-                HostAudioNode* cur = hostAudioNodeOf(curObj.get());
-
-                if (!cur || std::find(visited.begin(), visited.end(), cur) != visited.end()) continue;
-                visited.push_back(cur);
-                if (cur->nodeType == AudioNodeType::AudioWorklet) continue;  // routed below
-
-                if (cur->nodeType == AudioNodeType::Gain) {
-                    auto* gn = reinterpret_cast<HostGainNode*>(cur);
-                    if (gn->gainParam) live->pathGains.push_back(gn->gainParam);
-                } else if (cur->nodeType == AudioNodeType::BiquadFilter) {
-                    auto* bf = reinterpret_cast<HostBiquadFilterNode*>(cur);
-                    broaudio::BiquadFilter bq;
-                    if (bf->slot >= 0) {
-                        bq.type = e->getBusFilterType(0, bf->slot);
-                        bq.frequency = e->getBusFilterFrequency(0, bf->slot);
-                        bq.Q = e->getBusFilterQ(0, bf->slot);
-                        bq.gainDB = e->getBusFilterGain(0, bf->slot);
-                    } else {
-                        bq.type = parseFilterType(bf->type);
-                    }
-                    bq.computeCoefficients(sr);
-                    bq.snapToTarget();
-                    for (int f = 0; f < frames; ++f) {
-                        for (int c = 0; c < channels; ++c) {
-                            interleaved[f * channels + c] = bq.process(interleaved[f * channels + c], c % 2);
-                        }
-                    }
-                } else if (cur->nodeType == AudioNodeType::Delay) {
-                    auto* dn = reinterpret_cast<HostDelayNode*>(cur);
-                    float dt = dn->delayTimeParam ? dn->delayTimeParam->evaluate(curTime) : 0.0f;
-                    if (dt > 0.0f) {
-                        int delaySamples = static_cast<int>(dt * sr);
-                        if (delaySamples > 0 && delaySamples < frames) {
-                            std::vector<float> delayed(frames * channels, 0.0f);
-                            for (int f = delaySamples; f < frames; ++f) {
-                                for (int c = 0; c < channels; ++c) {
-                                    delayed[f * channels + c] = interleaved[(f - delaySamples) * channels + c];
-                                }
-                            }
-                            interleaved = std::move(delayed);
-                        }
-                    }
-                } else if (cur->nodeType == AudioNodeType::Convolver) {
-                    auto* conv = reinterpret_cast<HostConvolverNode*>(cur);
-                    if (conv->buffer && conv->buffer->length > 0 && conv->buffer->numberOfChannels > 0) {
-                        int irChannels = conv->buffer->numberOfChannels;
-                        int irFrames = conv->buffer->length;
-                        std::vector<float> irInterleaved(irFrames * irChannels);
-                        for (int f = 0; f < irFrames; ++f) {
-                            for (int c = 0; c < irChannels; ++c) {
-                                irInterleaved[f * irChannels + c] = (c < static_cast<int>(conv->buffer->channels.size()) && f < static_cast<int>(conv->buffer->channels[c].size()))
-                                    ? conv->buffer->channels[c][f] : 0.0f;
-                            }
-                        }
-                        broaudio::ConvolutionReverb cr;
-                        cr.init(sr, 256);
-                        cr.normalize = conv->normalize;
-                        if (cr.loadImpulseResponse(irInterleaved.data(), irFrames, irChannels, sr, true)) {
-                            cr.mix = 1.0f;
-                            cr.gain = 1.0f;
-                            if (channels == 1) {
-                                std::vector<float> stereo(frames * 2);
-                                for (int f = 0; f < frames; ++f) {
-                                    stereo[f * 2] = interleaved[f];
-                                    stereo[f * 2 + 1] = interleaved[f];
-                                }
-                                cr.processStereo(stereo.data(), frames);
-                                interleaved = std::move(stereo);
-                                channels = 2;
-                            } else if (channels == 2) {
-                                cr.processStereo(interleaved.data(), frames);
-                            }
-                        }
-                    }
-                } else if (cur->nodeType == AudioNodeType::WaveShaper) {
-                    auto* ws = reinterpret_cast<HostWaveShaperNode*>(cur);
-                    if (!ws->curve.empty()) {
-                        size_t N = ws->curve.size();
-                        for (float& s : interleaved) {
-                            float norm = std::clamp(s, -1.0f, 1.0f);
-                            float idx = (norm * 0.5f + 0.5f) * static_cast<float>(N - 1);
-                            size_t i0 = static_cast<size_t>(idx);
-                            size_t i1 = std::min(i0 + 1, N - 1);
-                            float frac = idx - static_cast<float>(i0);
-                            s = ws->curve[i0] + frac * (ws->curve[i1] - ws->curve[i0]);
-                        }
-                    }
-                } else if (cur->nodeType == AudioNodeType::Analyser) {
-                    auto* an = reinterpret_cast<HostAnalyserNode*>(cur);
-                    if (an->inputTapBuffer) {
-                        if (channels == 1) {
-                            an->inputTapBuffer->write(interleaved.data(), frames);
-                        } else {
-                            std::vector<float> mono(frames);
-                            for (int f = 0; f < frames; ++f) {
-                                mono[f] = 0.5f * (interleaved[f * channels] + interleaved[f * channels + 1]);
-                            }
-                            an->inputTapBuffer->write(mono.data(), frames);
-                        }
-                        an->hasConnectedInput = true;
-                    }
-                } else if (cur->nodeType == AudioNodeType::StereoPanner) {
-                    auto* sp = reinterpret_cast<HostStereoPannerNode*>(cur);
-                    if (sp->panParam) live->pathPan = sp->panParam;
-                } else if (cur->nodeType == AudioNodeType::Panner) {
-                    hasSpatial = true;
-                    pannerNode = reinterpret_cast<HostPannerNode*>(cur);
-                    for (int i = 0; i < 3; ++i) live->position[i] = pannerNode->positionParams[i];
-                } else if (cur->nodeType == AudioNodeType::DynamicsCompressor) {
-                    auto* comp = reinterpret_cast<HostDynamicsCompressorNode*>(cur);
-                    processDynamicsCompressor(comp, interleaved.data(), frames, channels, sr, curTime);
-                }
-
-                // As for an oscillator: a Delay / Compressor / WaveShaper /
-                // Convolver on the path switches its master-bus effect on,
-                // and a Delay's or compressor's params bind to the bus live.
-                engageMasterEffect(*e, cur, curTime);
-
-                pushConnectedTargets(curObj.get(), queue, curTime);
-            }
-
-            src->clipId = e->createClip(interleaved.data(), frames * channels, channels);
-
-            // The clip holds the buffer's frames at the buffer's own rate:
-            // the engine steps through it at rateScale per output frame on
-            // top of the computed playbackRate * 2^(detune / 1200).
-            const int bufSR = hostBuf->sampleRate > 0 ? hostBuf->sampleRate : sr;
-            src->playSampleRate = bufSR;
-            live->rateScale = static_cast<float>(bufSR) / static_cast<float>(sr);
-            const float pitch = live->pitch->evaluate(curTime) *
-                                std::pow(2.0f, live->detune->evaluate(curTime) / 1200.0f);
-
-            float gain = 1.0f;
-            for (const auto& g : live->pathGains) gain *= g->evaluate(curTime);
-            live->mono = channels == 1;
-            gain *= unpannedGain(*live, curTime);
-
-            broaudio::Engine::ClipPlayOptions opts;
-            opts.gain = gain;
-            opts.loop = src->loop;
-            opts.rate = pitch * live->rateScale;
-            live->lastGain = opts.gain;
-            live->lastPitch = opts.rate;
-            opts.when = when;
-            opts.offsetFrames = std::min(offset * bufSR, static_cast<double>(frames));
-            loopFrames(*src, frames, &opts.loopStartFrame, &opts.loopEndFrame);
-            if (hasDuration) opts.durationFrames = duration * bufSR;
-            src->playbackId = e->playClip(src->clipId, opts);
-
-            if (src->playbackId >= 0) {
-                if (hasSpatial && pannerNode) {
-                    e->setPlaybackSpatialEnabled(src->playbackId, true);
-                    e->setPlaybackSpatialRefDistance(src->playbackId, pannerNode->refDistance);
-                    e->setPlaybackSpatialMaxDistance(src->playbackId, pannerNode->maxDistance);
-                    e->setPlaybackSpatialRolloff(src->playbackId, pannerNode->rolloffFactor);
-                    e->setPlaybackSpatialDistanceModel(src->playbackId, parseDistanceModel(pannerNode->distanceModel));
-                }
-                live->id = src->playbackId;
-                src->live = live;
-                registerLiveSource(live);
-                workletSourceStarted(self.get(), live);
-                // Web Audio keeps a playing source alive; the hold also fires
-                // `onended` once the playback finishes or is stopped.
-                holdPlayingSource(live, self.get());
-                refreshLiveParams(curTime);
-            }
-        }
-        return ev::undefined();
-    });
-
-    // stop(when = 0): Web Audio's stop on the context clock. A `when` at or
-    // before now stops at once; a later one is a sample-accurate scheduled
-    // stop on the audio clock (Engine::stopPlaybackAt), and calling again
-    // moves it. The playing hold fires `onended` on the first tick after
-    // the playback has stopped.
-    b.def("stop", 1, [](Value self_, std::span<const Value> a) -> Value {
-        HostAudioBufferSourceNode* src = bufSrcOf(self_);
-        if (!src) return ev::undefined();
-        if (!src->started) {
-            return throwInvalidStateError("AudioBufferSourceNode.stop: the node has not been started");
-        }
-        const double when = hasArg(a, 0) ? numAt(a, 0) : 0.0;
-        if (!(when >= 0.0)) return ev::throwRangeError("stop: when must be a non-negative number");
-        if (src->base.offline) {
-            src->stopTime = when;
-            src->stopped = true;
-            return ev::undefined();
-        }
-        auto* e = getAudioEngine();
-        if (e && src->playbackId >= 0) e->stopPlaybackAt(src->playbackId, when);
-        src->stopped = true;
-        return ev::undefined();
-    });
-}
-
-Value makeAudioBufferSourceNodeValue() {
-    auto* src = new HostAudioBufferSourceNode();
-    src->base.nodeType = AudioNodeType::BufferSource;
-
-    src->playbackRateParam = makeAudioParam(AudioParamTarget::PlaybackRate, -1, 1.0f, 0.0f, 1024.0f, 1.0f);
-    src->detuneParam = makeAudioParam(AudioParamTarget::PlaybackDetune, -1, 0.0f, -153600.0f, 153600.0f, 0.0f);
-    src->playbackRateParam->kRate = true;
-    src->detuneParam->kRate = true;
-
-    ObjectBuilder b(g_audioBufferSourceNodeClass.make(src, hostAudioBufferSourceDtor));
-    b.set("playbackRate", makeAudioParamValue(src->playbackRateParam));
-    b.set("detune", makeAudioParamValue(src->detuneParam));
-    return b.get();
 }
 
 } // namespace broaudio::api

@@ -285,6 +285,35 @@ if(TARGET broaudio_api)
         )
     endif()
 
+    # The live graph: the same sound as offline, rewired while it plays, no
+    # allocation while it renders.
+    add_executable(broaudio_test_api_graph test_audio_api_graph.cpp)
+    target_link_libraries(broaudio_test_api_graph PRIVATE broaudio_api bronze_runtime_shared)
+    if(WIN32)
+        add_custom_command(TARGET broaudio_test_api_graph POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:bronze_runtime_shared>
+                $<TARGET_FILE_DIR:broaudio_test_api_graph>
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_LINKER_FILE:bronze_runtime_shared>
+                $<TARGET_FILE_DIR:broaudio_test_api_graph>
+        )
+    endif()
+
+    # AudioWorkletNodes in a graph, live and offline, and on a device.
+    add_executable(broaudio_test_api_worklet test_audio_api_worklet.cpp)
+    target_link_libraries(broaudio_test_api_worklet PRIVATE broaudio_api bronze_runtime_shared)
+    if(WIN32)
+        add_custom_command(TARGET broaudio_test_api_worklet POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:bronze_runtime_shared>
+                $<TARGET_FILE_DIR:broaudio_test_api_worklet>
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_LINKER_FILE:bronze_runtime_shared>
+                $<TARGET_FILE_DIR:broaudio_test_api_worklet>
+        )
+    endif()
+
     # Synthesis graphs: SynthGraph construction and validation errors,
     # render() determinism, bro.ear on a render, playSynth / releaseSynth.
     add_executable(broaudio_test_api_synth test_audio_api_synth.cpp)
@@ -332,7 +361,7 @@ if(TARGET broaudio_api)
     if(BRASS_HOST_BACKEND)
         foreach(plain_test broaudio_test_api_gc broaudio_test_api_live broaudio_test_api_contract
                            broaudio_test_api_synth broaudio_test_api_ear_fit broaudio_test_api_ear_impact
-                           broaudio_test_api_offline)
+                           broaudio_test_api_offline broaudio_test_api_graph broaudio_test_api_worklet)
             add_test(NAME ${plain_test} COMMAND ${plain_test})
             if(WIN32)
                 set_tests_properties(${plain_test} PROPERTIES
@@ -348,7 +377,7 @@ if(TARGET broaudio_api)
                          broaudio_test_destination broaudio_test_api_gc
                          broaudio_test_api_live broaudio_test_api_contract
                          broaudio_test_api_synth broaudio_test_api_ear_fit broaudio_test_api_ear_impact
-                         broaudio_test_api_offline)
+                         broaudio_test_api_offline broaudio_test_api_graph broaudio_test_api_worklet)
             add_test(NAME ${api_test}_gcstress COMMAND ${api_test})
             if(WIN32)
                 set_tests_properties(${api_test}_gcstress PROPERTIES

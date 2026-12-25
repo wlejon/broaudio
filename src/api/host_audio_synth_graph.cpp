@@ -137,20 +137,24 @@ Opts readOpts(std::span<const Value> a, size_t i, const std::string& who,
 }
 
 // The trigger an options object describes: seed, params (overrides), jitter.
-void readTrigger(const Opts& o, const SynthGraph& g, SynthTrigger& t) {
-    o.seed(t.seed);
-    o.boolean("jitter", t.jitter);
-    if (!o.has("params")) return;
-    const std::string json = jsonOf(ev::getProperty(o.obj.get(), "params"), (o.who + ": params").c_str());
+// {name: number} as overrides of `g`'s parameters; err names "params.<name>".
+std::vector<std::pair<int, float>> readParams(Value params, const SynthGraph& g, const std::string& who) {
+    const std::string json = jsonOf(params, (who + ": params").c_str());
     std::string err;
     bool range = false;
     try {
-        t.overrides = g.overridesFromJson(json);
+        return g.overridesFromJson(json);
     } catch (const SynthGraphError& e) {
         err = e.what();
         range = e.isRange();
     }
-    if (!err.empty()) throwSynth(o.who + ": " + err, range);   // err names "params.<name>"
+    throwSynth(who + ": " + err, range);
+}
+
+void readTrigger(const Opts& o, const SynthGraph& g, SynthTrigger& t) {
+    o.seed(t.seed);
+    o.boolean("jitter", t.jitter);
+    if (o.has("params")) t.overrides = readParams(ev::getProperty(o.obj.get(), "params"), g, o.who);
 }
 
 // `loop` of an options object into `out` (throws with the caller's prefix).
@@ -527,17 +531,15 @@ void registerAudioContextSynthGraph(ObjectBuilder& b) {
         const float energy = static_cast<float>(ev::toDouble(a[2]));
         return ev::fromBool(e->seedSynthEnergy(id, ch, energy));
     });
-    b.def("reconfigureSynth", 3, [](Value, std::span<const Value> a) {
+    b.def("reconfigureSynth", 2, [](Value, std::span<const Value> a) -> Value {
+        if (a.size() < 2 || !ev::isNumber(a[0]) || !ev::isObject(a[1]) || synthGraphOf(a[1])) {
+            throwSynth("reconfigureSynth(id, params): an id from playSynth and an object {name: number} are required", false);
+        }
         Engine* e = existingAudioEngine();
-        if (!e || a.size() < 3) return ev::fromBool(false);
-        const int id = i32At(a, 0);
-        HostSynthGraph* host = nullptr;
-        const auto g = graphArg(a[1], &host);
-        SynthTrigger trig;
-        trig.jitter = false;
-        const std::string json = jsonOf(a[2], "reconfigureSynth: params");
-        trig.overrides = g->overridesFromJson(json);
-        return ev::fromBool(e->reconfigureSynth(id, trig));
+        const auto voice = e ? e->synthVoice(i32At(a, 0)) : nullptr;
+        if (!voice) return ev::fromBool(false);
+        if (voice->looping()) throwSynth("reconfigureSynth: a looping voice is rendered already and cannot change", false);
+        return ev::fromBool(e->setSynthParams(i32At(a, 0), readParams(a[1], voice->graph(), "reconfigureSynth")));
     });
     b.def("getSynthShapeStats", 0, [](Value, std::span<const Value>) {
         const auto stats = synthShapeCosts();

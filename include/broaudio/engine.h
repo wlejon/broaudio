@@ -1,5 +1,8 @@
 #pragma once
 
+#include <span>
+
+#include "broaudio/graph_source.h"
 #include "broaudio/engine_types.h"
 #include "broaudio/mix/output_stage.h"
 
@@ -406,8 +409,10 @@ public:
     // A no-op while an output device stream is open: its callback drives the
     // pipeline, and a second driver would race it.
     void renderBlock(int numFrames);
-    // Called by renderBlock before each chunk (then at most 512 frames) with its length.
-    void setRenderBlockHook(std::function<void(int)> hook) { renderBlockHook_ = std::move(hook); }
+    // A source whose sound is made elsewhere (graph_source.h). One removed may
+    // still be asked for the block being rendered now.
+    void addGraphSource(std::shared_ptr<GraphSource> source);
+    void removeGraphSource(const GraphSource* source);
 
     // Process mono samples through a bus's effect chain offline (non-realtime).
     // Creates a temporary bus with cloned params, processes in chunks, returns mono output.
@@ -459,6 +464,11 @@ public:
     bool seedSynthEnergy(int instanceId, uint8_t channel, float energy);
     // Hot-update per-layer parameters on a persistent synth playback without resetting state.
     bool reconfigureSynth(int instanceId, const SynthTrigger& trigger);
+    // Set some of its parameters, (index, value), the others staying as they
+    // are. False when it has ended, or is a loop, whose sound is rendered already.
+    bool setSynthParams(int instanceId, std::span<const std::pair<int, float>> changed);
+    // The voice of a synth playback; null for any other id.
+    std::shared_ptr<const SynthVoice> synthVoice(int instanceId) const;
     // Per-shape measured CPU cost across all interned synth layer shapes.
     std::vector<SynthShapeCost> synthShapeStats() const { return synthShapeCosts(); }
 
@@ -773,12 +783,15 @@ private:
     using ClipList = std::vector<std::shared_ptr<AudioClip>>;
     using PlaybackList = std::vector<std::shared_ptr<ClipPlayback>>;
     using BusList = std::vector<std::shared_ptr<Bus>>;
+    using GraphSourceList = std::vector<std::shared_ptr<GraphSource>>;
 
     // The device callback (AudioBlockFn), on its realtime thread.
     static void deviceCallback(void* userdata, const AudioBlock& block);
     void mixMic(float* stereo, int numFrames) const;
-    void processOutputChunk(float* out, int numFrames);
-    void renderInternal(int numFrames);
+    // One block of the whole pipeline: into `out` for the device's callback;
+    // null for renderBlock(), which has no microphone and no one listening.
+    void renderChunk(float* out, int numFrames);
+    void mixGraphSources(float* masterBuf, int numFrames);
     void generateSamples(int numFrames, const BusList& buses);
     void processBusEffects(Bus& bus, int numFrames);
     void processBusFilters(Bus& bus, float* buf, int numFrames);
@@ -871,6 +884,9 @@ private:
     AtomicSharedPtr<const BusList> buses_{rcu_, std::make_shared<const BusList>()};
     std::mutex busWriteMutex_;
     int nextBusId_ = 1;   // 0 is reserved for master
+
+    AtomicSharedPtr<const GraphSourceList> graphSources_{rcu_, std::make_shared<const GraphSourceList>()};
+    std::mutex graphSourceMutex_;
 
     std::shared_ptr<Bus> findBus(int busId) const;
 
@@ -999,7 +1015,6 @@ private:
     // Pre-allocated scratch buffer for the output callback (avoids heap
     // allocs on the audio thread).
     std::vector<float> outputScratch_;
-    std::function<void(int)> renderBlockHook_;
 
     // Max decoded clip size (bytes). 0 = unlimited.
     size_t maxClipDecodedBytes_ = 200 * 1024 * 1024;  // 200 MB

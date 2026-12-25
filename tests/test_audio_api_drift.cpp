@@ -293,7 +293,7 @@ static void test_master_setters() {
         expectTypeError(() => ctx.createMediaStreamSource({}), "createMediaStreamSource({})");
         // Elements are the host's (setMediaElementOutput), and there is none here.
         expectTypeError(() => ctx.createMediaElementSource({}), "createMediaElementSource({})");
-        if (ctx.createMediaStreamSource() !== undefined) throw new Error("createMediaStreamSource() should be undefined");
+        expectTypeError(() => ctx.createMediaStreamSource(), "createMediaStreamSource()");
         expectTypeError(() => ctx.createSequence({}), "createSequence({})");
         if (ctx.createSequence() !== undefined) throw new Error("createSequence() should be undefined");
         const seq = ctx.createSequence(ctx.createVoiceAllocator());
@@ -306,7 +306,7 @@ static void test_master_setters() {
 
 static void test_nodes() {
     // Analyser `source`, oscillator gain through connect(), biquad
-    // connect/disconnect, filter slot exhaustion.
+    // filters by the dozen.
     runScript("nodes: analyser source / osc gain / biquad", withPrelude(R"JS(
         const analyser = ctx.createAnalyser();
         if (analyser.source !== 0) throw new Error("analyser.source default " + analyser.source);
@@ -341,16 +341,9 @@ static void test_nodes() {
         if (loud.tail !== 0 || quiet.tail !== 0) throw new Error("oscillator kept sounding after stop()");
         if (loud.mic !== 0) throw new Error("analyser.source = 1 read the output ring: " + loud.mic);
 
-        const filter = ctx.createBiquadFilter();
-        filter.connect(ctx.destination);
-        filter.disconnect();
-        const filters = [];
-        let slotError = null;
-        try { for (let i = 0; i < 64; i++) filters.push(ctx.createBiquadFilter()); } catch (e) { slotError = e; }
-        if (!slotError || slotError instanceof TypeError || slotError.message !== "No filter slots available")
-            throw new Error("createBiquadFilter past the slot cap: " + slotError);
-        // Take the master lowpasses back out of the chain for the later tests.
-        for (const f of filters) f.disconnect();
+        // As many as a script likes, and none of them on a sound it is not
+        // connected to.
+        for (let i = 0; i < 64; i++) ctx.createBiquadFilter().connect(ctx.destination);
         const probe = ctx.createOscillator();
         probe.connect(ctx.destination);
         probe.start();

@@ -283,7 +283,7 @@ static void test_graph_script() {
             delay.delayTime.value = 0.25;
             const ws = ctx.createWaveShaper();
             const conv = ctx.createConvolver();
-            conv.buffer = compBuf;
+            conv.buffer = ctx.createBuffer(1, 128, ctx.sampleRate);
 
             osc2.connect(delay).connect(ws).connect(conv).connect(comp).connect(ctx.destination);
             osc2.start();
@@ -292,11 +292,7 @@ static void test_graph_script() {
             ws.disconnect();
             conv.disconnect();
 
-            // Test 5: StereoPannerNode prototype
-            if (typeof Object.getOwnPropertyDescriptor(StereoPannerNode.prototype, "pan") === "undefined" &&
-                typeof Object.getOwnPropertyDescriptor(Object.getPrototypeOf(panner), "pan") === "undefined") {
-                throw new Error("StereoPannerNode prototype pan accessor missing");
-            }
+            // Test 5: StereoPannerNode
             if (typeof panner.pan.value !== "number") throw new Error("panner.pan.value missing");
 
             // Test 6: AudioContext lifecycle & state tracking

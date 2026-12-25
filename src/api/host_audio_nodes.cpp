@@ -1,13 +1,21 @@
+// AudioNode: what every node has (connect, disconnect, the channel mixing of
+// its inputs, the EventTarget members), how one is made and joins its
+// context's graph (host_audio_graph.h), and GainNode, which has nothing more.
+
 #include "host_audio_internal.h"
+
+#include <string_view>
+#include <utility>
 
 namespace broaudio::api {
 
 HostClass g_audioNodeClass;
-HostClass g_audioDestinationNodeClass;
+
+namespace {
+
 HostClass g_gainNodeClass;
-HostClass g_oscillatorNodeClass;
-HostClass g_periodicWaveClass;
-HostClass g_biquadFilterNodeClass;
+
+}  // namespace
 
 broaudio::BiquadFilter::Type parseFilterType(const std::string& str) {
     if (str == "highpass") return broaudio::BiquadFilter::Type::Highpass;
@@ -61,79 +69,18 @@ const char* waveformToString(broaudio::Waveform wf) {
     }
 }
 
-void hostAudioNodeDtor(void* p) {
-    delete static_cast<HostAudioNode*>(p);
+HostAudioNode::~HostAudioNode() {
+    if (node && node->graph) node->graph->orphaned(*node);
 }
 
-void hostGainDtor(void* p) {
-    delete static_cast<HostGainNode*>(p);
-}
-
-void hostOscillatorDtor(void* p) {
-    auto* osc = static_cast<HostOscillatorNode*>(p);
-    if (osc) {
-        if (osc->voiceId >= 0) {
-            // Runs in the sweep: never create the default engine from here.
-            auto* e = existingAudioEngine();
-            if (e) {
-                e->stopVoice(osc->voiceId, e->currentTime());
-                e->removeVoice(osc->voiceId);
-            }
-        }
-        delete osc;
-    }
-}
-
-void hostPeriodicWaveDtor(void* p) {
-    delete static_cast<HostPeriodicWave*>(p);
-}
-
-void hostBiquadFilterDtor(void* p) {
-    auto* filter = static_cast<HostBiquadFilterNode*>(p);
-    if (filter) {
-        if (filter->slot >= 0) {
-            // Runs in the sweep: never create the default engine from here.
-            auto* e = existingAudioEngine();
-            if (e) {
-                e->releaseFilterSlot(filter->slot);
-            }
-        }
-        delete filter;
-    }
-}
+void hostAudioNodeDtor(void* p) { delete static_cast<HostAudioNode*>(p); }
 
 HostAudioNode* hostAudioNodeOf(Value v) {
     if (!ev::isObject(v)) return nullptr;
     // Every node class inherit()s g_audioNodeClass, so this answers for any
-    // node's payload (each leads with its HostAudioNode) and nothing else.
+    // node's payload (each is a HostAudioNode) and nothing else.
     auto* p = static_cast<HostAudioNode*>(g_audioNodeClass.unwrap(v));
-    if (!p || p->tag != kHostAudioNodeTag) return nullptr;
-    return p;
-}
-
-HostPeriodicWave* hostPeriodicWaveOf(Value v) {
-    if (!ev::isObject(v)) return nullptr;
-    auto* p = static_cast<HostPeriodicWave*>(g_periodicWaveClass.unwrap(v));
-    if (!p || p->tag != kHostPeriodicWaveTag) return nullptr;
-    return p;
-}
-
-// Append `target` to the node's `_targets` array (created on first use).
-static void appendConnectTarget(const ev::Persistent& self, const ev::Persistent& target) {
-    ev::Persistent arr(ev::getProperty(self.get(), "_targets"));
-    if (!ev::isObject(arr.get())) {
-        arr.set(ev::makeArray(0));
-        ev::setProperty(self.get(), "_targets", arr.get());
-    }
-    Value lenV = ev::getProperty(arr.get(), "length");
-    const uint32_t n = ev::isNumber(lenV) ? saturateU32(ev::toDouble(lenV)) : 0;
-    ev::setElement(arr.get(), n, target.get());
-}
-
-static bool sameNode(Value a, Value b) {
-    if (ev::toBits(a) == ev::toBits(b)) return true;
-    void* da = ev::handleData(a);
-    return da != nullptr && da == ev::handleData(b);
+    return p && p->tag == kHostAudioNodeTag ? p : nullptr;
 }
 
 // ---- EventTarget subset ------------------------------------------------------
@@ -273,727 +220,274 @@ void decorateEventTargetMembers(ObjectBuilder& b) {
     });
 }
 
-// The master-bus effect a Delay / DynamicsCompressor / WaveShaper /
-// Convolver node stands for, switched on (fully wet) and set from the node's
-// params at engine time `t`. The compressor's threshold is dB on the node and
-// linear on the bus; its attack and release are seconds on the node and
-// milliseconds on the bus.
-static void driveMasterEffect(broaudio::Engine& eng, HostAudioNode* node, double t) {
-    constexpr int kMaster = Engine::MASTER_BUS_ID;
-    switch (node->nodeType) {
-    case AudioNodeType::Delay: {
-        auto* dn = reinterpret_cast<HostDelayNode*>(node);
-        eng.setDelayEnabled(true);
-        eng.setDelayTime(dn->delayTimeParam ? dn->delayTimeParam->evaluate(t) : 0.0f);
-        eng.setDelayMix(1.0f);
-        break;
+// ---- connect and disconnect ---------------------------------------------------
+
+namespace {
+
+// connect()'s and disconnect()'s port arguments, checked against `count`.
+int portArg(std::span<const Value> a, size_t i, int count, const char* what) {
+    const uint32_t port = hasArg(a, i) ? saturateU32(numAt(a, i)) : 0;
+    if (port >= static_cast<uint32_t>(count)) {
+        throwDomException("IndexSizeError", std::string("AudioNode.") + what + " " + std::to_string(port) +
+                                                " is out of range: there are " + std::to_string(count));
     }
-    case AudioNodeType::DynamicsCompressor: {
-        auto* comp = reinterpret_cast<HostDynamicsCompressorNode*>(node);
-        const float th = comp->thresholdParam ? comp->thresholdParam->evaluate(t) : -24.0f;
-        const float ra = comp->ratioParam ? comp->ratioParam->evaluate(t) : 12.0f;
-        const float at = comp->attackParam ? comp->attackParam->evaluate(t) : 0.003f;
-        const float re = comp->releaseParam ? comp->releaseParam->evaluate(t) : 0.25f;
-        eng.setBusCompressorEnabled(kMaster, true);
-        eng.setBusCompressorThreshold(kMaster, compressorThresholdLinear(th));
-        eng.setBusCompressorRatio(kMaster, ra);
-        eng.setBusCompressorAttack(kMaster, at * 1000.0f);
-        eng.setBusCompressorRelease(kMaster, re * 1000.0f);
-        break;
+    return static_cast<int>(port);
+}
+
+// connect(destination, output = 0, input = 0), connect(param, output = 0).
+Value connectNode(Value self, std::span<const Value> a) {
+    HostAudioNode* from = hostAudioNodeOf(self);
+    if (!from) return ev::throwTypeError("AudioNode.connect: not an AudioNode");
+    if (a.empty()) return ev::throwTypeError("AudioNode.connect: destination argument required");
+    if (const ParamRef param = hostAudioParamRef(a[0])) {
+        if (param->index < 0) return throwNotSupportedError("AudioNode.connect: an AudioListener's params take no audio");
+        if (param->graph != from->graph()) {
+            return throwDomException("InvalidAccessError", "AudioNode.connect: the param is of another context");
+        }
+        const int output = portArg(a, 1, from->node->render->outputs, "connect: output");
+        const GraphNodeRef owner = param->node.lock();
+        if (owner && from->graph()) from->graph()->connect(*from->node, output, *owner, 0, param->index);
+        return ev::undefined();
     }
-    case AudioNodeType::WaveShaper:
-        eng.setBusDistortionEnabled(kMaster, true);
-        eng.setBusDistortionMode(kMaster, DistortionMode::SoftClip);
-        eng.setBusDistortionMix(kMaster, 1.0f);
-        break;
+    HostAudioNode* to = hostAudioNodeOf(a[0]);
+    if (!to) return ev::throwTypeError("AudioNode.connect: destination must be an AudioNode or AudioParam");
+    if (to->graph() != from->graph()) {
+        return throwDomException("InvalidAccessError", "AudioNode.connect: the destination is of another context");
+    }
+    const int output = portArg(a, 1, from->node->render->outputs, "connect: output");
+    const int input = portArg(a, 2, to->node->render->inputs, "connect: input");
+    if (from->graph()) from->graph()->connect(*from->node, output, *to->node, input);
+    return a[0];
+}
+
+// disconnect(), disconnect(output), disconnect(destination, output, input),
+// disconnect(param, output).
+Value disconnectNode(Value self, std::span<const Value> a) {
+    HostAudioNode* from = hostAudioNodeOf(self);
+    if (!from) return ev::throwTypeError("AudioNode.disconnect: not an AudioNode");
+    if (!from->graph()) return ev::undefined();
+    AudioGraph& graph = *from->graph();
+    const int outputs = from->node->render->outputs;
+    if (a.empty() || ev::isUndefined(a[0])) {
+        graph.disconnect(*from->node, [](const GraphEdge&) { return true; });
+        return ev::undefined();
+    }
+    const ParamRef param = hostAudioParamRef(a[0]);
+    HostAudioNode* to = hostAudioNodeOf(a[0]);
+    if (!param && !to) {
+        if (ev::isObject(a[0])) {
+            return ev::throwTypeError("AudioNode.disconnect: destination must be an AudioNode or AudioParam");
+        }
+        const int output = portArg(a, 0, outputs, "disconnect: output");
+        graph.disconnect(*from->node, [&](const GraphEdge& e) { return e.output == output; });
+        return ev::undefined();
+    }
+    const int output = hasArg(a, 1) ? portArg(a, 1, outputs, "disconnect: output") : -1;
+    const int input = to && hasArg(a, 2) ? portArg(a, 2, to->node->render->inputs, "disconnect: input") : -1;
+    const GraphNodeRef owner = param ? param->node.lock() : to->node;
+    const int cut = graph.disconnect(*from->node, [&](const GraphEdge& e) {
+        return e.to == owner.get() && (param ? e.param == param->index : e.param < 0) &&
+               (output < 0 || e.output == output) && (input < 0 || e.input == input);
+    });
+    if (cut == 0) return throwDomException("InvalidAccessError", "AudioNode.disconnect: that is not connected");
+    return ev::undefined();
+}
+
+// ---- Channel mixing -------------------------------------------------------------
+
+const char* modeName(uint8_t mode) {
+    return mode == NodeSettings::kModeExplicit ? "explicit" : mode == NodeSettings::kModeClampedMax ? "clamped-max" : "max";
+}
+
+// The channel mixing Web Audio gives each kind of node.
+void setChannelDefaults(GraphNode& n) {
+    const auto set = [&](uint32_t count, uint8_t mode, bool discrete = false) {
+        NodeSettings& s = n.edit();
+        s.channelCount = count;
+        s.channelCountMode = mode;
+        s.discrete = discrete;
+    };
+    switch (n.render->kind) {
+    case AudioNodeType::StereoPanner:
+    case AudioNodeType::Panner:
     case AudioNodeType::Convolver:
-        eng.setBusReverbEnabled(kMaster, true);
-        eng.setBusReverbMix(kMaster, 1.0f);
+    case AudioNodeType::DynamicsCompressor: return set(2, NodeSettings::kModeClampedMax);
+    case AudioNodeType::ChannelSplitter:
+        return set(static_cast<uint32_t>(n.render->outputs), NodeSettings::kModeExplicit, true);
+    case AudioNodeType::ChannelMerger: return set(1, NodeSettings::kModeExplicit);
+    case AudioNodeType::MediaStreamDestination: return set(2, NodeSettings::kModeExplicit);
+    default: return;
+    }
+}
+
+// Whether a script may give `n` this channel mixing; throws when not.
+void checkMixing(const HostAudioNode& n, double count, uint8_t mode, bool discrete) {
+    const NodeSettings& s = n.node->settings();
+    if (!(count >= 1.0 && count <= kMaxChannels)) throwNotSupportedError("AudioNode.channelCount: must be in 1..32");
+    switch (n.kind()) {
+    case AudioNodeType::StereoPanner:
+    case AudioNodeType::Panner:
+    case AudioNodeType::Convolver:
+    case AudioNodeType::DynamicsCompressor:
+        if (count > 2.0) throwNotSupportedError("AudioNode.channelCount: this node takes at most 2");
+        if (mode == NodeSettings::kModeMax) {
+            throwNotSupportedError("AudioNode.channelCountMode: this node's cannot be 'max'");
+        }
+        break;
+    case AudioNodeType::ChannelSplitter:
+    case AudioNodeType::ChannelMerger:
+        if (count != s.channelCount) throwInvalidStateError("AudioNode.channelCount: this node's cannot be changed");
+        if (mode != s.channelCountMode) {
+            throwInvalidStateError("AudioNode.channelCountMode: this node's cannot be changed");
+        }
+        if (n.kind() == AudioNodeType::ChannelSplitter && discrete != s.discrete) {
+            throwInvalidStateError("AudioNode.channelInterpretation: this node's cannot be changed");
+        }
+        break;
+    case AudioNodeType::Destination:
+        if (n.graph() && n.graph()->live()) {
+            if (count > 2.0) throwDomException("IndexSizeError", "AudioDestinationNode.channelCount: over maxChannelCount");
+        } else if (count != s.channelCount || mode != s.channelCountMode) {
+            throwInvalidStateError("AudioDestinationNode: an OfflineAudioContext's channels cannot be changed");
+        }
         break;
     default:
         break;
     }
 }
 
-// connect/disconnect live once on AudioNode.prototype (the class check pins
-// that). Every AudioNode records its connect() targets in its own `_targets`
-// array -- a property, so the collector sees the edge and a feedback loop of
-// otherwise-unreferenced nodes is collectable -- for the start()-time graph
-// walk (GainNode volume, PannerNode spatialization, ...). connect also
-// dispatches on the node kind for connections that mean something to the
-// engine: biquad connect/disconnect enables/disables its filter slot, and
-// the mic source connecting to an analyser points the analyser at the mic
-// ring.
+}  // namespace
+
 void decorateAudioNodeProto(ObjectBuilder& b) {
-    b.def("connect", 3, [](Value self_, std::span<const Value> a) -> Value {
-        if (!hasArg(a, 0)) return ev::throwTypeError("AudioNode.connect: destination argument required");
-        ev::Persistent target(a[0]);
-        if (!hostAudioNodeOf(target.get()) && !hostAudioParamOf(target.get())) {
-            return ev::throwTypeError("AudioNode.connect: destination must be an AudioNode or AudioParam");
-        }
-        ev::Persistent self(self_);
-        HostAudioNode* node = hostAudioNodeOf(self.get());
-        const bool toParam = hostAudioParamOf(target.get()) != nullptr;
-        if (node) {
-            const uint32_t output = hasArg(a, 1) ? saturateU32(numAt(a, 1)) : 0;
-            const uint32_t input = hasArg(a, 2) && !toParam ? saturateU32(numAt(a, 2)) : 0;
-            const uint32_t port = (std::min<uint32_t>(output, 0xffff) << 16) | std::min<uint32_t>(input, 0xffff);
-            // The same edge twice is one edge.
-            std::vector<ev::Persistent> existing = connectTargetsOf(self.get());
-            node->targetPorts.resize(existing.size(), 0);
-            for (size_t i = 0; i < existing.size(); ++i) {
-                if (node->targetPorts[i] == port && sameNode(existing[i].get(), target.get()))
-                    return toParam ? ev::undefined() : target.get();
-            }
-            appendConnectTarget(self, target);
-            node->targetPorts.push_back(port);
-            // An offline context's graph is rendered from these edges alone
-            // (host_audio_offline_graph.cpp); nothing in the engine changes.
-            if (node->offline) return toParam ? ev::undefined() : target.get();
-            auto* eng = getAudioEngine();
-            const double now = eng ? eng->currentTime() : 0.0;
-            switch (node->nodeType) {
-            case AudioNodeType::BiquadFilter:
-                if (HostBiquadFilterNode* filter = filterOf(self.get())) {
-                    if (eng && filter->slot >= 0) eng->setFilterEnabled(filter->slot, true);
-                }
-                break;
-            case AudioNodeType::MediaStreamSource:
-                if (HostAnalyserNode* analyser = analyserOf(target.get())) analyser->source = 1;
-                break;
-            default:
-                // Nothing for an analyser here. Sources play to the master
-                // bus whether connected or not, so an analyser fed by a live
-                // source (an oscillator, or any path from one) reads the
-                // engine's output mix, where that source is. Only a buffer
-                // source's start() switches it to its input tap, which that
-                // start fills (host_audio_buffer.cpp); flagging the tap here
-                // made an oscillator-fed analyser read an empty tap.
-                break;
-            }
-
-            // A master-bus effect node on either end of the edge switches its
-            // effect on.
-            if (eng) {
-                driveMasterEffect(*eng, node, now);
-                if (HostAudioNode* destNode = hostAudioNodeOf(target.get())) driveMasterEffect(*eng, destNode, now);
-            }
-            walkMediaElementSources();
-            workletGraphChanged(self.get());
-        }
-        return toParam ? ev::undefined() : target.get();
-    });
-
-    b.def("disconnect", 1, [](Value self_, std::span<const Value> a) -> Value {
-        ev::Persistent self(self_);
-        HostAudioNode* node = hostAudioNodeOf(self.get());
-        if (node) {
-            // disconnect(), disconnect(output), disconnect(destination
-            // [, output [, input]]).
-            const bool all = a.empty() || ev::isUndefined(a[0]);
-            const bool byOutput = !all && ev::isNumber(a[0]);
-            ev::Persistent target(all || byOutput ? ev::undefined() : a[0]);
-            const bool hasOut = byOutput || hasArg(a, 1);
-            const uint32_t output = byOutput ? saturateU32(numAt(a, 0)) : hasArg(a, 1) ? saturateU32(numAt(a, 1)) : 0;
-            const bool hasIn = !byOutput && hasArg(a, 2);
-            const uint32_t input = hasIn ? saturateU32(numAt(a, 2)) : 0;
-            std::vector<ev::Persistent> targets = connectTargetsOf(self.get());
-            node->targetPorts.resize(targets.size(), 0);
-            std::vector<ev::Persistent> kept;
-            std::vector<uint32_t> keptPorts;
-            for (size_t i = 0; i < targets.size(); ++i) {
-                const uint32_t port = node->targetPorts[i];
-                const bool match = all || ((byOutput || sameNode(targets[i].get(), target.get())) &&
-                                           (!hasOut || (port >> 16) == output) &&
-                                           (!hasIn || (port & 0xffff) == input));
-                if (match) {
-                    if (HostAnalyserNode* an = analyserOf(targets[i].get())) an->hasConnectedInput = false;
-                } else {
-                    kept.push_back(std::move(targets[i]));
-                    keptPorts.push_back(port);
-                }
-            }
-            node->targetPorts = std::move(keptPorts);
-            ev::Persistent arr(ev::makeArray(0));
-            for (size_t i = 0; i < kept.size(); ++i) {
-                arr.set(ev::setElement(arr.get(), static_cast<uint32_t>(i), kept[i].get()));
-            }
-            ev::setProperty(self.get(), "_targets", arr.get());
-            if (node->offline) return ev::undefined();
-            if (node->nodeType == AudioNodeType::BiquadFilter) {
-                if (HostBiquadFilterNode* filter = filterOf(self.get())) {
-                    auto* eng = getAudioEngine();
-                    if (eng && filter->slot >= 0) eng->setFilterEnabled(filter->slot, false);
-                }
-            } else if (node->nodeType == AudioNodeType::Delay) {
-                auto* eng = getAudioEngine();
-                if (eng) eng->setDelayEnabled(false);
-            } else if (node->nodeType == AudioNodeType::DynamicsCompressor) {
-                auto* eng = getAudioEngine();
-                if (eng) eng->setBusCompressorEnabled(Engine::MASTER_BUS_ID, false);
-            } else if (node->nodeType == AudioNodeType::WaveShaper) {
-                auto* eng = getAudioEngine();
-                if (eng) eng->setBusDistortionEnabled(Engine::MASTER_BUS_ID, false);
-            } else if (node->nodeType == AudioNodeType::Convolver) {
-                auto* eng = getAudioEngine();
-                if (eng) eng->setBusReverbEnabled(Engine::MASTER_BUS_ID, false);
-            }
-            walkMediaElementSources();
-            workletGraphChanged(self.get());
-        }
-        return ev::undefined();
-    });
-
+    b.def("connect", 3, connectNode);
+    b.def("disconnect", 3, disconnectNode);
     decorateEventTargetMembers(b);
 
-    b.accessor("numberOfInputs", [](Value self_, std::span<const Value>) {
-        HostAudioNode* node = hostAudioNodeOf(self_);
-        if (!node) return ev::fromDouble(1.0);
-        if (node->nodeType == AudioNodeType::Oscillator ||
-            node->nodeType == AudioNodeType::BufferSource || node->nodeType == AudioNodeType::MediaElementSource) {
-            return ev::fromDouble(0.0);
-        }
-        if (node->nodeType == AudioNodeType::ChannelMerger) {
-            auto* m = reinterpret_cast<HostChannelMergerNode*>(node);
-            return ev::fromDouble(m->numberOfInputs);
-        }
-        uint32_t in = 1, out = 1;
-        workletPorts(node, in, out);
-        return ev::fromDouble(in);
+    b.accessor("numberOfInputs", [](Value self, std::span<const Value>) {
+        const HostAudioNode* n = hostAudioNodeOf(self);
+        return n ? ev::fromDouble(n->node->render->inputs) : ev::undefined();
+    }, nullptr);
+    b.accessor("numberOfOutputs", [](Value self, std::span<const Value>) {
+        const HostAudioNode* n = hostAudioNodeOf(self);
+        return n ? ev::fromDouble(n->node->render->outputs) : ev::undefined();
     }, nullptr);
 
-    b.accessor("numberOfOutputs", [](Value self_, std::span<const Value>) {
-        HostAudioNode* node = hostAudioNodeOf(self_);
-        if (!node) return ev::fromDouble(1.0);
-        if (node->nodeType == AudioNodeType::Destination || node->nodeType == AudioNodeType::MediaStreamDestination) {
-            return ev::fromDouble(0.0);
-        }
-        if (node->nodeType == AudioNodeType::ChannelSplitter) {
-            auto* s = reinterpret_cast<HostChannelSplitterNode*>(node);
-            return ev::fromDouble(s->numberOfOutputs);
-        }
-        uint32_t in = 1, out = 1;
-        workletPorts(node, in, out);
-        return ev::fromDouble(out);
-    }, nullptr);
-
-    // The channel mixing of the node's inputs: kept on the node and followed
-    // by an offline context's render; the engine mixes as it always does.
-    b.accessor("channelCount", [](Value self_, std::span<const Value>) {
-        HostAudioNode* node = hostAudioNodeOf(self_);
-        return ev::fromDouble(node ? node->channelCount : 2.0);
-    }, [](Value self_, std::span<const Value> a) {
-        HostAudioNode* node = hostAudioNodeOf(self_);
-        if (!node) return ev::undefined();
-        const double n = numAt(a, 0);
-        if (!(n >= 1.0 && n <= 32.0)) return throwNotSupportedError("AudioNode.channelCount: out of range");
-        node->channelCount = static_cast<uint32_t>(n);
+    b.accessor("channelCount", [](Value self, std::span<const Value>) {
+        const HostAudioNode* n = hostAudioNodeOf(self);
+        return n ? ev::fromDouble(n->node->settings().channelCount) : ev::undefined();
+    }, [](Value self, std::span<const Value> a) {
+        const HostAudioNode* n = hostAudioNodeOf(self);
+        if (!n) return ev::undefined();
+        const double count = std::trunc(numAt(a, 0));
+        checkMixing(*n, count, n->node->settings().channelCountMode, n->node->settings().discrete);
+        n->node->edit().channelCount = static_cast<uint32_t>(count);
         return ev::undefined();
     });
-
-    b.accessor("channelCountMode", [](Value self_, std::span<const Value>) {
-        HostAudioNode* node = hostAudioNodeOf(self_);
-        const uint8_t m = node ? node->channelCountMode : HostAudioNode::kModeMax;
-        return ev::fromUtf8(m == HostAudioNode::kModeExplicit ? "explicit"
-                            : m == HostAudioNode::kModeClampedMax ? "clamped-max" : "max");
-    }, [](Value self_, std::span<const Value> a) {
-        HostAudioNode* node = hostAudioNodeOf(self_);
-        if (!node || a.empty() || !ev::isString(a[0])) return ev::undefined();
-        const std::string m = ev::toUtf8(a[0]);
-        if (m == "max") node->channelCountMode = HostAudioNode::kModeMax;
-        else if (m == "clamped-max") node->channelCountMode = HostAudioNode::kModeClampedMax;
-        else if (m == "explicit") node->channelCountMode = HostAudioNode::kModeExplicit;
+    b.accessor("channelCountMode", [](Value self, std::span<const Value>) {
+        const HostAudioNode* n = hostAudioNodeOf(self);
+        return n ? ev::fromUtf8(modeName(n->node->settings().channelCountMode)) : ev::undefined();
+    }, [](Value self, std::span<const Value> a) {
+        const HostAudioNode* n = hostAudioNodeOf(self);
+        if (!n || a.empty() || !ev::isString(a[0])) return ev::undefined();
+        const std::string name = ev::toUtf8(a[0]);
+        for (const uint8_t mode : {NodeSettings::kModeMax, NodeSettings::kModeClampedMax, NodeSettings::kModeExplicit}) {
+            if (name != modeName(mode)) continue;
+            checkMixing(*n, n->node->settings().channelCount, mode, n->node->settings().discrete);
+            n->node->edit().channelCountMode = mode;
+        }
         return ev::undefined();
     });
-
-    b.accessor("channelInterpretation", [](Value self_, std::span<const Value>) {
-        HostAudioNode* node = hostAudioNodeOf(self_);
-        return ev::fromUtf8(node && node->discrete ? "discrete" : "speakers");
-    }, [](Value self_, std::span<const Value> a) {
-        HostAudioNode* node = hostAudioNodeOf(self_);
-        if (!node || a.empty() || !ev::isString(a[0])) return ev::undefined();
-        const std::string m = ev::toUtf8(a[0]);
-        if (m == "discrete") node->discrete = true;
-        else if (m == "speakers") node->discrete = false;
+    b.accessor("channelInterpretation", [](Value self, std::span<const Value>) {
+        const HostAudioNode* n = hostAudioNodeOf(self);
+        return n ? ev::fromUtf8(n->node->settings().discrete ? "discrete" : "speakers") : ev::undefined();
+    }, [](Value self, std::span<const Value> a) {
+        const HostAudioNode* n = hostAudioNodeOf(self);
+        if (!n || a.empty() || !ev::isString(a[0])) return ev::undefined();
+        const std::string name = ev::toUtf8(a[0]);
+        if (name != "discrete" && name != "speakers") return ev::undefined();
+        checkMixing(*n, n->node->settings().channelCount, n->node->settings().channelCountMode, name == "discrete");
+        n->node->edit().discrete = name == "discrete";
         return ev::undefined();
     });
 }
 
-Value makeGainNodeValue() {
-    auto* gain = new HostGainNode();
-    gain->base.nodeType = AudioNodeType::Gain;
-    gain->gainParam = makeAudioParam(AudioParamTarget::Gain, -1, 1.0f, -3.4e38f, 3.4e38f, 1.0f);
-    ObjectBuilder b(g_gainNodeClass.make(gain, hostGainDtor));
-    b.set("gain", makeAudioParamValue(gain->gainParam));
+// ---- Making one -----------------------------------------------------------------
+
+GraphNodeRef joinGraph(AudioGraph& graph, std::shared_ptr<RenderNode> render, std::vector<ParamRef> params) {
+    GraphNodeRef n = graph.add(std::move(render), std::move(params));
+    setChannelDefaults(*n);
+    return n;
+}
+
+Value makeAudioNode(Value contextValue, HostClass& cls, std::unique_ptr<HostAudioNode> host,
+                    std::shared_ptr<RenderNode> render, std::span<const ParamSpec> specs) {
+    ev::Persistent context(contextValue);
+    std::vector<ParamRef> params;
+    for (const ParamSpec& s : specs) {
+        params.push_back(makeAudioParam(s.value, s.minValue, s.maxValue));
+        params.back()->kRate = params.back()->alwaysKRate = s.alwaysKRate;
+    }
+    host->node = joinGraph(*contextGraph(context.get()), std::move(render), params);
+    ObjectBuilder b(cls.make(host.release(), hostAudioNodeDtor));
+    b.set("context", context.get());
+    for (size_t i = 0; i < specs.size(); ++i) b.set(specs[i].name, makeAudioParamValue(params[i]));
     return b.get();
 }
 
-void decoratePeriodicWaveProto(ObjectBuilder&) {}
-
-Value makePeriodicWaveValue(const float* real, const float* imag, int count, bool disableNorm) {
-    auto* pw = new HostPeriodicWave();
-    pw->disableNormalization = disableNorm;
-    if (real && count > 0) pw->real.assign(real, real + count);
-    if (imag && count > 0) pw->imag.assign(imag, imag + count);
-
-    if (count > 0) {
-        constexpr int N = broaudio::WavetableBank::TABLE_SIZE;
-        std::vector<float> table(N, 0.0f);
-        for (int n = 0; n < N; ++n) {
-            double phase = 2.0 * M_PI * n / N;
-            double sum = 0.0;
-            for (int k = 0; k < count; ++k) {
-                double r = (k < static_cast<int>(pw->real.size())) ? pw->real[k] : 0.0;
-                double im = (k < static_cast<int>(pw->imag.size())) ? pw->imag[k] : 0.0;
-                sum += r * std::cos(k * phase) + im * std::sin(k * phase);
-            }
-            table[n] = static_cast<float>(sum);
-        }
-
-        if (!disableNorm) {
-            float maxAbs = 0.0f;
-            for (float s : table) maxAbs = std::max(maxAbs, std::abs(s));
-            if (maxAbs > 1e-6f) {
-                float inv = 1.0f / maxAbs;
-                for (float& s : table) s *= inv;
-            }
-        }
-
-        auto* eng = getAudioEngine();
-        int sr = eng ? eng->sampleRate() : 48000;
-        pw->wavetable = broaudio::WavetableBank::createFromWaveform(table.data(), N, sr);
-    }
-
-    return g_periodicWaveClass.make(pw, hostPeriodicWaveDtor);
+Value asSubclass(Value instance, HostClass& cls, Value nodeValue) {
+    if (!ev::isObject(instance)) return nodeValue;
+    ev::Persistent node(nodeValue);
+    const Value proto = ev::getPrototype(instance);
+    if (!ev::isObject(proto) || ev::toBits(proto) == ev::toBits(cls.prototype())) return node.get();
+    return ev::setPrototype(node.get(), proto);
 }
 
-// A DelayNode / DynamicsCompressorNode on a started path drives the master
-// bus's delay / compressor: point its params there, so later value sets and
-// automation reach it (host_audio_live.cpp applyDirectTarget).
-static void bindToMasterBus(HostDelayNode* dn) {
-    if (dn->delayTimeParam) dn->delayTimeParam->targetId = Engine::MASTER_BUS_ID;
+void applyNodeOptions(Value nodeValue, Value optionsValue, const std::vector<const char*>& members) {
+    if (!ev::isObject(optionsValue)) return;
+    ev::Persistent node(nodeValue), options(optionsValue);
+    const auto apply = [&](const char* name) {
+        ev::Persistent v(ev::getProperty(options.get(), name));
+        if (ev::isUndefined(v.get())) return;
+        if (const ParamRef p = hostAudioParamRef(ev::getProperty(node.get(), name))) {
+            setAudioParamValue(p, static_cast<float>(ev::toDouble(v.get())));
+        } else {
+            ev::setProperty(node.get(), name, v.get());
+        }
+    };
+    for (const char* name : members) apply(name);
+    for (const char* name : {"channelCount", "channelCountMode", "channelInterpretation"}) apply(name);
 }
 
-static void bindToMasterBus(HostDynamicsCompressorNode* comp) {
-    for (const ParamRef* p : {&comp->thresholdParam, &comp->kneeParam, &comp->ratioParam,
-                              &comp->attackParam, &comp->releaseParam}) {
-        if (*p) (*p)->targetId = Engine::MASTER_BUS_ID;
-    }
+double numberOption(Value options, const char* name, double fallback) {
+    if (!ev::isObject(options)) return fallback;
+    const Value v = ev::getProperty(options, name);
+    return ev::isUndefined(v) ? fallback : ev::toDouble(v);
 }
 
-void engageMasterEffect(broaudio::Engine& eng, HostAudioNode* node, double t) {
-    if (!node) return;
-    switch (node->nodeType) {
-    case AudioNodeType::Delay:
-        bindToMasterBus(reinterpret_cast<HostDelayNode*>(node));
-        break;
-    case AudioNodeType::DynamicsCompressor:
-        bindToMasterBus(reinterpret_cast<HostDynamicsCompressorNode*>(node));
-        break;
-    case AudioNodeType::WaveShaper:
-    case AudioNodeType::Convolver:
-        break;
-    default:
-        return;
-    }
-    driveMasterEffect(eng, node, t);
+void installNodeClass(HostClass& cls, const char* name, Value (*make)(Value context, Value options),
+                      std::function<void(ObjectBuilder&)> decorate, std::vector<const char*> members) {
+    cls.install(name, 1, [&cls, name, make, members = std::move(members)](Value self, std::span<const Value> a) -> Value {
+        ev::Persistent instance(self);
+        requireGraph(a.empty() ? ev::undefined() : a[0], name);
+        ev::Persistent node(make(a[0], a.size() > 1 ? a[1] : ev::undefined()));
+        node.set(asSubclass(instance.get(), cls, node.get()));
+        applyNodeOptions(node.get(), a.size() > 1 ? a[1] : ev::undefined(), members);
+        return node.get();
+    }, std::move(decorate));
+    cls.inherit(g_audioNodeClass);
 }
 
-void decorateOscillatorNodeProto(ObjectBuilder& b) {
-    // connect(gain) is handled by the shared AudioNode.connect (see
-    // decorateAudioNodeProto); start() reads the remembered gain.value.
-    b.accessor("type",
-               [](Value self_, std::span<const Value>) {
-                   HostOscillatorNode* osc = oscOf(self_);
-                   if (!osc) return ev::undefined();
-                   return ev::fromUtf8(osc->type);
-               },
-               [](Value self_, std::span<const Value> a) {
-                   HostOscillatorNode* osc = oscOf(self_);
-                   if (!osc || a.empty() || ev::isObject(a[0]) || ev::isUndefined(a[0])) return ev::undefined();
-                   std::string t = ev::toUtf8(a[0]);
-                   if (osc->base.offline) {
-                       // Web Audio's four, and 'custom' only through setPeriodicWave.
-                       if (t == "custom") return throwInvalidStateError("OscillatorNode.type: 'custom' is set by setPeriodicWave");
-                       if (t != "sine" && t != "square" && t != "sawtooth" && t != "triangle") return ev::undefined();
-                       osc->type = t;
-                       return ev::undefined();
-                   }
-                   osc->type = t;
-                   auto* eng = getAudioEngine();
-                   if (eng && osc->voiceId >= 0) {
-                       eng->setWaveform(osc->voiceId, parseWaveform(t));
-                   }
-                   return ev::undefined();
-               });
+// ---- GainNode -------------------------------------------------------------------
 
-    // start(when = now): applies the connected GainNode's gain.value to the
-    // voice first, so `osc.connect(gain); gain.gain.value = 0.3; osc.start()`
-    // plays at 0.3 the way the graph says.
-    b.def("start", 1, [](Value self_, std::span<const Value> a) -> Value {
-        HostOscillatorNode* osc = oscOf(self_);
-        if (!osc) return ev::undefined();
-        if (osc->started) return ev::throwError("OscillatorNode cannot be started more than once");
-        if (hasArg(a, 0) && !(numAt(a, 0) >= 0.0)) {
-            return ev::throwRangeError("OscillatorNode.start: when must be a non-negative number");
-        }
-        osc->started = true;
-        if (osc->base.offline) {
-            osc->startTime = hasArg(a, 0) ? numAt(a, 0) : osc->frequencyParam->now();
-            return ev::undefined();
-        }
-        auto* eng = getAudioEngine();
-        if (!eng || osc->voiceId < 0) return ev::undefined();
-        double when = hasArg(a, 0) ? numAt(a, 0) : eng->currentTime();
-        // `osc` is host memory and does not move; the node object is read
-        // through a Persistent because the walk below allocates.
-        ev::Persistent self(self_);
-        LiveSource& live = *osc->live;
-        live.pathGains.clear();
-
-        std::vector<ev::Persistent> queue;
-        std::vector<HostAudioNode*> visited;
-        pushConnectedTargets(self.get(), queue, when);
-        while (!queue.empty()) {
-            ev::Persistent curObj = std::move(queue.back());
-            queue.pop_back();
-            HostAudioNode* cur = hostAudioNodeOf(curObj.get());
-            if (!cur || std::find(visited.begin(), visited.end(), cur) != visited.end()) continue;
-            visited.push_back(cur);
-            if (cur->nodeType == AudioNodeType::AudioWorklet) continue;  // routed below
-
-            // Gain, pan and position are live: the path's params go on the
-            // voice's LiveSource, which recomputes them whenever one changes
-            // and on every tick (host_audio_live.cpp).
-            if (cur->nodeType == AudioNodeType::Gain) {
-                auto* gn = reinterpret_cast<HostGainNode*>(cur);
-                if (gn->gainParam) live.pathGains.push_back(gn->gainParam);
-            } else if (cur->nodeType == AudioNodeType::StereoPanner) {
-                auto* sp = reinterpret_cast<HostStereoPannerNode*>(cur);
-                if (sp->panParam) live.pathPan = sp->panParam;
-            } else if (cur->nodeType == AudioNodeType::Panner) {
-                auto* pn = reinterpret_cast<HostPannerNode*>(cur);
-                for (int i = 0; i < 3; ++i) live.position[i] = pn->positionParams[i];
-                live.posWritten = false;
-                eng->setVoiceSpatialEnabled(osc->voiceId, true);
-                eng->setVoiceSpatialRefDistance(osc->voiceId, pn->refDistance);
-                eng->setVoiceSpatialMaxDistance(osc->voiceId, pn->maxDistance);
-                eng->setVoiceSpatialRolloff(osc->voiceId, pn->rolloffFactor);
-                eng->setVoiceSpatialDistanceModel(osc->voiceId, parseDistanceModel(pn->distanceModel));
-            } else {
-                engageMasterEffect(*eng, cur, when);
-            }
-
-            pushConnectedTargets(curObj.get(), queue, when);
-        }
-
-        workletSourceStarted(self.get(), osc->live);
-        refreshLiveParams(eng->currentTime());
-        eng->startVoice(osc->voiceId, when);
-        holdPlayingSource(osc->live, self.get());
-        return ev::undefined();
-    });
-
-    b.def("stop", 1, [](Value self_, std::span<const Value> a) -> Value {
-        HostOscillatorNode* osc = oscOf(self_);
-        if (!osc) return ev::undefined();
-        if (!osc->started) {
-            return throwInvalidStateError("OscillatorNode.stop: the node has not been started");
-        }
-        if (hasArg(a, 0) && !(numAt(a, 0) >= 0.0)) {
-            return ev::throwRangeError("OscillatorNode.stop: when must be a non-negative number");
-        }
-        osc->stopped = true;
-        if (osc->base.offline) {
-            osc->stopTime = hasArg(a, 0) ? numAt(a, 0) : osc->frequencyParam->now();
-            return ev::undefined();
-        }
-        auto* eng = getAudioEngine();
-        if (eng && osc->voiceId >= 0) {
-            double when = hasArg(a, 0) ? numAt(a, 0) : eng->currentTime();
-            eng->stopVoice(osc->voiceId, when);
-        }
-        return ev::undefined();
-    });
-
-    b.accessor("voiceId", [](Value self_, std::span<const Value>) {
-        HostOscillatorNode* osc = oscOf(self_);
-        return ev::fromDouble(osc ? osc->voiceId : -1);
-    }, nullptr);
-
-    b.def("setPeriodicWave", 1, [](Value self_, std::span<const Value> a) -> Value {
-        HostOscillatorNode* osc = oscOf(self_);
-        if (!osc || a.empty()) return ev::undefined();
-        HostPeriodicWave* pw = hostPeriodicWaveOf(a[0]);
-        if (!pw) return ev::throwTypeError("setPeriodicWave: expected PeriodicWave");
-        osc->type = "custom";
-        osc->waveReal = pw->real;
-        osc->waveImag = pw->imag;
-        osc->waveNormalize = !pw->disableNormalization;
-        if (osc->base.offline) return ev::undefined();
-        auto* eng = getAudioEngine();
-        if (eng && osc->voiceId >= 0 && pw->wavetable) {
-            eng->setWaveform(osc->voiceId, broaudio::Waveform::Wavetable);
-            eng->setVoiceWavetable(osc->voiceId, pw->wavetable);
-        }
-        return ev::undefined();
-    });
+Value makeGainNodeValue(Value context, Value) {
+    static constexpr ParamSpec kParams[] = {{"gain", 1.0f}};
+    return makeAudioNode(context, g_gainNodeClass, std::make_unique<HostAudioNode>(),
+                         std::make_shared<RenderNode>(AudioNodeType::Gain, 1, 1), kParams);
 }
 
-Value makeOscillatorNodeValue() {
-    auto* osc = new HostOscillatorNode();
-    osc->base.nodeType = AudioNodeType::Oscillator;
-
-    const bool offline = offlineCreationClock() != nullptr;
-    auto* eng = offline ? nullptr : getAudioEngine();
-    if (eng) {
-        osc->voiceId = eng->createVoice();
-        eng->setWaveform(osc->voiceId, broaudio::Waveform::Sine);
-        eng->setFrequency(osc->voiceId, 440.0f);
-    }
-
-    int voiceId = osc->voiceId;
-    osc->frequencyParam = makeAudioParam(AudioParamTarget::VoiceFrequency, voiceId, 440.0f, 0.0f, 24000.0f, 440.0f);
-    osc->detuneParam = makeAudioParam(AudioParamTarget::VoiceDetune, voiceId, 0.0f, -153600.0f, 153600.0f, 0.0f);
-    osc->panParam = makeAudioParam(AudioParamTarget::VoicePan, voiceId, 0.0f, -1.0f, 1.0f, 0.0f);
-    osc->gainParam = makeAudioParam(AudioParamTarget::Gain, voiceId, 1.0f, 0.0f, 10.0f, 1.0f);
-
-    // The voice's frequency, gain and pan are functions of these params (and,
-    // once started, of the params on its path): live from creation, so a set
-    // before start() reaches the voice as one after it does.
-    if (!offline) {
-        osc->live = std::make_shared<LiveSource>();
-        osc->live->kind = LiveSource::Kind::Voice;
-        osc->live->id = voiceId;
-        osc->live->pitch = osc->frequencyParam;
-        osc->live->detune = osc->detuneParam;
-        osc->live->ownGain = osc->gainParam;
-        osc->live->ownPan = osc->panParam;
-        registerLiveSource(osc->live);
-    }
-
-    ObjectBuilder b(g_oscillatorNodeClass.make(osc, hostOscillatorDtor));
-    b.set("frequency", makeAudioParamValue(osc->frequencyParam));
-    b.set("detune", makeAudioParamValue(osc->detuneParam));
-    // Beyond Web Audio: the oscillator is a synth voice, so its envelope,
-    // pan, pitch bend and gain are params too (audio-api.js).
-    b.set("pan", makeAudioParamValue(osc->panParam));
-    b.set("attack", makeAudioParamValue(AudioParamTarget::VoiceAttack, voiceId, 0.01f, 0.0f, 60.0f, 0.01f));
-    b.set("decay", makeAudioParamValue(AudioParamTarget::VoiceDecay, voiceId, 0.1f, 0.0f, 60.0f, 0.1f));
-    b.set("sustain", makeAudioParamValue(AudioParamTarget::VoiceSustain, voiceId, 1.0f, 0.0f, 1.0f, 1.0f));
-    b.set("release", makeAudioParamValue(AudioParamTarget::VoiceRelease, voiceId, 0.04f, 0.0f, 60.0f, 0.04f));
-    b.set("pitchBend", makeAudioParamValue(AudioParamTarget::VoicePitchBend, voiceId, 0.0f, -24.0f, 24.0f, 0.0f));
-    b.set("gain", makeAudioParamValue(osc->gainParam));
-    return b.get();
-}
-
-void decorateBiquadFilterNodeProto(ObjectBuilder& b) {
-    // The filter slot runs while the node is connected; the shared
-    // AudioNode.connect/disconnect toggle it (see decorateAudioNodeProto).
-    b.accessor("type",
-               [](Value self_, std::span<const Value>) {
-                   HostBiquadFilterNode* filter = filterOf(self_);
-                   if (!filter) return ev::undefined();
-                   return ev::fromUtf8(filter->type);
-               },
-               [](Value self_, std::span<const Value> a) {
-                   HostBiquadFilterNode* filter = filterOf(self_);
-                   if (!filter || a.empty() || ev::isObject(a[0]) || ev::isUndefined(a[0])) return ev::undefined();
-                   std::string t = ev::toUtf8(a[0]);
-                   filter->type = t;
-                   auto* eng = getAudioEngine();
-                   if (eng && filter->slot >= 0) {
-                       eng->setFilterType(filter->slot, parseFilterType(t));
-                   }
-                   return ev::undefined();
-               });
-
-    b.def("getFrequencyResponse", 3, [](Value self_, std::span<const Value> a) -> Value {
-        HostBiquadFilterNode* filter = filterOf(self_);
-        if (!filter || a.size() < 3) return ev::undefined();
-
-        // The params' values now, automation included -- what the slot runs.
-        auto* now = getAudioEngine();
-        const double t = now ? now->currentTime() : 0.0;
-        double f0 = filter->frequencyParam->evaluate(t);
-        double Q = filter->qParam->evaluate(t);
-        double gainDb = filter->gainParam->evaluate(t);
-        double detuneCents = filter->detuneParam->evaluate(t);
-        // computedFrequency = frequency * 2^(detune / 1200) (Web Audio).
-        if (detuneCents != 0.0) f0 *= std::pow(2.0, detuneCents / 1200.0);
-
-        std::vector<float> freqStorage;
-        if (!readFloatArrayArg(a[0], FloatArrayArg::Float32OrPlain,
-                               "BiquadFilterNode.getFrequencyResponse: frequencyHz", freqStorage)) {
-            return ev::undefined();
-        }
-        const float* freqs = freqStorage.data();
-        const size_t count = freqStorage.size();
-
-        // The outputs are written in place: Float32Arrays only, never another
-        // element type written through as floats.
-        if (!outArrayArg(a[1], ev::elements::Float32,
-                         "BiquadFilterNode.getFrequencyResponse: magResponse", "a Float32Array")) {
-            return ev::undefined();
-        }
-        if (!outArrayArg(a[2], ev::elements::Float32,
-                         "BiquadFilterNode.getFrequencyResponse: phaseResponse", "a Float32Array")) {
-            return ev::undefined();
-        }
-        if (count == 0) return ev::undefined();
-        ev::TypedArrayInfo magInfo = ev::typedArrayInfo(a[1]);
-        ev::TypedArrayInfo phaseInfo = ev::typedArrayInfo(a[2]);
-
-        auto* eng = getAudioEngine();
-        int sr = eng ? eng->sampleRate() : 48000;
-
-        // Compute RBJ filter coefficients
-        double w0 = 2.0 * M_PI * f0 / sr;
-        double alpha = std::sin(w0) / (2.0 * std::max(0.0001, Q));
-        double A = std::pow(10.0, gainDb / 40.0);
-        double b0 = 1.0, b1 = 0.0, b2 = 0.0, a0 = 1.0, a1 = 0.0, a2 = 0.0;
-
-        std::string type = filter->type;
-        if (type == "lowpass") {
-            b0 = (1.0 - std::cos(w0)) / 2.0;
-            b1 = 1.0 - std::cos(w0);
-            b2 = (1.0 - std::cos(w0)) / 2.0;
-            a0 = 1.0 + alpha;
-            a1 = -2.0 * std::cos(w0);
-            a2 = 1.0 - alpha;
-        } else if (type == "highpass") {
-            b0 = (1.0 + std::cos(w0)) / 2.0;
-            b1 = -(1.0 + std::cos(w0));
-            b2 = (1.0 + std::cos(w0)) / 2.0;
-            a0 = 1.0 + alpha;
-            a1 = -2.0 * std::cos(w0);
-            a2 = 1.0 - alpha;
-        } else if (type == "bandpass") {
-            b0 = alpha;
-            b1 = 0.0;
-            b2 = -alpha;
-            a0 = 1.0 + alpha;
-            a1 = -2.0 * std::cos(w0);
-            a2 = 1.0 - alpha;
-        } else if (type == "notch") {
-            b0 = 1.0;
-            b1 = -2.0 * std::cos(w0);
-            b2 = 1.0;
-            a0 = 1.0 + alpha;
-            a1 = -2.0 * std::cos(w0);
-            a2 = 1.0 - alpha;
-        } else if (type == "peaking") {
-            b0 = 1.0 + alpha * A;
-            b1 = -2.0 * std::cos(w0);
-            b2 = 1.0 - alpha * A;
-            a0 = 1.0 + alpha / A;
-            a1 = -2.0 * std::cos(w0);
-            a2 = 1.0 - alpha / A;
-        } else if (type == "lowshelf") {
-            double sqrtA = std::sqrt(A);
-            b0 = A * ((A + 1.0) - (A - 1.0) * std::cos(w0) + 2.0 * sqrtA * alpha);
-            b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * std::cos(w0));
-            b2 = A * ((A + 1.0) - (A - 1.0) * std::cos(w0) - 2.0 * sqrtA * alpha);
-            a0 = (A + 1.0) + (A - 1.0) * std::cos(w0) + 2.0 * sqrtA * alpha;
-            a1 = -2.0 * ((A - 1.0) + (A + 1.0) * std::cos(w0));
-            a2 = (A + 1.0) + (A - 1.0) * std::cos(w0) - 2.0 * sqrtA * alpha;
-        } else if (type == "highshelf") {
-            double sqrtA = std::sqrt(A);
-            b0 = A * ((A + 1.0) + (A - 1.0) * std::cos(w0) + 2.0 * sqrtA * alpha);
-            b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * std::cos(w0));
-            b2 = A * ((A + 1.0) + (A - 1.0) * std::cos(w0) - 2.0 * sqrtA * alpha);
-            a0 = (A + 1.0) - (A - 1.0) * std::cos(w0) + 2.0 * sqrtA * alpha;
-            a1 = 2.0 * ((A - 1.0) - (A + 1.0) * std::cos(w0));
-            a2 = (A + 1.0) - (A - 1.0) * std::cos(w0) - 2.0 * sqrtA * alpha;
-        } else { // allpass
-            b0 = 1.0 - alpha;
-            b1 = -2.0 * std::cos(w0);
-            b2 = 1.0 + alpha;
-            a0 = 1.0 + alpha;
-            a1 = -2.0 * std::cos(w0);
-            a2 = 1.0 - alpha;
-        }
-
-        // Normalize by a0
-        b0 /= a0; b1 /= a0; b2 /= a0;
-        a1 /= a0; a2 /= a0;
-
-        size_t n = std::min({count, static_cast<size_t>(magInfo.elementCount), static_cast<size_t>(phaseInfo.elementCount)});
-        float* magOut = reinterpret_cast<float*>(magInfo.data);
-        float* phaseOut = reinterpret_cast<float*>(phaseInfo.data);
-
-        for (size_t i = 0; i < n; ++i) {
-            double w = 2.0 * M_PI * freqs[i] / sr;
-            double cos_w = std::cos(w);
-            double sin_w = std::sin(w);
-            double cos_2w = std::cos(2.0 * w);
-            double sin_2w = std::sin(2.0 * w);
-
-            double num_r = b0 + b1 * cos_w + b2 * cos_2w;
-            double num_i = -b1 * sin_w - b2 * sin_2w;
-            double den_r = 1.0 + a1 * cos_w + a2 * cos_2w;
-            double den_i = -a1 * sin_w - a2 * sin_2w;
-
-            double den_mag2 = den_r * den_r + den_i * den_i;
-            if (den_mag2 > 1e-12) {
-                double r = (num_r * den_r + num_i * den_i) / den_mag2;
-                double im = (num_i * den_r - num_r * den_i) / den_mag2;
-                magOut[i] = static_cast<float>(std::sqrt(r * r + im * im));
-                phaseOut[i] = static_cast<float>(std::atan2(im, r));
-            } else {
-                magOut[i] = 1.0f;
-                phaseOut[i] = 0.0f;
-            }
-        }
-
-        return ev::undefined();
-    });
-}
-
-Value makeBiquadFilterNodeValue() {
-    auto* filter = new HostBiquadFilterNode();
-    filter->base.nodeType = AudioNodeType::BiquadFilter;
-
-    const bool offline = offlineCreationClock() != nullptr;
-    auto* eng = offline ? nullptr : getAudioEngine();
-    if (eng) {
-        filter->slot = eng->allocateFilterSlot();
-        if (filter->slot < 0) {
-            delete filter;
-            return ev::throwError("No filter slots available");
-        }
-        // Allocated but off: creating a node does not change the sound. The
-        // slot filters the master mix while the node is connected
-        // (AudioNode.connect / disconnect toggle it).
-        eng->setFilterEnabled(filter->slot, false);
-        eng->setFilterType(filter->slot, broaudio::BiquadFilter::Type::Lowpass);
-        eng->setFilterFrequency(filter->slot, 350.0f);
-        eng->setFilterQ(filter->slot, 1.0f);
-        eng->setFilterGain(filter->slot, 0.0f);
-    }
-
-    filter->frequencyParam = makeAudioParam(AudioParamTarget::FilterFrequency, filter->slot, 350.0f, 0.0f, 24000.0f, 350.0f);
-    filter->detuneParam = makeAudioParam(AudioParamTarget::FilterDetune, filter->slot, 0.0f, -153600.0f, 153600.0f, 0.0f);
-    filter->qParam = makeAudioParam(AudioParamTarget::FilterQ, filter->slot, 1.0f, 0.0001f, 1000.0f, 1.0f);
-    filter->gainParam = makeAudioParam(AudioParamTarget::FilterGain, filter->slot, 0.0f, -40.0f, 40.0f, 0.0f);
-
-    // The slot's cutoff is the computed frequency, frequency * 2^(detune /
-    // 1200), recomputed whenever either param moves (host_audio_live.cpp).
-    if (!offline) {
-        filter->live = std::make_shared<LiveFilter>();
-        filter->live->slot = filter->slot;
-        filter->live->frequency = filter->frequencyParam;
-        filter->live->detune = filter->detuneParam;
-        filter->live->lastFrequency = 350.0f;
-        registerLiveFilter(filter->live);
-    }
-
-    ObjectBuilder b(g_biquadFilterNodeClass.make(filter, hostBiquadFilterDtor));
-    b.set("frequency", makeAudioParamValue(filter->frequencyParam));
-    b.set("detune", makeAudioParamValue(filter->detuneParam));
-    b.set("Q", makeAudioParamValue(filter->qParam));
-    b.set("gain", makeAudioParamValue(filter->gainParam));
-    return b.get();
+void installAudioNodeGlobals() {
+    g_audioNodeClass.install("AudioNode", 0, nullptr, decorateAudioNodeProto);
+    installNodeClass(g_gainNodeClass, "GainNode", makeGainNodeValue, nullptr, {"gain"});
 }
 
 } // namespace broaudio::api

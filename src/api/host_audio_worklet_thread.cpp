@@ -1,7 +1,7 @@
 // A WorkletScope's thread: its realm, the jobs the JS thread posts, and the
 // pacing of the live quanta. Jobs run one at a time in the order posted, each
 // in the realm's compartment, so a processor stuck in a loop ends with the
-// scope. While the scope plays, the thread looks at the engine's stream every
+// scope. While the scope plays, the thread looks at how far ahead it is every
 // couple of milliseconds; the audio callback never signals it.
 
 #include "host_audio_worklet.h"
@@ -104,6 +104,14 @@ std::vector<WorkletEvent> WorkletScope::takeEvents() {
     return std::exchange(events_, {});
 }
 
+void WorkletScope::drive(std::shared_ptr<LiveOutput> output) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        output_ = std::move(output);
+    }
+    wake_.notify_one();
+}
+
 void WorkletScope::emit(WorkletEvent event) {
     {
         std::lock_guard<std::mutex> lock(eventMutex_);
@@ -139,7 +147,6 @@ void WorkletScope::threadMain() {
     host_->enterRealm(page_);
     {
         auto realm = std::make_unique<WorkletRealm>(*this);
-        WorkletMixer mixer;
         realm->install();
 
         ev::CompartmentOptions options;
@@ -155,8 +162,10 @@ void WorkletScope::threadMain() {
         LiveSleep liveSleep;
         for (;;) {
             std::deque<std::shared_ptr<Task>> batch;
+            std::shared_ptr<LiveOutput> output;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                output = output_;
                 batch.swap(tasks_);
             }
             for (auto& task : batch) {
@@ -164,7 +173,7 @@ void WorkletScope::threadMain() {
                 if (!stopping_.load(std::memory_order_acquire)) {
                     guarded([&] {
                         const ev::CallResult r = ev::catchThrow([&]() -> Value {
-                            task->job(*realm, mixer);
+                            task->job(*realm);
                             return ev::undefined();
                         });
                         if (r.thrown) host_->report(r.value, "AudioWorklet");
@@ -181,9 +190,9 @@ void WorkletScope::threadMain() {
             }
             if (stopping_.load(std::memory_order_acquire)) break;
 
-            const bool playing = mixer.selfPaced() && !dead_.load(std::memory_order_relaxed);
+            const bool playing = output && output->ahead() && !dead_.load(std::memory_order_relaxed);
             guarded([&] {
-                if (playing) mixer.renderAhead(*realm, 0);
+                if (playing) output->renderAhead(*realm);
                 // Also what runs the finalizers that free the blocks behind
                 // collected arrays.
                 ev::drainMicrotasks();
@@ -194,7 +203,7 @@ void WorkletScope::threadMain() {
             }
             std::unique_lock<std::mutex> lock(mutex_);
             wake_.wait_for(lock, kIdlePoll,
-                           [&] { return !tasks_.empty() || stopping_.load(std::memory_order_acquire); });
+                           [&] { return !tasks_.empty() || output_ != output || stopping_.load(std::memory_order_acquire); });
         }
 
         {

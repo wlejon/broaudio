@@ -1,30 +1,25 @@
 // OfflineAudioContext: a context that renders its node graph as fast as it
 // can into an AudioBuffer instead of playing it (Web Audio, "The
-// OfflineAudioContext Interface"). Its nodes are the same classes as an
-// AudioContext's, made under an OfflineNodeScope: they take nothing from the
-// engine and are rendered by host_audio_offline_graph.cpp in 128-frame
-// quanta. Rendering starts after the script that called startRendering()
-// (a promise job), stops at each suspend(time) until resume(), and ends with
-// the promise resolved with the buffer, then `complete`
-// (OfflineAudioCompletionEvent) and `statechange`.
-//
-// Also the nodes only an offline context makes: ConstantSourceNode and
-// IIRFilterNode (the live engine has nothing to drive with them).
+// OfflineAudioContext Interface"). Its graph is an AudioContext's
+// (host_audio_graph.h) with a clock of its own, rendered by the same renderer.
+// Rendering starts after the script that called startRendering() (a promise
+// job), stops at each suspend(time) until resume(), and ends with the promise
+// resolved with the buffer, then `complete` (OfflineAudioCompletionEvent) and
+// `statechange`.
 
-#include "host_audio_offline.h"
+#include "host_audio_worklet.h"
 
 #include <cmath>
-#include <complex>
 #include <functional>
+#include <utility>
 
 namespace broaudio::api {
 
 HostClass g_offlineAudioContextClass;
-HostClass g_constantSourceNodeClass;
-HostClass g_iirFilterNodeClass;
-HostClass g_offlineCompletionEventClass;
 
 namespace {
+
+HostClass g_offlineCompletionEventClass;
 
 inline constexpr uint32_t kHostOfflineContextTag = 0x4F414358u;  // 'OACX'
 
@@ -32,15 +27,20 @@ struct HostOfflineContext {
     uint32_t tag = kHostOfflineContextTag;
     std::string state = "suspended";
     bool started = false;
-    OfflineRender render;
-    std::vector<int64_t> suspendFrames;  // pending suspend(time)s, by frame
+    int channels = 1;
+    int64_t length = 0;
+    int64_t frame = 0;  // frames rendered so far
+    std::shared_ptr<double> clock = std::make_shared<double>(0.0);
+    std::unique_ptr<AudioGraph> graph;
+    std::vector<std::vector<float>> output;  // [channel][length]
+    std::vector<int64_t> suspendFrames;      // pending suspend(time)s, by frame
+
+    double sampleRate() const { return graph->sampleRate(); }
 };
 
 struct HostCompletionEvent {
     uint32_t tag = 0x4F414345u;  // 'OACE'
 };
-
-thread_local std::shared_ptr<const OfflineClock> t_creationClock;
 
 HostOfflineContext* offlineContextOf(Value v) {
     if (!ev::isObject(v)) return nullptr;
@@ -74,6 +74,22 @@ void setState(const ev::Persistent& ctx, HostOfflineContext* c, const char* stat
 // `_suspends["f<frame>"]` (traced, like `_targets`).
 std::string suspendKey(int64_t frame) { return "f" + std::to_string(frame); }
 
+void renderQuanta(HostOfflineContext& c, int64_t end, WorkletRealm* realm) {
+    Renderer& r = *c.graph->renderer();
+    r.applyPublished();
+    while (c.frame < end) {
+        r.frame = c.frame;
+        const AudioBus* bus = r.renderQuantum(c.graph->listenerAt(*c.clock), realm, 0);
+        const size_t at = static_cast<size_t>(c.frame);
+        const size_t n = static_cast<size_t>(std::min<int64_t>(kRenderQuantum, c.length - c.frame));
+        for (int ch = 0; bus && ch < std::min(c.channels, bus->channels); ++ch)
+            std::copy_n(bus->channel(ch), n, c.output[static_cast<size_t>(ch)].begin() + static_cast<std::ptrdiff_t>(at));
+        if (realm) realm->endQuantum();
+        c.frame += kRenderQuantum;
+        *c.clock = static_cast<double>(c.frame) / r.sampleRate();
+    }
+}
+
 void renderStep(const ev::Persistent& ctx);
 
 void scheduleRender(const ev::Persistent& ctx) {
@@ -84,16 +100,20 @@ void scheduleRender(const ev::Persistent& ctx) {
 void renderStep(const ev::Persistent& ctx) {
     HostOfflineContext* c = offlineContextOf(ctx.get());
     if (!c || c->state != "running") return;
-    OfflineRender& r = c->render;
-    int64_t end = r.length;
+    int64_t end = c->length;
     for (int64_t f : c->suspendFrames)
-        if (f >= r.frame && f < end) end = f;
-    renderOfflineGraph(ctx.get(), r, end);
-    c = offlineContextOf(ctx.get());
-    if (!c) return;
-    if (r.frame < r.length) {
+        if (f >= c->frame && f < end) end = f;
+    c->graph->flush(/*now=*/true);
+    // With worklets, on their thread, this one waiting: process() runs in graph
+    // order, at the frame it renders. If their program was ended the rest is
+    // rendered here, their nodes silent.
+    if (const auto scope = offlineWorkletScope(ctx.get()))
+        scope->runSync([&](WorkletRealm& realm) { renderQuanta(*c, end, &realm); });
+    renderQuanta(*c, end, nullptr);
+    c->graph->tick();
+    if (c->frame < c->length) {
         // At a suspend(time): suspended until resume(), its promise resolved.
-        const int64_t frame = r.frame;
+        const int64_t frame = c->frame;
         c->suspendFrames.erase(std::remove(c->suspendFrames.begin(), c->suspendFrames.end(), frame),
                                c->suspendFrames.end());
         setState(ctx, c, "suspended");
@@ -106,11 +126,10 @@ void renderStep(const ev::Persistent& ctx) {
         return;
     }
     // Done: the buffer, the promise, then `complete`.
-    ev::Persistent buffer(makeAudioBufferValue(r.channels, static_cast<int>(r.length), static_cast<int>(r.sampleRate)));
-    if (HostAudioBuffer* hb = hostAudioBufferOf(buffer.get())) hb->channels = std::move(r.output);
-    r.output.clear();
-    c = offlineContextOf(ctx.get());
-    if (c) setState(ctx, c, "closed");
+    ev::Persistent buffer(makeAudioBufferValue(c->channels, static_cast<int>(c->length), static_cast<int>(c->sampleRate())));
+    if (HostAudioBuffer* hb = hostAudioBufferOf(buffer.get())) hb->channels = std::move(c->output);
+    c->output.clear();
+    setState(ctx, c, "closed");
     ev::Persistent promise(ev::getProperty(ctx.get(), "_renderPromise"));
     if (ev::isObject(promise.get())) ev::resolvePromise(promise.get(), buffer.get());
     ev::Persistent target(ctx.get());
@@ -134,137 +153,6 @@ Value rejected(const char* name, const std::string& message) {
     ev::Persistent err(hostMakeDomError(name, message));
     ev::rejectPromise(p.get(), err.get());
     return p.get();
-}
-
-// The offline context's AudioListener: its params on the context's clock.
-Value makeOfflineListener() {
-    ObjectBuilder b;
-    const struct { const char* name; float value; } params[] = {
-        {"positionX", 0}, {"positionY", 0}, {"positionZ", 0}, {"forwardX", 0}, {"forwardY", 0},
-        {"forwardZ", -1}, {"upX", 0}, {"upY", 1}, {"upZ", 0}};
-    for (const auto& p : params)
-        b.set(p.name, makeAudioParamValue(AudioParamTarget::Generic, -1, p.value, -3.4e38f, 3.4e38f, p.value));
-    auto setter = [](std::vector<const char*> names) {
-        return [names](Value self_, std::span<const Value> a) -> Value {
-            ev::Persistent self(self_);
-            for (size_t i = 0; i < names.size(); ++i) {
-                HostAudioParam* p = hostAudioParamOf(ev::getProperty(self.get(), names[i]));
-                if (p) syncAudioParamValue(p, static_cast<float>(numAt(a, i)));
-            }
-            return ev::undefined();
-        };
-    };
-    b.def("setPosition", 3, setter({"positionX", "positionY", "positionZ"}));
-    b.def("setOrientation", 6, setter({"forwardX", "forwardY", "forwardZ", "upX", "upY", "upZ"}));
-    return b.get();
-}
-
-// The channel mixing Web Audio gives each kind of node.
-void setChannelDefaults(HostAudioNode& n) {
-    switch (n.nodeType) {
-    case AudioNodeType::StereoPanner:
-    case AudioNodeType::Panner:
-    case AudioNodeType::Convolver:
-    case AudioNodeType::DynamicsCompressor:
-        n.channelCount = 2;
-        n.channelCountMode = HostAudioNode::kModeClampedMax;
-        break;
-    case AudioNodeType::ChannelSplitter:
-        n.channelCount = static_cast<uint32_t>(reinterpret_cast<HostChannelSplitterNode&>(n).numberOfOutputs);
-        n.channelCountMode = HostAudioNode::kModeExplicit;
-        n.discrete = true;
-        break;
-    case AudioNodeType::ChannelMerger:
-        n.channelCount = 1;
-        n.channelCountMode = HostAudioNode::kModeExplicit;
-        break;
-    default:
-        break;
-    }
-}
-
-// ---- ConstantSourceNode / IIRFilterNode ------------------------------------------
-
-HostConstantSourceNode* constantSourceOf(Value v) {
-    return nodeOfKind<HostConstantSourceNode>(v, AudioNodeType::ConstantSource);
-}
-
-Value makeConstantSourceNodeValue() {
-    auto* n = new HostConstantSourceNode();
-    n->base.nodeType = AudioNodeType::ConstantSource;
-    n->offsetParam = makeAudioParam(AudioParamTarget::Generic, -1, 1.0f, -3.4e38f, 3.4e38f, 1.0f);
-    ObjectBuilder b(g_constantSourceNodeClass.make(n, [](void* p) { delete static_cast<HostConstantSourceNode*>(p); }));
-    b.set("offset", makeAudioParamValue(n->offsetParam));
-    b.set("onended", ev::null());
-    return b.get();
-}
-
-void decorateConstantSourceProto(ObjectBuilder& b) {
-    b.def("start", 1, [](Value self_, std::span<const Value> a) -> Value {
-        HostConstantSourceNode* n = constantSourceOf(self_);
-        if (!n) return ev::undefined();
-        if (n->started) return throwInvalidStateError("ConstantSourceNode cannot be started more than once");
-        const double when = hasArg(a, 0) ? numAt(a, 0) : 0.0;
-        if (!(when >= 0.0)) return ev::throwRangeError("ConstantSourceNode.start: when must be a non-negative number");
-        n->started = true;
-        n->startTime = std::max(when, n->offsetParam->now());
-        return ev::undefined();
-    });
-    b.def("stop", 1, [](Value self_, std::span<const Value> a) -> Value {
-        HostConstantSourceNode* n = constantSourceOf(self_);
-        if (!n) return ev::undefined();
-        if (!n->started) return throwInvalidStateError("ConstantSourceNode.stop: the node has not been started");
-        const double when = hasArg(a, 0) ? numAt(a, 0) : 0.0;
-        if (!(when >= 0.0)) return ev::throwRangeError("ConstantSourceNode.stop: when must be a non-negative number");
-        n->stopTime = when;
-        return ev::undefined();
-    });
-}
-
-bool readCoefficients(Value v, const char* what, std::vector<double>& out) {
-    std::vector<float> f;
-    if (!readFloatArrayArg(v, FloatArrayArg::Float32OrPlain, what, f)) return false;
-    out.assign(f.begin(), f.end());
-    return true;
-}
-
-Value makeIIRFilterNodeValue(std::vector<double> ff, std::vector<double> fb) {
-    auto* n = new HostIIRFilterNode();
-    n->base.nodeType = AudioNodeType::IIRFilter;
-    n->feedforward = std::move(ff);
-    n->feedback = std::move(fb);
-    return g_iirFilterNodeClass.make(n, [](void* p) { delete static_cast<HostIIRFilterNode*>(p); });
-}
-
-void decorateIIRFilterProto(ObjectBuilder& b) {
-    // getFrequencyResponse(frequencyHz, magResponse, phaseResponse).
-    b.def("getFrequencyResponse", 3, [](Value self_, std::span<const Value> a) -> Value {
-        auto* n = nodeOfKind<HostIIRFilterNode>(self_, AudioNodeType::IIRFilter);
-        if (!n || a.size() < 3) return ev::undefined();
-        std::vector<float> freqs;
-        if (!readFloatArrayArg(a[0], FloatArrayArg::Float32Only, "getFrequencyResponse: frequencyHz", freqs))
-            return ev::undefined();
-        ev::TypedArrayInfo mag = ev::typedArrayInfo(a[1]);
-        ev::TypedArrayInfo ph = ev::typedArrayInfo(a[2]);
-        if (!mag || !ph || mag.elementCount < freqs.size() || ph.elementCount < freqs.size())
-            return throwDomException("InvalidAccessError", "getFrequencyResponse: arrays of unequal length");
-        const double sr = contextSampleRate(ev::getProperty(self_, "context"));
-        mag = ev::typedArrayInfo(a[1]);
-        ph = ev::typedArrayInfo(a[2]);
-        auto* m = reinterpret_cast<float*>(mag.data);
-        auto* p = reinterpret_cast<float*>(ph.data);
-        for (size_t i = 0; i < freqs.size(); ++i) {
-            const double w = 2.0 * M_PI * freqs[i] / sr;
-            std::complex<double> num, den;
-            for (size_t k = 0; k < n->feedforward.size(); ++k) num += n->feedforward[k] * std::polar(1.0, -w * k);
-            for (size_t k = 0; k < n->feedback.size(); ++k) den += n->feedback[k] * std::polar(1.0, -w * k);
-            const std::complex<double> h = num / den;
-            const bool valid = freqs[i] >= 0.0f && freqs[i] <= sr / 2.0;
-            m[i] = valid ? static_cast<float>(std::abs(h)) : NAN;
-            p[i] = valid ? static_cast<float>(std::arg(h)) : NAN;
-        }
-        return ev::undefined();
-    });
 }
 
 // ---- OfflineAudioContext ----------------------------------------------------------
@@ -296,30 +184,21 @@ Value constructOfflineContext(std::span<const Value> a) {
         return throwNotSupportedError("OfflineAudioContext: sampleRate must be in 3000..768000");
 
     auto* c = new HostOfflineContext();
-    c->render.channels = static_cast<int>(channels);
-    c->render.length = static_cast<int64_t>(length);
-    c->render.sampleRate = std::floor(rate);
-    c->render.clock = std::make_shared<OfflineClock>();
+    c->channels = static_cast<int>(channels);
+    c->length = static_cast<int64_t>(length);
+    c->graph = std::make_unique<AudioGraph>(std::floor(rate), c->clock);
+    NodeSettings& heard = c->graph->destination()->edit();
+    heard.channelCount = static_cast<uint32_t>(channels);
+    heard.channelCountMode = NodeSettings::kModeExplicit;
     ev::Persistent ctx(g_offlineAudioContextClass.make(c, [](void* p) { delete static_cast<HostOfflineContext*>(p); }));
-    {
-        ev::Persistent nodes(ev::makeArray(0));
-        ev::setProperty(ctx.get(), "_nodes", nodes.get());
-    }
     {
         ev::Persistent suspends(ev::createObject());
         ev::setProperty(ctx.get(), "_suspends", suspends.get());
     }
     {
-        OfflineNodeScope scope(ctx.get());
-        ev::Persistent dest(makeDestinationNodeValue());
-        if (HostAudioNode* d = hostAudioNodeOf(dest.get())) {
-            d->offline = true;
-            d->channelCount = static_cast<uint32_t>(channels);
-            d->channelCountMode = HostAudioNode::kModeExplicit;
-        }
-        ev::setProperty(dest.get(), "context", ctx.get());
-        ev::setProperty(ctx.get(), "destination", dest.get());
-        ev::Persistent listener(makeOfflineListener());
+        ev::Persistent destination(makeDestinationNodeValue(ctx.get()));
+        ev::setProperty(ctx.get(), "destination", destination.get());
+        ev::Persistent listener(makeListenerValue(*c->graph));
         ev::setProperty(ctx.get(), "listener", listener.get());
     }
     ev::setProperty(ctx.get(), "oncomplete", ev::null());
@@ -330,15 +209,15 @@ Value constructOfflineContext(std::span<const Value> a) {
 void decorateOfflineContextProto(ObjectBuilder& b) {
     b.accessor("length", [](Value self_, std::span<const Value>) {
         HostOfflineContext* c = offlineContextOf(self_);
-        return ev::fromDouble(c ? static_cast<double>(c->render.length) : 0.0);
+        return ev::fromDouble(c ? static_cast<double>(c->length) : 0.0);
     }, nullptr);
     b.accessor("sampleRate", [](Value self_, std::span<const Value>) {
         HostOfflineContext* c = offlineContextOf(self_);
-        return ev::fromDouble(c ? c->render.sampleRate : 0.0);
+        return ev::fromDouble(c ? c->sampleRate() : 0.0);
     }, nullptr);
     b.accessor("currentTime", [](Value self_, std::span<const Value>) {
         HostOfflineContext* c = offlineContextOf(self_);
-        return ev::fromDouble(c ? c->render.clock->time : 0.0);
+        return ev::fromDouble(c ? *c->clock : 0.0);
     }, nullptr);
     b.accessor("state", [](Value self_, std::span<const Value>) {
         HostOfflineContext* c = offlineContextOf(self_);
@@ -348,34 +227,14 @@ void decorateOfflineContextProto(ObjectBuilder& b) {
     decorateBaseAudioContextMembers(b);
     decorateEventTargetMembers(b);
 
-    b.def("createConstantSource", 0, [](Value self_, std::span<const Value>) {
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeConstantSourceNodeValue());
-    });
-    b.def("createIIRFilter", 2, [](Value self_, std::span<const Value> a) -> Value {
-        std::vector<double> ff, fb;
-        if (a.size() < 2 || !readCoefficients(a[0], "createIIRFilter: feedforward", ff) ||
-            !readCoefficients(a[1], "createIIRFilter: feedback", fb))
-            return ev::isUndefined(a.empty() ? ev::undefined() : a[0]) ? ev::throwTypeError("createIIRFilter: 2 arguments required")
-                                                                      : ev::undefined();
-        if (ff.empty() || ff.size() > 20 || fb.empty() || fb.size() > 20)
-            return throwNotSupportedError("createIIRFilter: 1 to 20 coefficients each");
-        if (fb[0] == 0.0) return throwDomException("InvalidStateError", "createIIRFilter: feedback[0] is 0");
-        bool nonzero = false;
-        for (double v : ff) nonzero = nonzero || v != 0.0;
-        if (!nonzero) return throwDomException("InvalidStateError", "createIIRFilter: feedforward is all zeros");
-        OfflineNodeScope scope(self_);
-        return scope.finish(makeIIRFilterNodeValue(std::move(ff), std::move(fb)));
-    });
-
     b.def("startRendering", 0, [](Value self_, std::span<const Value>) -> Value {
         ev::Persistent ctx(self_);
         HostOfflineContext* c = offlineContextOf(ctx.get());
         if (!c) return ev::throwTypeError("startRendering: not an OfflineAudioContext");
         if (c->started) return rejected("InvalidStateError", "startRendering: already started");
         c->started = true;
-        c->render.output.assign(static_cast<size_t>(c->render.channels),
-                                std::vector<float>(static_cast<size_t>(c->render.length), 0.0f));
+        c->output.assign(static_cast<size_t>(c->channels),
+                                std::vector<float>(static_cast<size_t>(c->length), 0.0f));
         ev::Persistent promise(ev::createPromise());
         ev::setProperty(ctx.get(), "_renderPromise", promise.get());
         c = offlineContextOf(ctx.get());
@@ -392,8 +251,8 @@ void decorateOfflineContextProto(ObjectBuilder& b) {
         if (!c) return ev::throwTypeError("suspend: not an OfflineAudioContext");
         const double t = numAt(a, 0);
         if (!(t >= 0.0)) return rejected("InvalidStateError", "suspend: negative suspend time");
-        int64_t frame = static_cast<int64_t>(std::ceil(t * c->render.sampleRate / kRenderQuantum)) * kRenderQuantum;
-        if (frame >= c->render.length || frame < c->render.frame || (c->started && frame == c->render.frame))
+        int64_t frame = static_cast<int64_t>(std::ceil(t * c->sampleRate() / kRenderQuantum)) * kRenderQuantum;
+        if (frame >= c->length || frame < c->frame || (c->started && frame == c->frame))
             return rejected("InvalidStateError", "suspend: the time is outside what is left to render");
         for (int64_t f : c->suspendFrames)
             if (f == frame) return rejected("InvalidStateError", "suspend: a suspend is already scheduled at that time");
@@ -422,65 +281,15 @@ void decorateOfflineContextProto(ObjectBuilder& b) {
 
 }  // namespace
 
-std::shared_ptr<const OfflineClock> offlineCreationClock() { return t_creationClock; }
-
-int contextSampleRate(Value context) {
-    if (HostOfflineContext* c = offlineContextOf(context)) return static_cast<int>(c->render.sampleRate);
-    auto* e = getAudioEngine();
-    return e ? e->sampleRate() : 48000;
-}
-
-OfflineNodeScope::OfflineNodeScope(Value context) {
-    HostOfflineContext* c = offlineContextOf(context);
-    if (!c) return;
-    active_ = true;
-    context_.set(context);
-    previous_ = t_creationClock;
-    t_creationClock = c->render.clock;
-}
-
-OfflineNodeScope::~OfflineNodeScope() {
-    if (active_) t_creationClock = previous_;
-}
-
-Value OfflineNodeScope::finish(Value node) {
-    if (!active_) return node;
-    ev::Persistent n(node);
-    HostAudioNode* h = hostAudioNodeOf(n.get());
-    if (!h) return n.get();
-    h->offline = true;
-    setChannelDefaults(*h);
-    ev::setProperty(n.get(), "context", context_.get());
-    ev::Persistent list(ev::getProperty(context_.get(), "_nodes"));
-    if (ev::isObject(list.get())) {
-        Value lenV = ev::getProperty(list.get(), "length");
-        const uint32_t len = ev::isNumber(lenV) ? saturateU32(ev::toDouble(lenV)) : 0;
-        ev::setElement(list.get(), len, n.get());
-    }
-    return n.get();
+AudioGraph* offlineContextGraph(Value context) {
+    const HostOfflineContext* c = offlineContextOf(context);
+    return c ? c->graph.get() : nullptr;
 }
 
 void installOfflineAudioGlobals() {
     g_offlineAudioContextClass.install(
         "OfflineAudioContext", 3, [](Value, std::span<const Value> a) { return constructOfflineContext(a); },
         decorateOfflineContextProto);
-    g_constantSourceNodeClass.install(
-        "ConstantSourceNode", 1,
-        [](Value, std::span<const Value> a) -> Value {
-            if (a.empty() || !offlineContextOf(a[0]))
-                return throwNotSupportedError("ConstantSourceNode: needs an OfflineAudioContext");
-            OfflineNodeScope scope(a[0]);
-            return scope.finish(makeConstantSourceNodeValue());
-        },
-        decorateConstantSourceProto);
-    g_constantSourceNodeClass.inherit(g_audioNodeClass);
-    g_iirFilterNodeClass.install(
-        "IIRFilterNode", 2,
-        [](Value, std::span<const Value> a) -> Value {
-            return throwNotSupportedError("IIRFilterNode: use OfflineAudioContext.createIIRFilter");
-        },
-        decorateIIRFilterProto);
-    g_iirFilterNodeClass.inherit(g_audioNodeClass);
     g_offlineCompletionEventClass.install(
         "OfflineAudioCompletionEvent", 2,
         [](Value, std::span<const Value> a) -> Value {

@@ -43,6 +43,10 @@ public:
     // delayed by latencyFrames(). In and out may alias.
     void processWet(const float* inL, const float* inR, float* outL, float* outR, int n);
 
+    // One whole block of blockSize() frames, its answer without latency. A
+    // convolver is fed this way or by processWet, not both.
+    void processBlock(const float* inL, const float* inR, float* outL, float* outR);
+
     // Bus insert: in-place on interleaved stereo, out = dry*(1-mix) + wet*mix,
     // with `mix` advanced per sample.
     void processInterleaved(float* buf, int n, ParamRamp& mix);

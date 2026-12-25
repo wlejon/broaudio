@@ -8,7 +8,6 @@ HostClass g_modMatrixClass;
 HostClass g_midiInputClass;
 HostClass g_sequenceClass;
 HostClass g_mediaStreamClass;
-HostClass g_mediaStreamAudioSourceNodeClass;
 
 static std::map<int, std::shared_ptr<broaudio::WavetableBank>> s_wavetables;
 static int s_nextWavetableId = 1;
@@ -184,10 +183,6 @@ void hostMediaStreamDtor(void* p) {
     delete static_cast<HostMediaStream*>(p);
 }
 
-void hostMediaStreamAudioSourceNodeDtor(void* p) {
-    delete static_cast<HostMediaStreamAudioSourceNode*>(p);
-}
-
 HostVoiceAllocator* hostVoiceAllocatorOf(Value v) {
     auto* h = static_cast<HostVoiceAllocator*>(g_voiceAllocatorClass.unwrap(v));
     return (h && h->tag == kHostVoiceAllocatorTag) ? h : nullptr;
@@ -211,13 +206,6 @@ HostSequence* hostSequenceOf(Value v) {
 HostMediaStream* hostMediaStreamOf(Value v) {
     auto* h = static_cast<HostMediaStream*>(g_mediaStreamClass.unwrap(v));
     return (h && h->tag == kHostMediaStreamTag) ? h : nullptr;
-}
-
-// Only a MediaStreamAudioSourceNode's payload: the base tag alone would
-// accept any node (every node leads with the same HostAudioNode).
-HostMediaStreamAudioSourceNode* hostMediaStreamNodeOf(Value v) {
-    return static_cast<HostMediaStreamAudioSourceNode*>(
-        g_mediaStreamAudioSourceNodeClass.unwrap(v));
 }
 
 // ---------------------------------------------------------------------------
@@ -898,12 +886,6 @@ Value makeMediaStreamValue() {
     return g_mediaStreamClass.make(new HostMediaStream(), hostMediaStreamDtor);
 }
 
-Value makeMediaStreamAudioSourceNodeValue() {
-    auto* s = new HostMediaStreamAudioSourceNode();
-    s->base.nodeType = AudioNodeType::MediaStreamSource;
-    return g_mediaStreamAudioSourceNodeClass.make(s, hostMediaStreamAudioSourceNodeDtor);
-}
-
 // ---------------------------------------------------------------------------
 // Globals Installation
 // ---------------------------------------------------------------------------
@@ -929,15 +911,6 @@ void installAudioSynthGlobals() {
             b.accessor("active", [](Value, std::span<const Value>) { return ev::fromBool(true); }, nullptr);
         });
 
-    g_mediaStreamAudioSourceNodeClass.install("MediaStreamAudioSourceNode", 0,
-        [](Value, std::span<const Value> a) {
-            // new MediaStreamAudioSourceNode(context, { mediaStream })
-            const Value stream = a.size() > 1 && ev::isObject(a[1]) ? ev::getProperty(a[1], "mediaStream") : ev::undefined();
-            return ev::isObject(stream) ? makeMediaStreamSourceValue(stream) : makeMediaStreamAudioSourceNodeValue();
-        },
-        decorateMediaStreamSourceNodeProto);
-    g_mediaStreamAudioSourceNodeClass.inherit(g_audioNodeClass);
-    installAudioMediaStreamGlobals();
 }
 
 void installAudioSequencerGlobals() {

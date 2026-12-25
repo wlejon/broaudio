@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -232,6 +233,9 @@ public:
     // Recompute per-layer float coefficients (k[]) on the calling thread and publish lock-free
     // for the audio thread to pick up on the next block without resetting resonator/filter state.
     void reconfigure(const SynthTrigger& trigger);
+    // The same for some of the parameters, (index, value), the others staying
+    // as they are. Nothing for a looping voice: it is rendered already.
+    void setParams(std::span<const std::pair<int, float>> changed);
 
     bool persistent() const noexcept;
     bool idleSleeping() const noexcept;

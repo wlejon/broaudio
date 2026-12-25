@@ -565,15 +565,27 @@ bool SynthVoiceData::pushExcitation(const SynthExcitation& ev) noexcept
 
 void SynthVoiceData::publishReconfigure(const SynthGraphData& g, const SynthTrigger& t)
 {
-    SynthVoiceData tmp;
-    tmp.resolve(g, fs, t, 0);
+    resolve(g, fs, t, 0);
+    publishConstants(g);
+}
+
+void SynthVoiceData::publishParams(const SynthGraphData& g, std::span<const std::pair<int, float>> changed)
+{
+    for (const auto& [idx, val] : changed)
+        if (idx >= 0 && idx < static_cast<int>(values.size()))
+            values[idx] = std::clamp(val, g.params[idx].lo, g.params[idx].hi);
+    publishConstants(g);
+}
+
+void SynthVoiceData::publishConstants(const SynthGraphData& g)
+{
     // Begin odd seq (writer active).
     const uint32_t s = reconfigSeq.load(std::memory_order_relaxed);
     reconfigSeq.store(s + 1u, std::memory_order_release);
     if (reconfigLayerK.size() != g.layers.size()) reconfigLayerK.resize(g.layers.size());
     for (int c = 0; c < kSynthExciteChannels; ++c) reconfigContScale[c] = 1.0f;
     for (size_t li = 0; li < g.layers.size(); ++li) {
-        computeLayerConstants(g.layers[li], tmp.values, fs, reconfigLayerK[li]);
+        computeLayerConstants(g.layers[li], values, fs, reconfigLayerK[li]);
         updateContinuousScaleFromLayer(g.layers[li], reconfigLayerK[li], reconfigContScale);
     }
     // End even seq (publish).
@@ -893,6 +905,11 @@ bool SynthVoice::seedEnergy(uint8_t channel, float energy) noexcept
 void SynthVoice::reconfigure(const SynthTrigger& trigger)
 {
     if (d_ && graph_) d_->publishReconfigure(graph_->data(), trigger);
+}
+
+void SynthVoice::setParams(std::span<const std::pair<int, float>> changed)
+{
+    if (!loop_) d_->publishParams(graph_->data(), changed);
 }
 
 void SynthVoice::requestStateClear() noexcept

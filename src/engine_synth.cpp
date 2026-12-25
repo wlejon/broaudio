@@ -84,4 +84,18 @@ bool Engine::reconfigureSynth(int instanceId, const SynthTrigger& trigger)
     return false;
 }
 
+bool Engine::setSynthParams(int instanceId, std::span<const std::pair<int, float>> changed)
+{
+    const auto pb = findPlayback(instanceId);
+    if (!pb || !pb->synth || pb->synth->looping()) return false;
+    pb->synth->setParams(changed);
+    return true;
+}
+
+std::shared_ptr<const SynthVoice> Engine::synthVoice(int instanceId) const
+{
+    const auto pb = findPlayback(instanceId);
+    return pb ? pb->synth : nullptr;
+}
+
 } // namespace broaudio

@@ -296,90 +296,38 @@ void Engine::renderBlock(int numFrames)
 
     // Process in chunks up to scratch buffer size
     while (numFrames > 0) {
-        int chunk = std::min(numFrames, renderBlockHook_ ? 512 : MAX_SCRATCH_FRAMES);
-        if (renderBlockHook_) renderBlockHook_(chunk);
-        // Reader scope for host-driven (no device) rendering — covers
-        // renderInternal / generateSamples / processBusEffects transitively.
+        const int chunk = std::min(numFrames, MAX_SCRATCH_FRAMES);
+        // Reader scope for host-driven (no device) rendering.
         RcuDomain::ReadScope rcuScope(rcu_);
-        renderInternal(chunk);
+        renderChunk(nullptr, chunk);
         numFrames -= chunk;
     }
 }
 
-void Engine::renderInternal(int numFrames)
+void Engine::addGraphSource(std::shared_ptr<GraphSource> source)
 {
-    // numFrames is bounded by MAX_SCRATCH_FRAMES (renderBlock chunks above
-    // us), so outputScratch_ — pre-sized in init — is always large enough.
-    float* buffer = outputScratch_.data();
+    std::lock_guard<std::mutex> lock(graphSourceMutex_);
+    auto list = std::make_shared<GraphSourceList>(*graphSources_.load());
+    list->push_back(std::move(source));
+    graphSources_.store(std::move(list));
+}
 
-    auto currentBuses = buses_.load();
+void Engine::removeGraphSource(const GraphSource* source)
+{
+    std::lock_guard<std::mutex> lock(graphSourceMutex_);
+    auto list = std::make_shared<GraphSourceList>(*graphSources_.load());
+    std::erase_if(*list, [&](const auto& s) { return s.get() == source; });
+    graphSources_.store(std::move(list));
+}
 
-    for (auto& bus : *currentBuses) {
-        int frames = std::min(numFrames, static_cast<int>(bus->buffer.size()) / 2);
-        bus->clearBuffer(frames);
-    }
-    output_.beginBlock(numFrames);
-
-    generateSamples(numFrames, *currentBuses);
-
-    // Mix clip playback into target bus buffers
-    mixPlaybacks(numFrames, *currentBuses);
-
-    // Locate the master bus for the bus-graph mixdown below. The record tap
-    // happens after the output stage (further down) so it captures voices
-    // routed through user-created buses, not just voices that bypassed the
-    // bus tree.
-    Bus* masterBus = nullptr;
-    for (auto& bus : *currentBuses) {
-        if (bus->id == MASTER_BUS_ID) { masterBus = bus.get(); break; }
-    }
-
-    // Process child buses
-    for (auto& bus : *currentBuses) {
-        if (bus->id == MASTER_BUS_ID) continue;
-        processBusEffects(*bus, numFrames);
-        mixChildBus(*currentBuses, *bus, numFrames);
-    }
-
-    // The groups' sums into master, then master's own effects
-    if (masterBus) {
-        output_.mixGroups(masterBus->buffer.data(), numFrames);
-        processBusEffects(*masterBus, numFrames);
-    }
-
-    // Apply master gain (smoothed), then the output stage
-    if (masterBus) {
-        smoothMasterGain_.set(masterGain_.load(std::memory_order_relaxed));
-        for (int i = 0; i < numFrames; i++) {
-            float mg = smoothMasterGain_.next();
-            buffer[i * 2]     = masterBus->buffer[i * 2]     * mg;
-            buffer[i * 2 + 1] = masterBus->buffer[i * 2 + 1] * mg;
-        }
-        output_.process(buffer, numFrames);
-    } else {
-        std::memset(buffer, 0, numFrames * 2 * sizeof(float));
-    }
-
-    tapRecord(buffer, numFrames);
-    {
-        const uint64_t blockEnd = samplesGenerated_.load(std::memory_order_relaxed);
-        const uint64_t blockStart = blockEnd >= static_cast<uint64_t>(numFrames)
-                                        ? blockEnd - static_cast<uint64_t>(numFrames) : 0;
-        tapMonitor(buffer, numFrames, blockStart);
-    }
-
-    // Mono mixdown to output ring buffer for analysis
-    for (int i = 0; i < numFrames; i++) {
-        buffer[i] = (buffer[i * 2] + buffer[i * 2 + 1]) * 0.5f;
-    }
-    outputBuffer_.write(buffer, numFrames);
-    publishPlayoutClock(/*realtime=*/false);
-
-    // NOTE: samplesGenerated_ is advanced by generateSamples() above (the single
-    // source of truth, shared with the realtime processOutputChunk path). The
-    // extra fetch_add that used to live here double-counted the offline clock —
-    // currentTime() ran at 2x in headless/renderBlock, and scheduled-event /
-    // clip-start times landed at half their intended sample. Removed.
+void Engine::mixGraphSources(float* masterBuf, int numFrames)
+{
+    auto sources = graphSources_.load();
+    if (sources->empty()) return;
+    // generateSamples has moved the clock past this block.
+    const uint64_t end = samplesGenerated_.load(std::memory_order_relaxed);
+    float* target = masterTarget(0, masterBuf);
+    for (const auto& s : *sources) s->render(target, numFrames, end - static_cast<uint64_t>(numFrames));
 }
 
 void Engine::shutdown()
@@ -443,7 +391,7 @@ void Engine::deviceCallback(void* userdata, const AudioBlock& block)
         engine->micBlock_ = block.in ? block.in + done : nullptr;
         done += chunk;
         engine->heardNs_ = block.outTimeNs + static_cast<int64_t>(1e9 * done / engine->sampleRate_);
-        engine->processOutputChunk(block.out + static_cast<size_t>(done - chunk) * 2, chunk);
+        engine->renderChunk(block.out + static_cast<size_t>(done - chunk) * 2, chunk);
     }
     engine->micBlock_ = nullptr;
 }
@@ -458,33 +406,31 @@ void Engine::mixMic(float* stereo, int numFrames) const
     }
 }
 
-void Engine::processOutputChunk(float* out, int numFrames)
+void Engine::renderChunk(float* out, int numFrames)
 {
-    auto* engine = this;
-    int numFloats = numFrames * 2;
+    // numFrames is at most MAX_SCRATCH_FRAMES, which the scratch and the bus
+    // buffers are sized for.
     float* buffer = outputScratch_.data();
 
     // Load bus list (lock-free RCU read)
-    auto currentBuses = engine->buses_.load();
+    auto currentBuses = buses_.load();
 
-    // Clear all bus buffers
     for (auto& bus : *currentBuses) {
         int frames = std::min(numFrames, static_cast<int>(bus->buffer.size()) / 2);
         bus->clearBuffer(frames);
     }
-    engine->output_.beginBlock(numFrames);
+    output_.beginBlock(numFrames);
 
-    // Generate voices into their target bus buffers
-    engine->generateSamples(numFrames, *currentBuses);
-
-    // Mix clip playback into target bus buffers
-    engine->mixPlaybacks(numFrames, *currentBuses);
+    // Voices and clip playbacks into their target bus buffers. This is what
+    // moves the clock (samplesGenerated_).
+    generateSamples(numFrames, *currentBuses);
+    mixPlaybacks(numFrames, *currentBuses);
 
     // The microphone, into the bus it is routed to
-    const int micBusId = engine->micBusId_.load(std::memory_order_relaxed);
-    if (micBusId >= 0)
+    const int micBusId = micBusId_.load(std::memory_order_relaxed);
+    if (out && micBusId >= 0)
         for (auto& bus : *currentBuses)
-            if (bus->id == micBusId) engine->mixMic(bus->buffer.data(), numFrames);
+            if (bus->id == micBusId) mixMic(bus->buffer.data(), numFrames);
 
     Bus* masterBus = nullptr;
     for (auto& bus : *currentBuses) {
@@ -494,49 +440,49 @@ void Engine::processOutputChunk(float* out, int numFrames)
     // Process child buses: apply effects, then mix into parent + send
     for (auto& bus : *currentBuses) {
         if (bus->id == MASTER_BUS_ID) continue;  // master processed last
-        engine->processBusEffects(*bus, numFrames);
-        engine->mixChildBus(*currentBuses, *bus, numFrames);
+        processBusEffects(*bus, numFrames);
+        mixChildBus(*currentBuses, *bus, numFrames);
     }
 
-    // The groups' sums into master, then master's own effects
     if (masterBus) {
-        engine->output_.mixGroups(masterBus->buffer.data(), numFrames);
-        engine->processBusEffects(*masterBus, numFrames);
-    }
+        mixGraphSources(masterBus->buffer.data(), numFrames);
+        // The groups' sums into master, then master's own effects
+        output_.mixGroups(masterBus->buffer.data(), numFrames);
+        processBusEffects(*masterBus, numFrames);
 
-    // Copy master bus to output buffer, apply master gain (smoothed), then
-    // the output stage
-    if (masterBus) {
-        engine->smoothMasterGain_.set(engine->masterGain_.load(std::memory_order_relaxed));
+        // Master gain (smoothed), then the output stage
+        smoothMasterGain_.set(masterGain_.load(std::memory_order_relaxed));
         for (int i = 0; i < numFrames; i++) {
-            float mg = engine->smoothMasterGain_.next();
+            float mg = smoothMasterGain_.next();
             buffer[i * 2]     = masterBus->buffer[i * 2]     * mg;
             buffer[i * 2 + 1] = masterBus->buffer[i * 2 + 1] * mg;
         }
-        engine->output_.process(buffer, numFrames);
+        output_.process(buffer, numFrames);
     } else {
-        std::memset(buffer, 0, numFloats * sizeof(float));
+        std::memset(buffer, 0, static_cast<size_t>(numFrames) * 2 * sizeof(float));
     }
-    engine->tapRecord(buffer, numFrames);
+
+    tapRecord(buffer, numFrames);
     {
-        const uint64_t blockEnd = engine->samplesGenerated_.load(std::memory_order_relaxed);
+        const uint64_t blockEnd = samplesGenerated_.load(std::memory_order_relaxed);
         const uint64_t blockStart = blockEnd >= static_cast<uint64_t>(numFrames)
                                         ? blockEnd - static_cast<uint64_t>(numFrames) : 0;
-        engine->tapMonitor(buffer, numFrames, blockStart);
+        tapMonitor(buffer, numFrames, blockStart);
     }
 
-    // Routed nowhere it goes straight to the output, past the limiter's
-    // lookahead: the least delay.
-    if (micBusId < 0) engine->mixMic(buffer, numFrames);
-
-    std::memcpy(out, buffer, static_cast<size_t>(numFloats) * sizeof(float));
+    if (out) {
+        // Routed nowhere the microphone goes straight to the output, past the
+        // limiter's lookahead: the least delay.
+        if (micBusId < 0) mixMic(buffer, numFrames);
+        std::memcpy(out, buffer, static_cast<size_t>(numFrames) * 2 * sizeof(float));
+    }
 
     // Mono mixdown to output ring buffer for analysis
     for (int i = 0; i < numFrames; i++) {
         buffer[i] = (buffer[i * 2] + buffer[i * 2 + 1]) * 0.5f;
     }
-    engine->outputBuffer_.write(buffer, numFrames);
-    engine->publishPlayoutClock(/*realtime=*/true);
+    outputBuffer_.write(buffer, numFrames);
+    publishPlayoutClock(/*realtime=*/out != nullptr);
 }
 
 void Engine::update()

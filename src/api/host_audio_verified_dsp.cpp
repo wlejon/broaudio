@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,14 +16,9 @@ namespace {
 
 HostClass g_verifiedDspNodeClass;
 
-struct HostVerifiedDspNode {
-    HostAudioNode base;
+struct HostVerifiedDspNode : HostAudioNode {
     std::shared_ptr<VerifiedDspProcessor> proc;
 };
-
-void hostVerifiedDspNodeDtor(void* p) {
-    delete static_cast<HostVerifiedDspNode*>(p);
-}
 
 std::mutex& dspRegistryMutex() {
     static auto* m = new std::mutex();
@@ -35,11 +29,6 @@ std::atomic<uint32_t> s_nextDspId{1};
 
 std::unordered_map<uint32_t, CustomDspKernel>& compiledKernelRegistry() {
     static auto* r = new std::unordered_map<uint32_t, CustomDspKernel>();
-    return *r;
-}
-
-std::unordered_map<uint32_t, std::shared_ptr<VerifiedDspProcessor>>& dspNodeRegistry() {
-    static auto* r = new std::unordered_map<uint32_t, std::shared_ptr<VerifiedDspProcessor>>();
     return *r;
 }
 
@@ -56,16 +45,8 @@ const CustomDspKernel* lookupCompiledKernel(Value val) {
 
 std::shared_ptr<VerifiedDspProcessor> lookupDspProcessor(Value self) {
     if (!ev::isObject(self)) return nullptr;
-    if (auto* h = static_cast<HostVerifiedDspNode*>(g_verifiedDspNodeClass.unwrap(self))) {
-        if (h->proc) return h->proc;
-    }
-    Value idVal = ev::getProperty(self, "__broDspNodeId");
-    if (!idVal.isNumber()) return nullptr;
-    uint32_t id = static_cast<uint32_t>(idVal.asNumber());
-    std::lock_guard<std::mutex> lock(dspRegistryMutex());
-    auto& reg = dspNodeRegistry();
-    auto it = reg.find(id);
-    return (it != reg.end()) ? it->second : nullptr;
+    const auto* n = nodeOfKind<HostVerifiedDspNode>(self, AudioNodeType::VerifiedDsp);
+    return n ? n->proc : nullptr;
 }
 
 bool extractKernelSourceAndOptions(
@@ -274,6 +255,10 @@ Value createVerifiedDspNodeValue(Value ctxVal, std::span<const Value> args) {
     // The context and the options are read again after the compile and the
     // node's allocation, either of which can move them.
     ev::Persistent ctx(ctxVal);
+    if (!ev::isObject(ctx.get())) {
+        if (const ev::GlobalValue g = ev::globalValue("__defaultAudioCtx"); g.found) ctx.set(g.value);
+    }
+    requireGraph(ctx.get(), "VerifiedDspNode");
     ev::Persistent optsRoot((args.size() >= 2) ? args[1] : ev::undefined());
 
     bool extracted = extractKernelSourceAndOptions(args[0], optsRoot.get(), source, opts, throwOnError, &precompiled);
@@ -311,39 +296,11 @@ Value createVerifiedDspNodeValue(Value ctxVal, std::span<const Value> args) {
         if (p1v.isNumber()) proc->setParam(1, static_cast<float>(p1v.asNumber()));
     }
 
-    uint32_t nodeId = s_nextDspId.fetch_add(1);
-    {
-        std::lock_guard<std::mutex> lock(dspRegistryMutex());
-        dspNodeRegistry()[nodeId] = proc;
-    }
-
-    // Attach to master bus if Engine exists so real-time audio rendering runs it automatically
-    if (auto* e = getAudioEngine()) {
-        if (auto* mb = e->masterBus()) {
-            mb->customDspProcessor.store(proc, std::memory_order_release);
-        }
-    }
-
-    auto* hostNode = new HostVerifiedDspNode();
-    hostNode->base.nodeType = AudioNodeType::Generic;
-    hostNode->proc = proc;
-
-    ObjectBuilder b(g_verifiedDspNodeClass.make(hostNode, hostVerifiedDspNodeDtor));
-    b.set("__broDspNodeId", ev::fromDouble(static_cast<double>(nodeId)));
-    b.set("nodeType", ev::fromUtf8("verified-dsp"));
-    b.set("busId", ev::fromDouble(0.0));
-    b.set("numberOfInputs", ev::fromDouble(1.0));
-    b.set("numberOfOutputs", ev::fromDouble(1.0));
-    b.set("channelCount", ev::fromDouble(2.0));
-    b.set("channelCountMode", ev::fromUtf8("max"));
-    b.set("channelInterpretation", ev::fromUtf8("speakers"));
-    if (ev::isObject(ctx.get())) {
-        b.set("context", ctx.get());
-    } else if (ev::GlobalValue g = ev::globalValue("__defaultAudioCtx"); g.found && ev::isObject(g.value)) {
-        b.set("context", g.value);
-    }
-
-    return b.get();
+    auto render = std::make_shared<RenderNode>(AudioNodeType::VerifiedDsp, 1, 1);
+    render->dsp = proc;
+    auto host = std::make_unique<HostVerifiedDspNode>();
+    host->proc = std::move(proc);
+    return makeAudioNode(ctx.get(), g_verifiedDspNodeClass, std::move(host), std::move(render));
 }
 
 void decorateVerifiedDspNodeProto(ObjectBuilder& b) {
@@ -472,32 +429,6 @@ void decorateVerifiedDspNodeProto(ObjectBuilder& b) {
         return ev::fromBool(ok);
     });
 
-    b.def("connect", 1, [](Value self, std::span<const Value> a) -> Value {
-        auto p = lookupDspProcessor(self);
-        if (p) {
-            if (auto* e = getAudioEngine()) {
-                if (auto* mb = e->masterBus()) {
-                    mb->customDspProcessor.store(p, std::memory_order_release);
-                }
-            }
-        }
-        return (!a.empty() && ev::isObject(a[0])) ? a[0] : self;
-    });
-
-    b.def("disconnect", 0, [](Value self, std::span<const Value>) -> Value {
-        auto p = lookupDspProcessor(self);
-        if (p) {
-            if (auto* e = getAudioEngine()) {
-                if (auto* mb = e->masterBus()) {
-                    auto cur = mb->customDspProcessor.load(std::memory_order_acquire);
-                    if (cur.get() == p.get()) {
-                        mb->customDspProcessor.store(nullptr, std::memory_order_release);
-                    }
-                }
-            }
-        }
-        return ev::undefined();
-    });
 }
 
 } // namespace

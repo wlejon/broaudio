@@ -28,204 +28,76 @@ ParamRef hostAudioParamRef(Value v) {
     return h ? h->param : nullptr;
 }
 
-// syncAudioParamValue lives in host_audio_live.cpp with the rest of the
-// param -> engine plumbing.
-
 float HostAudioParam::evaluate(double t) const {
-    if (timeline.empty()) {
-        return std::clamp(value, minValue, maxValue);
-    }
-
-    if (t < timeline.front().time) {
-        if (timeline.front().type == ParamEventType::LinearRamp ||
-            timeline.front().type == ParamEventType::ExponentialRamp) {
-            double t0 = 0.0;
-            double t1 = timeline.front().time;
-            float v0 = value;
-            float v1 = timeline.front().value;
-            if (t <= t0 || t1 <= t0) return std::clamp(v0, minValue, maxValue);
-            float frac = static_cast<float>((t - t0) / (t1 - t0));
-            if (timeline.front().type == ParamEventType::LinearRamp) {
-                return std::clamp(v0 + (v1 - v0) * frac, minValue, maxValue);
-            } else {
-                if (v0 > 0.0f && v1 > 0.0f) {
-                    return std::clamp(v0 * std::pow(v1 / v0, frac), minValue, maxValue);
-                }
-                return std::clamp(v0 + (v1 - v0) * frac, minValue, maxValue);
-            }
-        }
-        return std::clamp(value, minValue, maxValue);
-    }
-
-    float curVal = value;
-    double curTime = 0.0;
-
-    // What a point sets outright owes nothing to the points before it: start
-    // from the last such point, so a long automation costs what a short one does.
-    size_t from = static_cast<size_t>(
-        std::upper_bound(timeline.begin(), timeline.end(), t,
-                         [](double at, const ParamTimelineEvent& ev) { return at < ev.time; }) -
-        timeline.begin());
-    while (from > 0) {
-        const ParamEventType type = timeline[--from].type;
-        if (type != ParamEventType::SetTarget && type != ParamEventType::SetValueCurve) break;
-    }
-
-    for (size_t i = from; i < timeline.size(); ++i) {
-        const auto& ev = timeline[i];
-
-        if (ev.time > t) {
-            if (ev.type == ParamEventType::LinearRamp) {
-                double t0 = curTime;
-                double t1 = ev.time;
-                float v0 = curVal;
-                float v1 = ev.value;
-                if (t1 <= t0) return std::clamp(v1, minValue, maxValue);
-                float frac = static_cast<float>((t - t0) / (t1 - t0));
-                return std::clamp(v0 + (v1 - v0) * frac, minValue, maxValue);
-            } else if (ev.type == ParamEventType::ExponentialRamp) {
-                double t0 = curTime;
-                double t1 = ev.time;
-                float v0 = curVal;
-                float v1 = ev.value;
-                if (t1 <= t0) return std::clamp(v1, minValue, maxValue);
-                float frac = static_cast<float>((t - t0) / (t1 - t0));
-                if (v0 > 0.0f && v1 > 0.0f) {
-                    return std::clamp(v0 * std::pow(v1 / v0, frac), minValue, maxValue);
-                }
-                return std::clamp(v0 + (v1 - v0) * frac, minValue, maxValue);
-            } else {
-                break;
-            }
-        }
-
-        switch (ev.type) {
-        case ParamEventType::SetValue:
-        case ParamEventType::LinearRamp:
-        case ParamEventType::ExponentialRamp:
-            curVal = ev.value;
-            curTime = ev.time;
-            break;
-        case ParamEventType::SetTarget: {
-            curTime = ev.time;
-            float target = ev.value;
-            float timeConst = ev.timeConstant;
-            if (timeConst <= 0.0f) {
-                curVal = target;
-            } else {
-                double evalT = t;
-                if (i + 1 < timeline.size() && timeline[i + 1].time <= t) {
-                    evalT = timeline[i + 1].time;
-                }
-                float v0 = curVal;
-                curVal = target + (v0 - target) * std::exp(-static_cast<float>((evalT - curTime) / timeConst));
-                curTime = evalT;
-            }
-            break;
-        }
-        case ParamEventType::SetValueCurve: {
-            curTime = ev.time;
-            if (ev.curve.empty()) break;
-            double duration = ev.duration;
-            if (t >= ev.time + duration || duration <= 0.0) {
-                curVal = ev.curve.back();
-                curTime = ev.time + duration;
-            } else {
-                double frac = (t - ev.time) / duration;
-                double idx = frac * (ev.curve.size() - 1);
-                size_t i0 = static_cast<size_t>(idx);
-                size_t i1 = std::min(i0 + 1, ev.curve.size() - 1);
-                float f = static_cast<float>(idx - i0);
-                curVal = ev.curve[i0] + (ev.curve[i1] - ev.curve[i0]) * f;
-                return std::clamp(curVal, minValue, maxValue);
-            }
-            break;
-        }
-        }
-    }
-
-    return std::clamp(curVal, minValue, maxValue);
+    if (timeline.empty()) return std::clamp(value, minValue, maxValue);
+    return std::clamp(paramSegmentAt(value, timeline, t).at(t), minValue, maxValue);
 }
 
 double HostAudioParam::now() const {
-    if (clock) return clock->time;
-    auto* e = getAudioEngine();
+    if (graph) return graph->now();
+    auto* e = existingAudioEngine();
     return e ? e->currentTime() : 0.0;
+}
+
+void HostAudioParam::insert(ParamTimelineEvent e) {
+    const auto it = std::upper_bound(timeline.begin(), timeline.end(), e.time,
+                                     [](double t, const ParamTimelineEvent& o) { return t < o.time; });
+    timeline.insert(it, std::move(e));
+}
+
+// What a first ramp starts from: the value now.
+void HostAudioParam::anchor() {
+    if (timeline.empty()) addSetValue(value, now());
 }
 
 void HostAudioParam::addSetValue(float val, double startTime) {
     if (!std::isfinite(val) || !std::isfinite(startTime)) return;
-    ParamTimelineEvent ev;
-    ev.type = ParamEventType::SetValue;
-    ev.time = startTime;
-    ev.value = std::clamp(val, minValue, maxValue);
-
-    auto it = std::upper_bound(timeline.begin(), timeline.end(), startTime,
-        [](double t, const ParamTimelineEvent& e) { return t < e.time; });
-    timeline.insert(it, ev);
+    ParamTimelineEvent e;
+    e.time = startTime;
+    e.value = std::clamp(val, minValue, maxValue);
+    insert(std::move(e));
 }
 
 void HostAudioParam::addLinearRamp(float val, double endTime) {
     if (!std::isfinite(val) || !std::isfinite(endTime)) return;
-    if (timeline.empty()) {
-        addSetValue(value, now());
-    }
-    ParamTimelineEvent ev;
-    ev.type = ParamEventType::LinearRamp;
-    ev.time = endTime;
-    ev.value = std::clamp(val, minValue, maxValue);
-
-    auto it = std::upper_bound(timeline.begin(), timeline.end(), endTime,
-        [](double t, const ParamTimelineEvent& e) { return t < e.time; });
-    timeline.insert(it, ev);
+    anchor();
+    ParamTimelineEvent e;
+    e.type = ParamEventType::LinearRamp;
+    e.time = endTime;
+    e.value = std::clamp(val, minValue, maxValue);
+    insert(std::move(e));
 }
 
 void HostAudioParam::addExponentialRamp(float val, double endTime) {
     if (!std::isfinite(val) || !std::isfinite(endTime)) return;
-    if (timeline.empty()) {
-        addSetValue(value, now());
-    }
-    ParamTimelineEvent ev;
-    ev.type = ParamEventType::ExponentialRamp;
-    ev.time = endTime;
-    ev.value = std::clamp(val, minValue, maxValue);
-
-    auto it = std::upper_bound(timeline.begin(), timeline.end(), endTime,
-        [](double t, const ParamTimelineEvent& e) { return t < e.time; });
-    timeline.insert(it, ev);
+    anchor();
+    ParamTimelineEvent e;
+    e.type = ParamEventType::ExponentialRamp;
+    e.time = endTime;
+    e.value = std::clamp(val, minValue, maxValue);
+    insert(std::move(e));
 }
 
 void HostAudioParam::addSetTarget(float target, double startTime, float timeConstant) {
     if (!std::isfinite(target) || !std::isfinite(startTime) || !std::isfinite(timeConstant)) return;
-    if (timeline.empty()) {
-        addSetValue(value, now());
-    }
-    ParamTimelineEvent ev;
-    ev.type = ParamEventType::SetTarget;
-    ev.time = startTime;
-    ev.value = std::clamp(target, minValue, maxValue);
-    ev.timeConstant = timeConstant;
-
-    auto it = std::upper_bound(timeline.begin(), timeline.end(), startTime,
-        [](double t, const ParamTimelineEvent& e) { return t < e.time; });
-    timeline.insert(it, ev);
+    anchor();
+    ParamTimelineEvent e;
+    e.type = ParamEventType::SetTarget;
+    e.time = startTime;
+    e.value = std::clamp(target, minValue, maxValue);
+    e.timeConstant = timeConstant;
+    insert(std::move(e));
 }
 
 void HostAudioParam::addSetValueCurve(const float* data, size_t count, double startTime, double duration) {
     if (!std::isfinite(startTime) || !std::isfinite(duration)) return;
-    ParamTimelineEvent ev;
-    ev.type = ParamEventType::SetValueCurve;
-    ev.time = startTime;
-    ev.duration = duration;
-    if (data && count > 0) {
-        ev.curve.assign(data, data + count);
-        for (auto& v : ev.curve) {
-            v = std::isfinite(v) ? std::clamp(v, minValue, maxValue) : defaultValue;
-        }
-    }
-    auto it = std::upper_bound(timeline.begin(), timeline.end(), startTime,
-        [](double t, const ParamTimelineEvent& e) { return t < e.time; });
-    timeline.insert(it, ev);
+    ParamTimelineEvent e;
+    e.type = ParamEventType::SetValueCurve;
+    e.time = startTime;
+    e.duration = duration;
+    e.curve.assign(data, data + count);
+    for (float& v : e.curve) v = std::isfinite(v) ? std::clamp(v, minValue, maxValue) : defaultValue;
+    insert(std::move(e));
 }
 
 void HostAudioParam::cancelScheduledValues(double cancelTime) {
@@ -240,6 +112,16 @@ void HostAudioParam::cancelAndHoldAtTime(double cancelTime) {
     addSetValue(heldVal, cancelTime);
 }
 
+void setAudioParamValue(const ParamRef& p, float val) {
+    p->timeline.clear();
+    p->value = std::clamp(val, p->minValue, p->maxValue);
+    if (p->graph) p->graph->paramChanged(p);
+}
+
+static void paramTimelineChanged(const ParamRef& p) {
+    if (p->graph) p->graph->paramChanged(p);
+}
+
 double HostAudioParamHandle::valueGet() const noexcept {
     if (!param) return 0.0;
     if (param->timeline.empty()) return static_cast<double>(param->value);
@@ -247,12 +129,25 @@ double HostAudioParamHandle::valueGet() const noexcept {
 }
 
 void HostAudioParamHandle::valueSet(double v) noexcept {
-    if (!param) return;
-    param->timeline.clear();
-    syncAudioParamValue(param.get(), static_cast<float>(v));
+    if (param) setAudioParamValue(param, static_cast<float>(v));
 }
 
-void decorateAudioParamProto(ObjectBuilder& b) {
+static void decorateAudioParamProto(ObjectBuilder& b) {
+    b.accessor("automationRate", [](Value self_, std::span<const Value>) -> Value {
+        const ParamRef p = hostAudioParamRef(self_);
+        return p ? ev::fromUtf8(p->kRate ? "k-rate" : "a-rate") : ev::undefined();
+    }, [](Value self_, std::span<const Value> a) -> Value {
+        const ParamRef p = hostAudioParamRef(self_);
+        const std::string rate = p && !a.empty() ? ev::toUtf8(a[0]) : std::string();
+        if (rate != "a-rate" && rate != "k-rate") return ev::undefined();
+        if (p->alwaysKRate && rate == "a-rate") {
+            return throwInvalidStateError("AudioParam.automationRate: this param is always k-rate");
+        }
+        p->kRate = rate == "k-rate";
+        paramTimelineChanged(p);
+        return ev::undefined();
+    });
+
     b.def("setValueAtTime", 2, [](Value self_, std::span<const Value> a) -> Value {
         ParamRef p = hostAudioParamRef(self_);
         if (p && !a.empty()) {
@@ -347,21 +242,11 @@ void installAudioParamClass() {
         .install();
 }
 
-ParamRef makeAudioParam(AudioParamTarget target, int targetId,
-                        float initialVal, float minVal, float maxVal, float defaultVal) {
+ParamRef makeAudioParam(float value, float minValue, float maxValue) {
     auto param = std::make_shared<HostAudioParam>();
-    // An offline context's param drives no engine state: its render reads it.
-    if (auto clock = offlineCreationClock()) {
-        target = AudioParamTarget::Generic;
-        targetId = -1;
-        param->clock = std::move(clock);
-    }
-    param->target = target;
-    param->targetId = targetId;
-    param->value = initialVal;
-    param->defaultValue = defaultVal;
-    param->minValue = minVal;
-    param->maxValue = maxVal;
+    param->value = param->defaultValue = value;
+    param->minValue = minValue;
+    param->maxValue = maxValue;
     return param;
 }
 
@@ -369,11 +254,6 @@ Value makeAudioParamValue(const ParamRef& param) {
     auto* h = new HostAudioParamHandle();
     h->param = param;
     return g_audioParamClass.make(h, hostAudioParamDtor);
-}
-
-Value makeAudioParamValue(AudioParamTarget target, int targetId,
-                          float initialVal, float minVal, float maxVal, float defaultVal) {
-    return makeAudioParamValue(makeAudioParam(target, targetId, initialVal, minVal, maxVal, defaultVal));
 }
 
 } // namespace broaudio::api

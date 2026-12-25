@@ -35,7 +35,8 @@ public:
         }
     }
 
-    void inverse(const float* in, float* out) const
+    /// The cosine transform of the fourth kind, over n.
+    void cosine(const float* in, float* u) const
     {
         Complex t[512];
         const size_t half = n_ / 2;
@@ -50,12 +51,18 @@ public:
                 }
         }
         const float scale = 1.0f / static_cast<float>(n_);
-        float u[1024];
         for (size_t i = 0; i < half; ++i) {
             const Complex y = times(t[i], twist_[i]) * scale;
             u[2 * i] = y.real();
             u[n_ - 1 - 2 * i] = -y.imag();
         }
+    }
+
+    void inverse(const float* in, float* out) const
+    {
+        const size_t half = n_ / 2;
+        float u[1024];
+        cosine(in, u);
         // The first half of what it stands for is odd about its middle, the
         // second even: u says both.
         for (size_t i = 0; i < half; ++i) {
@@ -64,6 +71,21 @@ public:
             out[n_ + i] = -u[half - 1 - i];
             out[2 * n_ - 1 - i] = -u[half - 1 - i];
         }
+    }
+
+    /// 2n windowed samples to the n numbers whose inverses, windowed and
+    /// overlapped, are the samples again.
+    void forward(const float* in, float* out) const
+    {
+        const size_t half = n_ / 2;
+        float v[1024];
+        for (size_t i = 0; i < half; ++i) {
+            v[half + i] = in[i] - in[n_ - 1 - i];
+            v[half - 1 - i] = -in[n_ + i] - in[2 * n_ - 1 - i];
+        }
+        cosine(v, out);
+        const float scale = 2.0f * static_cast<float>(n_);
+        for (size_t i = 0; i < n_; ++i) out[i] *= scale;
     }
 
 private:
@@ -164,6 +186,33 @@ void Filterbank::synthesize(const float* spectrum, WindowSequence sequence, int 
     for (size_t i = 0; i < 1024; ++i) out[i] = overlap_[i] + time[i];
     std::copy(time + 1024, time + 2048, overlap_.begin());
     shape_ = shape;
+}
+
+void analyze(const float* samples, WindowSequence sequence, float* spectrum)
+{
+    const Tables& t = tables();
+    const std::vector<float>&whole = t.rise[0][0], &eighth = t.rise[0][1];
+    float part[2048];
+    if (sequence == kEightShort) {
+        for (int w = 0; w < 8; ++w) {
+            const float* from = samples + 448 + 128 * w;
+            for (size_t i = 0; i < 128; ++i) {
+                part[i] = from[i] * eighth[i];
+                part[128 + i] = from[128 + i] * eighth[127 - i];
+            }
+            t.eighth.forward(part, spectrum + 128 * w);
+        }
+        return;
+    }
+    // Beside short ones a long one rises or falls as they do.
+    const auto edge = [&](size_t i, bool isShort) {
+        return !isShort ? whole[i] : i < 448 ? 0.0f : i < 576 ? eighth[i - 448] : 1.0f;
+    };
+    for (size_t i = 0; i < 1024; ++i) {
+        part[i] = samples[i] * edge(i, sequence == kLongStop);
+        part[2047 - i] = samples[2047 - i] * edge(i, sequence == kLongStart);
+    }
+    t.whole.forward(part, spectrum);
 }
 
 } // namespace broaudio::aac

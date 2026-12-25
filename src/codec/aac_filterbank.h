@@ -20,4 +20,8 @@ private:
     int shape_ = 0;   // the last frame's
 };
 
+/// The transform itself, with sine windows: 2048 samples, the second half of
+/// which begins the next frame's, to a frame's 1024 numbers.
+void analyze(const float* samples, WindowSequence sequence, float* spectrum);
+
 } // namespace broaudio::aac

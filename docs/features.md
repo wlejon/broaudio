@@ -116,6 +116,9 @@ Per bus, in a chain whose order is set by `setBusEffectOrder`.
   channel layouts and band replication at the core's own rate. The Main, LTP, SSR, low delay
   and USAC profiles and 960-sample frames are refused with a reason. A damaged packet is refused
   and the next one decodes.
+  `AacEncoder` (`broaudio/codec/aac_encoder.h`) makes AAC-LC packets of one channel or two, at
+  AAC's own rates, at an average bitrate: noise is shaped by a model of what the ear hides, short
+  windows hold a sudden sound, and mid/side coding is chosen band by band.
 - **Tags**: `readAudioTags` / `readAudioTagsFromMemory` (`broaudio/io/audio_tags.h`) read
   title, artist, album, album artist, track/disc (of total), year, genre, the front cover, and
   the length, rate, channels, bit rate and codec, from ID3v2.2-2.4 + ID3v1 (MP3), FLAC

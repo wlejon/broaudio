@@ -168,6 +168,9 @@ add_library(broaudio STATIC
     src/codec/aac_bits.cpp
     src/codec/aac_channel.cpp
     src/codec/aac_decoder.cpp
+    src/codec/aac_encoder.cpp
+    src/codec/aac_hearing.cpp
+    src/codec/aac_writer.cpp
     src/codec/aac_filterbank.cpp
     src/codec/aac_noise.cpp
     src/codec/aac_ps.cpp

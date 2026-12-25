@@ -11,7 +11,12 @@ JitCompiler::JitCompiler()
 
 void JitCompiler::shutdown()
 {
-    stopWorker_.store(true, std::memory_order_release);
+    {
+        // Lock queueMutex_ across stopWorker_ store so a worker between its
+        // predicate check and cv_.wait() cannot miss the notify and deadlock join().
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        stopWorker_.store(true, std::memory_order_release);
+    }
     cv_.notify_all();
     if (workerThread_.joinable()) {
         workerThread_.join();

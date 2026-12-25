@@ -93,6 +93,7 @@ struct VoiceChainParams {
 
     float* bus = nullptr;               // interleaved stereo accumulation target
     float* send = nullptr;              // interleaved stereo send target, or null
+    float sampleRate = 48000.0f;        // audio engine sample rate for binaural reflection ITD
 
     int reflectionCount = 0;
     EarlyReflectionTap reflections[kMaxEarlyReflections] = {};
@@ -140,6 +141,7 @@ struct VoiceChainState {
     SpatialFilter head;
     HrtfState hrtf;
     float reflectionZ[kMaxEarlyReflections] = {};
+    float reflectionZR[kMaxEarlyReflections] = {};
     float reflectionDelay[kMaxEarlyReflections] = {};
     float reflectionGainL[kMaxEarlyReflections] = {};
     float reflectionGainR[kMaxEarlyReflections] = {};

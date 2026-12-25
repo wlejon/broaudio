@@ -416,6 +416,12 @@ TEST(bus_pipeline_nan_sanitization_and_foldback_parity)
     ASSERT_TRUE(std::isfinite(pipeline->state().filterStateL[0].z2));
     ASSERT_TRUE(std::isfinite(pipeline->state().filterStateR[0].z1));
     ASSERT_TRUE(std::isfinite(pipeline->state().filterStateR[0].z2));
+
+    // Rapid construct/destroy stress test: shutdown() must never lose cv_.notify_all()
+    // when racing against workerThread_ startup entering cv_.wait().
+    for (int iter = 0; iter < 128; ++iter) {
+        JitCompiler transient;
+    }
     PASS();
 }
 

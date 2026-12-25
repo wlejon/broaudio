@@ -157,6 +157,7 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
             pb.chain.head = SpatialFilter{};
             pb.chain.hrtf.primed = false;
             std::memset(pb.chain.reflectionZ, 0, sizeof(pb.chain.reflectionZ));
+            std::memset(pb.chain.reflectionZR, 0, sizeof(pb.chain.reflectionZR));
             std::memset(pb.chain.reflectionDelay, 0, sizeof(pb.chain.reflectionDelay));
             std::memset(pb.chain.reflectionGainL, 0, sizeof(pb.chain.reflectionGainL));
             std::memset(pb.chain.reflectionGainR, 0, sizeof(pb.chain.reflectionGainR));
@@ -169,6 +170,7 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
         VoiceChainParams P;
         P.channels = pb.source || (clip && clip->channels == 2) ? 2 : 1;
         P.bus = targetBuf;
+        P.sampleRate = static_cast<float>(sampleRate_);
         float rate = pb.rate.load(std::memory_order_relaxed);
         P.pan = pb.pan.load(std::memory_order_relaxed);
         P.distanceGain = 1.0f;

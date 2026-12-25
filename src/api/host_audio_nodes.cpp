@@ -2,9 +2,10 @@
 // its inputs, the EventTarget members), how one is made and joins its
 // context's graph (host_audio_graph.h), and GainNode, which has nothing more.
 
-#include "host_audio_internal.h"
+#include "host_audio_worklet.h"
 
-#include <string_view>
+#include <cmath>
+#include <cstdio>
 #include <string_view>
 #include <utility>
 
@@ -126,6 +127,15 @@ static bool sameListener(const ev::Persistent& entry, const Value& fnSlot) {
     return ev::toBits(l) == ev::toBits(fnSlot);
 }
 
+// Calls a listener. What it throws nobody is there to catch: it is reported, as
+// a browser does, and the next one still runs.
+static void callListener(const ev::Persistent& listener, const ev::Persistent& target, const char* type, Value event) {
+    const ev::CallResult r = ev::call(listener.get(), target.get(), std::span<const Value>(&event, 1));
+    if (!r.thrown) return;
+    if (const auto host = audioWorkletHost()) return host->report(r.value, type);
+    std::fprintf(stderr, "[%s] uncaught %s\n", type, ev::isSymbol(r.value) ? "symbol" : ev::toUtf8(r.value).c_str());
+}
+
 void dispatchTargetEvent(Value nodeValue, const char* type, Value eventValue) {
     ev::Persistent node(nodeValue);
     ev::Persistent evt(eventValue);
@@ -141,10 +151,7 @@ void dispatchTargetEvent(Value nodeValue, const char* type, Value eventValue) {
     // order they were added. The listener list is snapshotted before any is
     // called, and `once` listeners are removed before they run.
     ev::Persistent handler(ev::getProperty(node.get(), std::string("on") + type));
-    if (ev::isFunction(handler.get())) {
-        const Value arg = evt.get();
-        ev::call(handler.get(), node.get(), std::span<const Value>(&arg, 1));
-    }
+    if (ev::isFunction(handler.get())) callListener(handler, node, type, evt.get());
 
     std::vector<ev::Persistent> entries;
     readListenerEntries(node, type, entries);
@@ -158,10 +165,17 @@ void dispatchTargetEvent(Value nodeValue, const char* type, Value eventValue) {
     }
     if (anyOnce) writeListenerEntries(node, type, kept);
     for (auto& fn : fns) {
-        if (!ev::isFunction(fn.get())) continue;
-        const Value arg = evt.get();
-        ev::call(fn.get(), node.get(), std::span<const Value>(&arg, 1));
+        if (ev::isFunction(fn.get())) callListener(fn, node, type, evt.get());
     }
+}
+
+// `instanceof EventTarget`, where the realm has one. The members are the class's
+// own (decorateEventTargetMembers).
+void inheritEventTarget(HostClass& cls) {
+    const ev::GlobalValue base = ev::globalValue("EventTarget");
+    if (!base.found || !ev::isObject(base.value)) return;
+    ev::Persistent proto(ev::getProperty(base.value, "prototype"));
+    if (ev::isObject(proto.get())) ev::setPrototype(cls.prototype(), proto.get());
 }
 
 void decorateEventTargetMembers(ObjectBuilder& b) {
@@ -241,7 +255,6 @@ Value connectNode(Value self, std::span<const Value> a) {
     if (!from) return ev::throwTypeError("AudioNode.connect: not an AudioNode");
     if (a.empty()) return ev::throwTypeError("AudioNode.connect: destination argument required");
     if (const ParamRef param = hostAudioParamRef(a[0])) {
-        if (param->index < 0) return throwNotSupportedError("AudioNode.connect: an AudioListener's params take no audio");
         if (param->graph != from->graph()) {
             return throwDomException("InvalidAccessError", "AudioNode.connect: the param is of another context");
         }
@@ -316,6 +329,8 @@ void setChannelDefaults(GraphNode& n) {
     case AudioNodeType::ChannelSplitter:
         return set(static_cast<uint32_t>(n.render->outputs), NodeSettings::kModeExplicit, true);
     case AudioNodeType::ChannelMerger: return set(1, NodeSettings::kModeExplicit);
+    case AudioNodeType::ScriptProcessor:
+        return set(static_cast<uint32_t>(std::max(n.render->script->inputs, 1)), NodeSettings::kModeExplicit);
     case AudioNodeType::MediaStreamDestination: return set(2, NodeSettings::kModeExplicit);
     default: return;
     }
@@ -343,6 +358,12 @@ void checkMixing(const HostAudioNode& n, double count, uint8_t mode, bool discre
         }
         if (n.kind() == AudioNodeType::ChannelSplitter && discrete != s.discrete) {
             throwInvalidStateError("AudioNode.channelInterpretation: this node's cannot be changed");
+        }
+        break;
+    case AudioNodeType::ScriptProcessor:
+        if (count != s.channelCount) throwNotSupportedError("AudioNode.channelCount: a ScriptProcessorNode's cannot be changed");
+        if (mode != s.channelCountMode) {
+            throwNotSupportedError("AudioNode.channelCountMode: a ScriptProcessorNode's cannot be changed");
         }
         break;
     case AudioNodeType::Destination:
@@ -432,7 +453,8 @@ Value makeAudioNode(Value contextValue, HostClass& cls, std::unique_ptr<HostAudi
     host->node = joinGraph(*contextGraph(context.get()), std::move(render), params);
     ObjectBuilder b(cls.make(host.release(), hostAudioNodeDtor));
     b.set("context", context.get());
-    for (size_t i = 0; i < specs.size(); ++i) b.set(specs[i].name, makeAudioParamValue(params[i]));
+    // Read through the class's accessors (installNodeClass).
+    for (size_t i = 0; i < specs.size(); ++i) b.set("_" + std::string(specs[i].name), makeAudioParamValue(params[i]));
     return b.get();
 }
 
@@ -454,7 +476,7 @@ void applyNodeOptions(Value nodeValue, Value optionsValue, const std::vector<con
         if (ev::isUndefined(v.get())) return;
         if (const ParamRef p = hostAudioParamRef(ev::getProperty(node.get(), name))) {
             const Value number = v.get();
-            setAudioParamValue(p, static_cast<float>(finiteAt(std::span<const Value>(&number, 1), 0, name)));
+            setAudioParamValue(p, floatAt(std::span<const Value>(&number, 1), 0, name));
             return;
         }
         if (const ev::CallResult r = ev::assignProperty(node.get(), name, v.get()); r.thrown) ev::throwValue(r.value);
@@ -468,14 +490,23 @@ void applyNodeOptions(Value nodeValue, Value optionsValue, const std::vector<con
     for (const char* name : {"channelCount", "channelCountMode", "channelInterpretation"}) apply(name);
 }
 
+double integerOption(Value options, const char* name, double fallback) {
+    if (!ev::isObject(options)) return fallback;
+    const Value v = ev::getProperty(options, name);
+    if (ev::isUndefined(v)) return fallback;
+    const double d = ev::toDouble(v);
+    return std::isfinite(d) ? std::trunc(d) : 0.0;
+}
+
 double numberOption(Value options, const char* name, double fallback) {
     if (!ev::isObject(options)) return fallback;
     const Value v = ev::getProperty(options, name);
-    return ev::isUndefined(v) ? fallback : ev::toDouble(v);
+    return ev::isUndefined(v) ? fallback : finiteAt(std::span<const Value>(&v, 1), 0, name);
 }
 
 void installNodeClass(HostClass& cls, const char* name, Value (*make)(Value context, Value options),
-                      std::function<void(ObjectBuilder&)> decorate, std::vector<const char*> members) {
+                      std::function<void(ObjectBuilder&)> decorate, std::vector<const char*> members,
+                      std::vector<const char*> params) {
     cls.install(name, 1, [&cls, name, make, members = std::move(members)](Value self, std::span<const Value> a) -> Value {
         ev::Persistent instance(self);
         requireGraph(a.empty() ? ev::undefined() : a[0], name);
@@ -486,7 +517,13 @@ void installNodeClass(HostClass& cls, const char* name, Value (*make)(Value cont
         node.set(asSubclass(instance.get(), cls, node.get()));
         applyNodeOptions(node.get(), a.size() > 1 ? a[1] : ev::undefined(), members);
         return node.get();
-    }, std::move(decorate));
+    }, [decorate = std::move(decorate), params = std::move(params)](ObjectBuilder& b) {
+        for (const char* param : params)
+            b.accessor(param, [key = "_" + std::string(param)](Value self, std::span<const Value>) {
+                return ev::isObject(self) ? ev::getProperty(self, key) : ev::undefined();
+            }, nullptr);
+        if (decorate) decorate(b);
+    });
     cls.inherit(g_audioNodeClass);
 }
 
@@ -500,7 +537,8 @@ Value makeGainNodeValue(Value context, Value) {
 
 void installAudioNodeGlobals() {
     g_audioNodeClass.install("AudioNode", 0, nullptr, decorateAudioNodeProto);
-    installNodeClass(g_gainNodeClass, "GainNode", makeGainNodeValue, nullptr, {"gain"});
+    inheritEventTarget(g_audioNodeClass);
+    installNodeClass(g_gainNodeClass, "GainNode", makeGainNodeValue, nullptr, {"gain"}, {"gain"});
 }
 
 } // namespace broaudio::api

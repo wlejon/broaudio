@@ -209,15 +209,23 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
 
 }  // namespace
 
-Value makeAnalyserNodeValue(Value context, Value) {
+Value makeAnalyserNodeValue(Value contextValue, Value options) {
+    ev::Persistent context(contextValue), opts(options);
+    auto host = std::make_unique<HostAnalyserNode>();
+    // The two together: one of them alone may be past the other's default.
+    host->minDecibels = numberOption(opts.get(), "minDecibels", host->minDecibels);
+    host->maxDecibels = numberOption(opts.get(), "maxDecibels", host->maxDecibels);
+    if (!(host->minDecibels < host->maxDecibels)) {
+        return throwDomException("IndexSizeError", "AnalyserNode: minDecibels must be under maxDecibels");
+    }
     auto render = std::make_shared<RenderNode>(AudioNodeType::Analyser, 1, 1);
     render->analysis = std::make_shared<broaudio::AnalysisBuffer>(kMostFft);
-    return makeAudioNode(context, g_analyserNodeClass, std::make_unique<HostAnalyserNode>(), std::move(render));
+    return makeAudioNode(context.get(), g_analyserNodeClass, std::move(host), std::move(render));
 }
 
 void installAudioAnalyserGlobals() {
     installNodeClass(g_analyserNodeClass, "AnalyserNode", makeAnalyserNodeValue, decorateAnalyserNodeProto,
-                     {"fftSize", "maxDecibels", "minDecibels", "smoothingTimeConstant"});
+                     {"fftSize", "smoothingTimeConstant"});
 }
 
 } // namespace broaudio::api

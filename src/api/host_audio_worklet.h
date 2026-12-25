@@ -16,6 +16,7 @@
 
 #include <broaudio/audio_worklet_host.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -48,6 +49,14 @@ struct WorkletProcessorInfo {
 
 class WorkletScope;
 
+// One end of a worklet's message channel. As any MessagePort it keeps what comes
+// until it is started, by start() or by its first `onmessage`.
+struct WorkletPort {
+    bool closed = false, started = false;
+    std::deque<std::shared_ptr<WorkletMessage>> waiting;
+};
+using WorkletPortRef = std::shared_ptr<WorkletPort>;
+
 // The AudioWorkletGlobalScope: worklet thread only.
 class WorkletRealm {
 public:
@@ -60,12 +69,17 @@ public:
     void addModule(int id, const WorkletModule& module);
     void createProcessor(const std::shared_ptr<WorkletNodeShared>& node, const WorkletMessage& options);
     void destroyProcessor(int id);
-    void postMessage(int id, const WorkletMessage& message);
+    void postMessage(int id, std::shared_ptr<WorkletMessage> message);
+    // The context's next frame is `frame` at least: what a job sees as
+    // currentFrame while nothing is rendered.
+    void reach(int64_t frame) { frame_ = std::max(frame_, frame); }
     // One quantum of one processor: io.outputs is what it made, silence when
     // it has thrown or is not there. Clears node.active when process() says so.
     void process(WorkletNodeShared& node, WorkletIo& io, int64_t frame);
-    // The microtask checkpoint after a quantum.
-    void endQuantum();
+    // The microtask checkpoint after a quantum; `next` is the one to come.
+    void endQuantum(int64_t next);
+    // What came for a port that has been started since.
+    void flushPorts();
 
 private:
     struct Block;
@@ -81,7 +95,7 @@ private:
     std::unordered_map<std::string, ev::Persistent> classes_;
     std::unordered_map<int, std::unique_ptr<Processor>> processors_;
     ev::Persistent port_;
-    std::shared_ptr<bool> portClosed_;
+    WorkletPortRef portState_;
     ev::Persistent pendingPort_;  // of the processor being constructed
 };
 
@@ -95,7 +109,7 @@ struct WorkletEvent {
     Kind kind = Kind::Message;
     int id = 0;  // module or node
     bool ok = true;
-    std::string name, text;
+    std::string name, text, stack;
     WorkletProcessorInfo processor;
     std::shared_ptr<WorkletMessage> message;
 };
@@ -158,16 +172,14 @@ private:
 
 // ---- ports ------------------------------------------------------------------
 
-// One end of a worklet's message channel in the calling thread's realm: a
-// MessagePort whose postMessage hands the clone to `send`. `closed` is set by
-// its close().
+// A WorkletPort's object in the calling thread's realm: a MessagePort whose
+// postMessage hands the clone to `send`.
 using WorkletSend = std::function<void(std::shared_ptr<WorkletMessage>)>;
-Value makeWorkletPort(std::shared_ptr<AudioWorkletHost> host, WorkletSend send, std::shared_ptr<bool>& closed);
-// A message for `port`: its handlers run now, or once it is started.
-void deliverToWorkletPort(AudioWorkletHost& host, Value port, const std::shared_ptr<bool>& closed,
-                          const WorkletMessage& message);
-// An error's name and message.
-void describeThrown(Value thrown, std::string& name, std::string& message);
+Value makeWorkletPort(std::shared_ptr<AudioWorkletHost> host, WorkletSend send, WorkletPortRef& state);
+// Runs the handlers of `port` for what waits, if it is started.
+void flushWorkletPort(AudioWorkletHost& host, Value port, const WorkletPortRef& state);
+// An error's name, message and stack.
+void describeThrown(Value thrown, WorkletEvent& e);
 
 // ---- the JS thread ----------------------------------------------------------
 
@@ -194,7 +206,7 @@ struct WorkletNodeEntry {
     std::shared_ptr<WorkletNodeShared> shared;
     WeakObject node;
     ev::Persistent pin;  // the node while it may make sound
-    std::shared_ptr<bool> portClosed;
+    WorkletPortRef port;
 };
 
 struct WorkletModuleEntry {
@@ -207,7 +219,7 @@ struct WorkletContext {
     std::shared_ptr<WorkletScope> scope;
     ev::Realm* realm = nullptr;  // the page's: its worklets end with it
     WeakObject worklet;  // the AudioWorklet object
-    std::shared_ptr<bool> portClosed;
+    WorkletPortRef port;
     std::unordered_map<std::string, WorkletProcessorInfo> processors;
     std::unordered_map<std::string, WorkletModuleEntry> modules;  // by path or inline URL
     std::vector<WorkletNodeEntry> nodes;

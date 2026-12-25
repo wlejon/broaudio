@@ -33,6 +33,7 @@ struct LiveRegistry {
     std::vector<PlayingHold> playing;
     std::vector<MicFeed> mics;
     std::vector<std::pair<ev::Persistent, std::string>> queuedEvents;
+    std::vector<ev::Persistent> starting;
 };
 
 // Per thread, like every JS value the holds root. Deliberately leaked: a
@@ -114,7 +115,7 @@ void LiveOutput::render(float* stereo, int frames, uint64_t start) {
             scope->runSync([&](WorkletRealm& realm) {
                 while (queued() < frames) {
                     renderQuantum(&realm, inputWaiting());
-                    realm.endQuantum();
+                    realm.endQuantum(renderer_->frame);
                 }
             });
         }
@@ -163,7 +164,7 @@ void LiveOutput::renderAhead(WorkletRealm& realm) {
     }
     while (queued() < lead_) {
         renderQuantum(&realm, kAheadInput);
-        realm.endQuantum();
+        realm.endQuantum(renderer_->frame);
     }
 }
 
@@ -243,12 +244,21 @@ void tickLiveParams() {
     auto& r = registry();
     forEachContext([](LiveContext& c) { c.graph->tick(); });
     tickMediaElementSources();
+    tickScriptProcessors();
     std::erase_if(r.mics, [](const MicFeed& m) {
         const GraphNodeRef node = m.node.lock();
         if (node && node->graph && !node->graph->closed) return false;
         if (auto* e = existingAudioEngine()) e->removeMicTap(m.tap);
         return true;
     });
+
+    for (const ev::Persistent& context : std::exchange(r.starting, {})) {
+        HostAudioContext* c = hostAudioContextOf(context.get());
+        if (!c || !c->starting || c->state != "suspended") continue;
+        c->starting = false;
+        c->state = "running";
+        queueTargetEvent(context.get(), "statechange");
+    }
 
     // Handlers run JS, which may start another source or queue another event:
     // take what there is out first.
@@ -266,6 +276,8 @@ void tickLiveParams() {
     for (auto& node : ended) dispatchTargetEvent(node.get(), "ended", ev::undefined());
 }
 
+void startOnNextTick(Value context) { registry().starting.emplace_back(context); }
+
 void queueTargetEvent(Value target, const char* type) {
     registry().queuedEvents.emplace_back(ev::Persistent(target), type);
 }
@@ -274,6 +286,8 @@ void shutdownLiveGraphs() {
     auto& r = registry();
     r.playing.clear();
     r.queuedEvents.clear();
+    r.starting.clear();
+    shutdownScriptProcessors();
     if (auto* e = existingAudioEngine()) {
         for (const MicFeed& m : r.mics) e->removeMicTap(m.tap);
         for (const auto& w : r.contexts)

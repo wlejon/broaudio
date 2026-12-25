@@ -39,9 +39,9 @@ struct HostAudioParam {
     bool alwaysKRate = false;
     std::vector<ParamTimelineEvent> timeline;
 
-    // Whose it is, and which of its params; -1: the listener's.
+    // Whose it is, and which of its params.
     std::weak_ptr<GraphNode> node;
-    int index = -1;
+    int index = 0;
     AudioGraph* graph = nullptr;  // null once the graph is gone
     std::shared_ptr<RenderParam> render = std::make_shared<RenderParam>();
     bool dirty = false;
@@ -121,6 +121,10 @@ public:
     // the engine's listener, which is everyone's.
     using ListenerParams = std::array<ParamRef, 9>;
     const ListenerParams& listener() const { return listener_; }
+    // They are on a timeline or audio is connected to them: the renderer
+    // follows them itself, frame by frame.
+    bool listenerDriven() const;
+    const std::vector<GraphNodeRef>& nodes() const { return nodes_; }
     ListenerState listenerAt(double t) const;
     // Its context was closed.
     bool closed = false;
@@ -153,7 +157,7 @@ public:
     // Once a frame: frees what the renderer is done with, publishes what had
     // to wait, lets go of nodes nobody can hear.
     void tick();
-    bool empty() const { return nodes_.size() <= 1; }
+    bool empty() const { return nodes_.size() <= 2; }
 
 private:
     void touch();
@@ -163,11 +167,12 @@ private:
 
     std::shared_ptr<Renderer> renderer_;
     std::shared_ptr<const double> clock_;
-    std::vector<GraphNodeRef> nodes_;  // the destination first, then as made
+    std::vector<GraphNodeRef> nodes_;  // the destination and the listener first, then as made
     std::vector<ParamRef> dirtyParams_;
     ListenerParams listener_;
     ListenerState heardFrom_;  // as last given to the engine
     bool listenerChanged_ = false;
+    bool listenerDrives_ = false;  // in the last plan
     bool reshaped_ = false;
     bool asked_ = false;   // for a flush at the checkpoint
     int cuts_ = 0;         // edges fading out in the last plan

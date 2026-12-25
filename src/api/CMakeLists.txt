@@ -5,6 +5,8 @@ set(BROAUDIO_API_SOURCES
     host_audio_context.cpp
     host_audio_nodes.cpp
     host_audio_sources.cpp
+    host_audio_script.cpp
+    host_audio_kernels_pan.cpp
     host_audio_filters.cpp
     host_audio_effects.cpp
     host_audio_graph.cpp

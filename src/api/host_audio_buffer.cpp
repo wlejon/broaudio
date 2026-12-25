@@ -48,6 +48,15 @@ std::shared_ptr<const PcmData> bufferPcm(Value v) {
         size_t count = 0;
     };
     std::vector<Channel> channels(static_cast<size_t>(std::max(buf->numberOfChannels, 0)));
+    // One transferred away takes the contents of all of them with it.
+    for (size_t c = 0; c < channels.size(); ++c) {
+        if (!isDetachedBuffer(audioBufferChannelView(v, static_cast<int>(c)))) continue;
+        auto silence = std::make_shared<PcmData>();
+        silence->rate = buf->sampleRate;
+        silence->frames = frames;
+        silence->channels.assign(channels.size(), std::vector<float>(frames, 0.0f));
+        return silence;
+    }
     for (size_t c = 0; c < channels.size(); ++c) {
         const Value view = audioBufferChannelView(v, static_cast<int>(c));
         const ev::TypedArrayInfo info = isFloat32Array(view) ? ev::typedArrayInfo(view) : ev::TypedArrayInfo{};
@@ -136,6 +145,7 @@ void decorateAudioBufferProto(ObjectBuilder& b) {
             throwArrayTypeError(a[0], "AudioBuffer.copyFromChannel: destination", "a Float32Array");
             return ev::undefined();
         }
+        refuseShared(a[0], "AudioBuffer.copyFromChannel: destination");
         const int ch = i32At(a, 1);
         if (ch < 0 || ch >= buf->numberOfChannels) {
             return throwDomException("IndexSizeError", "AudioBuffer: channel index out of range");
@@ -179,6 +189,7 @@ void decorateAudioBufferProto(ObjectBuilder& b) {
             throwArrayTypeError(a[0], "AudioBuffer.copyToChannel: source", "a Float32Array");
             return ev::undefined();
         }
+        refuseShared(a[0], "AudioBuffer.copyToChannel: source");
         const int ch = i32At(a, 1);
         if (ch < 0 || ch >= buf->numberOfChannels) {
             return throwDomException("IndexSizeError", "AudioBuffer: channel index out of range");
@@ -273,16 +284,13 @@ void installAudioBufferClass() {
     g_audioBufferClass.install(
         "AudioBuffer", 1,
         [](Value, std::span<const Value> a) -> Value {
-            // The rate defaults to a running engine's, but a buffer never
-            // starts one: the engine is process-global and this constructor
-            // also runs in worker realms.
-            auto* eng = existingAudioEngine();
             if (a.empty() || !ev::isObject(a[0])) return ev::throwTypeError("AudioBuffer: options are required");
-            if (ev::isUndefined(ev::getProperty(a[0], "length"))) {
-                return ev::throwTypeError("AudioBuffer: options.length is required");
-            }
-            const double length = numberOption(a[0], "length", 0.0), channels = numberOption(a[0], "numberOfChannels", 1.0),
-                         sampleRate = numberOption(a[0], "sampleRate", eng ? eng->sampleRate() : 48000);
+            for (const char* needed : {"length", "sampleRate"})
+                if (ev::isUndefined(ev::getProperty(a[0], needed))) {
+                    return ev::throwTypeError(std::string("AudioBuffer: options.") + needed + " is required");
+                }
+            const double length = integerOption(a[0], "length", 0.0), channels = integerOption(a[0], "numberOfChannels", 1.0),
+                         sampleRate = numberOption(a[0], "sampleRate", 0.0);
             requireBufferShape(channels, length, sampleRate);
             return makeAudioBufferValue(static_cast<int>(channels), static_cast<int>(length), static_cast<int>(sampleRate));
         },

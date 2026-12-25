@@ -296,7 +296,10 @@ static void test_graph_script() {
             if (typeof panner.pan.value !== "number") throw new Error("panner.pan.value missing");
 
             // Test 6: AudioContext lifecycle & state tracking
-            if (ctx.state !== "running") throw new Error("AudioContext initial state should be running, got: " + ctx.state);
+            // Turns to "running" on the next tick, so that a listener can be there for it.
+            if (ctx.state !== "suspended") throw new Error("AudioContext initial state should be suspended, got: " + ctx.state);
+            ctx.resume();
+            if (ctx.state !== "running") throw new Error("AudioContext state after the first resume should be running, got: " + ctx.state);
             ctx.suspend();
             if (ctx.state !== "suspended") throw new Error("AudioContext state after suspend should be suspended, got: " + ctx.state);
             ctx.resume();
@@ -309,7 +312,7 @@ static void test_graph_script() {
             try { osc.connect(); } catch (e) { threw = e instanceof TypeError; }
             if (!threw) throw new Error("connect() with no destination should throw TypeError");
             threw = false;
-            try { new AudioBuffer({ length: 0 }); } catch (e) { threw = e.name === "NotSupportedError"; }
+            try { new AudioBuffer({ length: 0, sampleRate: 48000 }); } catch (e) { threw = e.name === "NotSupportedError"; }
             if (!threw) throw new Error("AudioBuffer with length 0 should throw NotSupportedError");
 
             return "SUCCESS";

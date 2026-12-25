@@ -103,15 +103,18 @@ ParamSegment paramSegmentAt(float value, const std::vector<ParamTimelineEvent>& 
         case ParamEventType::SetValueCurve: {
             if (e.curve.empty()) break;
             s = ParamSegment{};
-            if (e.duration > 0.0 && t < e.time + e.duration) {
-                s.kind = ParamSegment::Kind::Curve;
-                s.t0 = e.time;
-                s.t1 = s.until = e.time + e.duration;
-                s.curve = &e.curve;
-                return s;
-            }
-            s.t0 = e.time + std::max(e.duration, 0.0);
+            s.t0 = e.time;
             s.v0 = e.curve.back();
+            if (e.duration <= 0.0) break;
+            s.kind = ParamSegment::Kind::Curve;
+            s.t1 = e.time + e.duration;
+            s.until = e.end();
+            s.curve = &e.curve;
+            if (t < s.until) return s;
+            const float held = e.cut < s.t1 ? s.at(e.cut) : e.curve.back();
+            s = ParamSegment{};
+            s.t0 = e.end();
+            s.v0 = held;
             break;
         }
         }
@@ -151,13 +154,13 @@ bool Renderer::paramValues(const PlanNode& n, size_t i, bool smooth, float* out)
             std::fill(out, out + kRenderQuantum, v);
         }
     } else if (p.kRate) {
-        std::fill(out, out + kRenderQuantum, clamped(paramSegmentAt(p.value, *p.events, k_.time0).at(k_.time0)));
+        std::fill(out, out + kRenderQuantum, clamped(paramSegmentAt(p.value, *p.events, sameTime(k_.time0)).at(k_.time0)));
     } else {
         double t = k_.time0;
-        ParamSegment s = paramSegmentAt(p.value, *p.events, t);
+        ParamSegment s = paramSegmentAt(p.value, *p.events, sameTime(t));
         for (int f = 0; f < kRenderQuantum; ++f) {
             t = k_.time0 + f / k_.sampleRate;
-            if (t >= s.until) s = paramSegmentAt(p.value, *p.events, t);
+            if (sameTime(t) >= s.until) s = paramSegmentAt(p.value, *p.events, sameTime(t));
             constant = constant && s.kind == ParamSegment::Kind::Constant;
             out[f] = clamped(s.at(t));
         }
@@ -226,25 +229,16 @@ void Renderer::apply(Transaction& t) {
     for (Transaction::SettingsChange& c : t.settings) std::swap(c.node->settings, c.settings);
     if (!t.plan) return;
 
-    const uint64_t before = plan_ ? plan_->serial : 0;
     std::swap(plan_, t.plan);
-    for (size_t i = 0; i < plan_->nodes.size(); ++i) {
-        PlanNode& n = plan_->nodes[i];
+    for (PlanNode& n : plan_->nodes) {
         RenderNode& r = *n.node;
         if (n.storage) {
             // The larger one, with what the node remembers.
             std::copy(r.storage.mem.begin(), r.storage.mem.end(), n.storage->mem.begin());
             for (size_t c = 0; c < r.storage.line.size(); ++c) std::swap(r.storage.line[c], n.storage->line[c]);
+            std::copy(r.storage.widths.begin(), r.storage.widths.end(), n.storage->widths.begin());
             std::swap(r.storage, *n.storage);
         }
-        // What a cycle reads before it is made again.
-        if (n.inCycle && t.plan && before != 0 && r.planSerial == before) {
-            const std::vector<AudioBus>& had = t.plan->nodes[static_cast<size_t>(r.planIndex)].outputs;
-            for (size_t o = 0; o < n.outputs.size() && o < had.size(); ++o)
-                if (had[o].data.size() <= n.outputs[o].data.capacity()) n.outputs[o].copy(had[o]);
-        }
-        r.planSerial = plan_->serial;
-        r.planIndex = static_cast<int>(i);
     }
 }
 
@@ -302,13 +296,49 @@ void Renderer::mixInput(const PlanNode& n, int input, AudioBus& bus) {
 
 // ---- A quantum --------------------------------------------------------------------
 
+bool Renderer::hearsActive(const std::vector<PlanEdge>& edges) const {
+    return std::any_of(edges.begin(), edges.end(), [&](const PlanEdge& e) {
+        return plan_->nodes[static_cast<size_t>(e.src)].node->active && !(e.cut && e.fade->gain == 0.0f);
+    });
+}
+
+void Renderer::processListener(PlanNode& n) {
+    n.outputs[0].setSilent(1);
+    bool constant = true;
+    for (size_t i = 0; i < listener_.size(); ++i) constant = paramValues(n, i, false, listener_[i].data()) && constant;
+    double* fields[3] = {k_.listener.pos, k_.listener.forward, k_.listener.up};
+    for (size_t i = 0; i < listener_.size(); ++i) fields[i / 3][i % 3] = listener_[i][0];
+    k_.listenerPath = constant ? nullptr : listener_.data();
+}
+
+// A delay in a cycle hears this quantum only once the quantum is over.
+void Renderer::writeSplitDelay(PlanNode& n) {
+    RenderNode& r = *n.node;
+    mixInput(n, 0, in_);
+    if (in_.silent && r.asleep) return;
+    r.asleep = false;
+    writeDelay(r, in_);
+    settle(r, n.outputs[0], in_.silent, tailFrames(r.kind, *r.settings, k_.sampleRate));
+}
+
+// Puts a node with a memory to sleep once all it remembers is silence.
+void Renderer::settle(RenderNode& r, AudioBus& out, bool heardSilence, int64_t tail) {
+    bool quiet = heardSilence;
+    for (int c = 0; quiet && c < out.channels; ++c)
+        for (int i = 0; quiet && i < kRenderQuantum; ++i) quiet = std::abs(out.channel(c)[i]) < 1e-10f;
+    r.quietFrames = quiet ? r.quietFrames + kRenderQuantum : 0;
+    if (r.quietFrames <= tail) return;
+    r.asleep = true;
+    r.panned = false;
+}
+
 void Renderer::processWorklet(PlanNode& n, WorkletRealm* realm) {
     RenderNode& r = *n.node;
     WorkletIo& io = r.io;
     io.inputs.resize(n.inputs.size());
     bool connected = false;
     for (size_t i = 0; i < n.inputs.size(); ++i) {
-        if (n.inputs[i].empty()) {
+        if (!hearsActive(n.inputs[i])) {
             io.inputs[i].setSilent(0);
             continue;
         }
@@ -316,7 +346,8 @@ void Renderer::processWorklet(PlanNode& n, WorkletRealm* realm) {
         mixInput(n, static_cast<int>(i), io.inputs[i]);
     }
     // process() said it has nothing more to say without input.
-    if (!connected && !r.worklet->active.load(std::memory_order_relaxed)) {
+    r.active = connected || r.worklet->active.load(std::memory_order_relaxed);
+    if (!r.active) {
         for (AudioBus& o : n.outputs) o.setSilent(1);
         return;
     }
@@ -333,19 +364,34 @@ void Renderer::processWorklet(PlanNode& n, WorkletRealm* realm) {
 
 void Renderer::process(PlanNode& n, WorkletRealm* realm) {
     RenderNode& r = *n.node;
+    const bool heard = std::any_of(n.inputs.begin(), n.inputs.end(), [&](const auto& edges) { return hearsActive(edges); });
     if (n.muted || (r.kind == AudioNodeType::AudioWorklet && !realm)) {
         for (AudioBus& o : n.outputs) o.setSilent(1);
+        r.active = false;
         return;
     }
     if (r.kind == AudioNodeType::AudioWorklet) return processWorklet(n, realm);
+    if (r.kind == AudioNodeType::Listener) return processListener(n);
 
     AudioBus& out = n.outputs[0];
     const bool merger = r.kind == AudioNodeType::ChannelMerger;
-    if (!n.inputs.empty() && !merger) mixInput(n, 0, in_);
+    if (!n.inputs.empty() && !merger && !n.split) mixInput(n, 0, in_);
     const int64_t tail = tailFrames(r.kind, *r.settings, k_.sampleRate);
     if (tail > 0) {
-        if (in_.silent && r.asleep) return out.setSilent(1);
+        r.active = n.split ? !r.asleep : heard || !r.asleep;
+        if (n.split ? r.asleep : in_.silent && r.asleep) return out.setSilent(1);
         r.asleep = false;
+    } else if (!n.inputs.empty()) {
+        // A kernel is of the time as well.
+        r.active = heard || r.kind == AudioNodeType::VerifiedDsp || r.kind == AudioNodeType::ScriptProcessor;
+        const bool passes = r.kind == AudioNodeType::Gain || r.kind == AudioNodeType::StereoPanner ||
+                            r.kind == AudioNodeType::Panner ||
+                            (r.kind == AudioNodeType::WaveShaper && !shapesSilence(*r.settings)) ||
+                            r.kind == AudioNodeType::ChannelSplitter || merger;
+        if (!r.active && passes) {
+            for (AudioBus& o : n.outputs) o.setSilent(1);
+            return;
+        }
     }
 
     // Only a gain and a stereo pan jump audibly when a script sets them.
@@ -379,16 +425,22 @@ void Renderer::process(PlanNode& n, WorkletRealm* realm) {
         processIIR(r, in_, out);
         break;
     case AudioNodeType::Delay:
-        processDelay(r, in_, p[0], n.inCycle, k_, out);
+        if (n.split) {
+            readDelay(r, p[0], r.written, kRenderQuantum, k_, out);
+            return;
+        }
+        writeDelay(r, in_);
+        readDelay(r, p[0], r.written - kRenderQuantum, 0, k_, out);
         break;
     case AudioNodeType::StereoPanner:
         processStereoPanner(in_, p[0], out);
         break;
-    case AudioNodeType::Panner: {
-        const double at[3] = {p[0][0], p[1][0], p[2][0]}, towards[3] = {p[3][0], p[4][0], p[5][0]};
-        processPanner(r, in_, at, towards, k_, out);
+    case AudioNodeType::Panner:
+        processPanner(r, in_, p, constant, k_, out);
         break;
-    }
+    case AudioNodeType::ScriptProcessor:
+        processScript(r, in_, out);
+        break;
     case AudioNodeType::VerifiedDsp:
         processVerifiedDsp(r, in_, k_, out);
         break;
@@ -445,27 +497,21 @@ void Renderer::process(PlanNode& n, WorkletRealm* realm) {
     }
     case AudioNodeType::Destination:
     case AudioNodeType::AudioWorklet:
+    case AudioNodeType::Listener:
         out.copy(in_);
         break;
     }
 
     if (tail <= 0) return;
-    // Asleep once all it remembers is silence.
-    bool quiet = in_.silent;
-    for (int c = 0; quiet && c < out.channels; ++c)
-        for (int i = 0; quiet && i < kRenderQuantum; ++i) quiet = std::abs(out.channel(c)[i]) < 1e-10f;
-    r.quietFrames = quiet ? r.quietFrames + kRenderQuantum : 0;
-    if (r.quietFrames > tail) {
-        r.asleep = true;
-        r.panned = false;
-        out.setSilent(1);
-    }
+    settle(r, out, in_.silent, tail);
+    if (r.asleep) out.setSilent(1);
 }
 
 const AudioBus* Renderer::renderQuantum(const ListenerState& listener, WorkletRealm* realm, int64_t inputWaiting) {
     k_.frame0 = frame;
     k_.time0 = static_cast<double>(frame) / k_.sampleRate;
     k_.listener = listener;
+    k_.listenerPath = nullptr;
     k_.inputWaiting = inputWaiting;
     frame += kRenderQuantum;
     if (!plan_) return nullptr;
@@ -477,6 +523,7 @@ const AudioBus* Renderer::renderQuantum(const ListenerState& listener, WorkletRe
         for (const AudioBus& o : n.outputs) r.soundsNow = r.soundsNow || !o.silent;
         r.sounding.store(r.soundsNow, std::memory_order_relaxed);
     }
+    for (const int i : plan_->split) writeSplitDelay(plan_->nodes[static_cast<size_t>(i)]);
     if (plan_->destination < 0) return nullptr;
     const AudioBus& heard = plan_->nodes[static_cast<size_t>(plan_->destination)].outputs[0];
     return heard.silent ? nullptr : &heard;

@@ -134,7 +134,9 @@ static void test_decode() {
         expect(bad.name === "EncodingError", "error name " + bad.name);
         expect(p2 instanceof Promise, "failed decode still returns the Promise");
         p2.catch(() => {});
-        expect(ctx.decodeAudioData(new Uint8Array([1, 2, 3]).buffer) === null, "no callbacks + garbage -> null");
+        const p3 = ctx.decodeAudioData(new Uint8Array([1, 2, 3]).buffer);
+        expect(p3 instanceof Promise, "no callbacks + garbage: a Promise, rejected");
+        p3.catch(() => {});
         return "SUCCESS";
     )JS"));
 }
@@ -180,8 +182,8 @@ static void test_nodes() {
         const opts = { get disableNormalization() { churn(); return true; } };
         const w1 = ctx.createPeriodicWave(new Float32Array([0, 1, 0.5]), new Float32Array([0, 0, 0]), opts);
         expect(w1 instanceof PeriodicWave, "createPeriodicWave");
-        const w2 = new PeriodicWave(ctx, { real: new Float32Array([0, 1, 0.5, 0.25]), imag: new Float32Array([0, 0]), ...opts });
-        expect(w2 instanceof PeriodicWave, "PeriodicWave with unequal halves");
+        const w2 = new PeriodicWave(ctx, { real: new Float32Array([0, 1, 0.5, 0.25]), imag: new Float32Array(4), ...opts });
+        expect(w2 instanceof PeriodicWave, "PeriodicWave of two halves");
         const osc = ctx.createOscillator();
         osc.setPeriodicWave(w2);
         expect(osc.type === "custom", "setPeriodicWave -> custom");

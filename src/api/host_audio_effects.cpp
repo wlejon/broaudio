@@ -152,25 +152,26 @@ void installAudioEffectGlobals() {
         ev::Persistent ctx(context);
         const double longest = numberOption(options, "maxDelayTime", 1.0);
         return makeDelayNodeValue(ctx.get(), longest);
-    }, nullptr, {"delayTime"});
+    }, nullptr, {"delayTime"}, {"delayTime"});
     installNodeClass(g_dynamicsCompressorNodeClass, "DynamicsCompressorNode", makeDynamicsCompressorNodeValue,
                      [](ObjectBuilder& b) {
         b.accessor("reduction", [](Value self, std::span<const Value>) {
             const HostAudioNode* n = nodeOfKind(self, AudioNodeType::DynamicsCompressor);
             return n ? ev::fromDouble(n->node->render->reduction.load(std::memory_order_relaxed)) : ev::undefined();
         }, nullptr);
-    }, {"attack", "knee", "ratio", "release", "threshold"});
+    }, {"attack", "knee", "ratio", "release", "threshold"},
+                     {"threshold", "knee", "ratio", "attack", "release"});
     installNodeClass(g_waveShaperNodeClass, "WaveShaperNode", makeWaveShaperNodeValue, decorateWaveShaper,
                      {"curve", "oversample"});
     installNodeClass(g_convolverNodeClass, "ConvolverNode", makeConvolverNodeValue, decorateConvolver, {"buffer"});
     installNodeClass(g_channelSplitterNodeClass, "ChannelSplitterNode", [](Value context, Value options) {
         ev::Persistent ctx(context);
-        const double n = numberOption(options, "numberOfOutputs", 6.0);
+        const double n = integerOption(options, "numberOfOutputs", 6.0);
         return makeChannelSplitterNodeValue(ctx.get(), n);
     }, nullptr, {});
     installNodeClass(g_channelMergerNodeClass, "ChannelMergerNode", [](Value context, Value options) {
         ev::Persistent ctx(context);
-        const double n = numberOption(options, "numberOfInputs", 6.0);
+        const double n = integerOption(options, "numberOfInputs", 6.0);
         return makeChannelMergerNodeValue(ctx.get(), n);
     }, nullptr, {});
 }

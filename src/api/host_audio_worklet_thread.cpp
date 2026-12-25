@@ -174,6 +174,7 @@ void WorkletScope::threadMain() {
                     guarded([&] {
                         const ev::CallResult r = ev::catchThrow([&]() -> Value {
                             task->job(*realm);
+                            realm->flushPorts();
                             return ev::undefined();
                         });
                         if (r.thrown) host_->report(r.value, "AudioWorklet");

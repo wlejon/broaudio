@@ -63,7 +63,7 @@ void HostAudioParam::anchor() {
 void HostAudioParam::requireOutsideCurves(double time) const {
     const double at = std::max(time, now());
     for (const ParamTimelineEvent& e : timeline)
-        if (e.type == ParamEventType::SetValueCurve && at >= e.time && at < e.time + e.duration)
+        if (e.type == ParamEventType::SetValueCurve && at >= e.time && at < e.end())
             throwNotSupportedError("AudioParam: a setValueCurveAtTime() is under way at that time");
 }
 
@@ -115,13 +115,21 @@ void HostAudioParam::addSetValueCurve(const float* data, size_t count, double st
 void HostAudioParam::cancelScheduledValues(double cancelTime) {
     const double at = std::max(cancelTime, now());
     std::erase_if(timeline, [&](const ParamTimelineEvent& e) {
-        return e.time >= at || (e.type == ParamEventType::SetValueCurve && at < e.time + e.duration);
+        return e.time >= at || (e.type == ParamEventType::SetValueCurve && at < e.end());
     });
 }
 
-// What was under way goes on up to that time, a ramp along the line it was on.
+// What was under way goes on up to that time, a ramp along the line it was on, a
+// curve along its own.
 void HostAudioParam::cancelAndHoldAtTime(double cancelTime) {
     const double at = std::max(cancelTime, now());
+    std::erase_if(timeline, [&](const ParamTimelineEvent& e) { return e.type == ParamEventType::SetValueCurve && e.time >= at; });
+    for (ParamTimelineEvent& e : timeline) {
+        if (e.type != ParamEventType::SetValueCurve || at >= e.end()) continue;
+        e.cut = at;
+        std::erase_if(timeline, [&](const ParamTimelineEvent& later) { return later.time > at; });
+        return;
+    }
     ParamTimelineEvent hold;
     hold.time = at;
     hold.value = paramSegmentAt(value, timeline, at).at(at);
@@ -135,6 +143,7 @@ void HostAudioParam::cancelAndHoldAtTime(double cancelTime) {
 
 // `value = val`: with a timeline, a point of it now.
 void setAudioParamValue(const ParamRef& p, float val) {
+    val = std::clamp(val, p->minValue, p->maxValue);
     if (p->timeline.empty()) {
         p->value = val;
     } else {
@@ -166,13 +175,6 @@ static ParamRef paramArg(Value self, std::span<const Value> a, size_t needed) {
     return p;
 }
 
-// WebIDL's `float`: what a float cannot hold is no number either.
-static float valueAt(std::span<const Value> a, size_t i, const char* what) {
-    const double v = finiteAt(a, i, what);
-    if (std::abs(v) > kMostFloat) ev::throwTypeError(std::string(what) + " is too large");
-    return static_cast<float>(v);
-}
-
 static void decorateAudioParamProto(ObjectBuilder& b) {
     b.accessor("automationRate", [](Value self_, std::span<const Value>) -> Value {
         const ParamRef p = hostAudioParamRef(self_);
@@ -191,7 +193,7 @@ static void decorateAudioParamProto(ObjectBuilder& b) {
 
     b.def("setValueAtTime", 2, [](Value self, std::span<const Value> a) -> Value {
         const ParamRef p = paramArg(self, a, 2);
-        const float v = valueAt(a, 0, "setValueAtTime: value");
+        const float v = floatAt(a, 0, "setValueAtTime: value");
         const double t = timeAt(a, 1, "setValueAtTime: startTime");
         p->requireOutsideCurves(t);
         p->addSetValue(v, t);
@@ -201,7 +203,7 @@ static void decorateAudioParamProto(ObjectBuilder& b) {
 
     b.def("linearRampToValueAtTime", 2, [](Value self, std::span<const Value> a) -> Value {
         const ParamRef p = paramArg(self, a, 2);
-        const float v = valueAt(a, 0, "linearRampToValueAtTime: value");
+        const float v = floatAt(a, 0, "linearRampToValueAtTime: value");
         const double t = timeAt(a, 1, "linearRampToValueAtTime: endTime");
         p->requireOutsideCurves(t);
         p->addLinearRamp(v, t);
@@ -211,7 +213,7 @@ static void decorateAudioParamProto(ObjectBuilder& b) {
 
     b.def("exponentialRampToValueAtTime", 2, [](Value self, std::span<const Value> a) -> Value {
         const ParamRef p = paramArg(self, a, 2);
-        const float v = valueAt(a, 0, "exponentialRampToValueAtTime: value");
+        const float v = floatAt(a, 0, "exponentialRampToValueAtTime: value");
         if (v == 0.0f) return ev::throwRangeError("exponentialRampToValueAtTime: value must not be 0");
         const double t = timeAt(a, 1, "exponentialRampToValueAtTime: endTime");
         p->requireOutsideCurves(t);
@@ -222,7 +224,7 @@ static void decorateAudioParamProto(ObjectBuilder& b) {
 
     b.def("setTargetAtTime", 3, [](Value self, std::span<const Value> a) -> Value {
         const ParamRef p = paramArg(self, a, 3);
-        const float target = valueAt(a, 0, "setTargetAtTime: target");
+        const float target = floatAt(a, 0, "setTargetAtTime: target");
         const double t = timeAt(a, 1, "setTargetAtTime: startTime");
         const double timeConstant = timeAt(a, 2, "setTargetAtTime: timeConstant");
         p->requireOutsideCurves(t);
@@ -236,10 +238,8 @@ static void decorateAudioParamProto(ObjectBuilder& b) {
         // Reading a plain-array curve allocates; the receiver is returned
         // afterwards, so it is rooted first.
         ev::Persistent self(self_);
-        std::vector<float> curve;
-        if (!readFloatArrayArg(a[0], FloatArrayArg::Float32OrPlain, "AudioParam.setValueCurveAtTime: values", curve)) {
-            return ev::undefined();
-        }
+        const std::vector<double> values = finiteNumbers(a[0], "setValueCurveAtTime: values");
+        const std::vector<float> curve(values.begin(), values.end());
         const double t = std::max(timeAt(a, 1, "setValueCurveAtTime: startTime"), p->now());
         const double duration = finiteAt(a, 2, "setValueCurveAtTime: duration");
         if (duration <= 0.0) return ev::throwRangeError("setValueCurveAtTime: duration must be over 0");

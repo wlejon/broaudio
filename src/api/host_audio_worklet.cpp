@@ -5,6 +5,9 @@
 #include "host_audio_worklet.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <regex>
 #include <string_view>
 #include <utility>
 
@@ -43,6 +46,21 @@ void rejectWith(const ev::Persistent& promise, const std::string& name, const st
 
 // ---- AudioWorklet -----------------------------------------------------------
 
+// Runs `job` on the worklet's thread, where currentFrame is the context's next
+// one by then.
+void postAtFrame(WorkletScope& scope, WorkletScope::Job job) {
+    int64_t frame = 0;
+    if (const WorkletContextRef c = workletContextFor(&scope)) {
+        const Value worklet = c->worklet.get();
+        const AudioGraph* g = ev::isObject(worklet) ? contextGraph(ev::getProperty(worklet, "_context")) : nullptr;
+        if (g) frame = std::llround(g->now() * g->sampleRate());
+    }
+    scope.post([frame, job = std::move(job)](WorkletRealm& realm) {
+        realm.reach(frame);
+        job(realm);
+    });
+}
+
 WorkletContextRef openScope(HostAudioWorklet& w, Value self, Value context) {
     auto host = audioWorkletHost();
     auto ctx = std::make_shared<WorkletContext>();
@@ -52,11 +70,12 @@ WorkletContextRef openScope(HostAudioWorklet& w, Value self, Value context) {
     ctx->realm = ev::currentRealm();
     ctx->live = liveContextOf(context);
     w.scope = ctx->scope;
-    ev::Persistent port(makeWorkletPort(host, [scope = ctx->scope](std::shared_ptr<WorkletMessage> m) {
-        scope->post([m](WorkletRealm& realm) { realm.postMessage(0, *m); });
-    }, ctx->portClosed));
-    ev::setProperty(self, "port", port.get());
+    ev::Persistent worklet(self);
     workletContexts().push_back(ctx);
+    ev::Persistent port(makeWorkletPort(host, [scope = ctx->scope](std::shared_ptr<WorkletMessage> m) {
+        postAtFrame(*scope, [m](WorkletRealm& realm) { realm.postMessage(0, m); });
+    }, ctx->port));
+    ev::setProperty(worklet.get(), "_port", port.get());
     return ctx;
 }
 
@@ -111,7 +130,7 @@ Value addModule(Value self_, std::span<const Value> a) {
     entry.waiting.push_back(promise);
     if (entry.id == 0) {
         entry.id = ctx->nextId++;
-        ctx->scope->post([id = entry.id, module = std::move(module)](WorkletRealm& realm) {
+        postAtFrame(*ctx->scope, [id = entry.id, module = std::move(module)](WorkletRealm& realm) {
             realm.addModule(id, module);
         });
     }
@@ -262,11 +281,11 @@ Value constructNode(Value self_, std::span<const Value> a) {
     entry.shared = ref;
     b.set("port", makeWorkletPort(audioWorkletHost(),
         [scope = ctx->scope, id = ref->id](std::shared_ptr<WorkletMessage> m) {
-            scope->post([m, id](WorkletRealm& realm) { realm.postMessage(id, *m); });
-        }, entry.portClosed));
+            postAtFrame(*scope, [m, id](WorkletRealm& realm) { realm.postMessage(id, m); });
+        }, entry.port));
     applyNodeOptions(b.get(), options.get(), {});
 
-    ctx->scope->post([ref, cloned](WorkletRealm& realm) { realm.createProcessor(ref, *cloned); });
+    postAtFrame(*ctx->scope, [ref, cloned](WorkletRealm& realm) { realm.createProcessor(ref, *cloned); });
     entry.node.set(b.get());
     if (const LiveContextRef live = ctx->live.lock()) {
         entry.pin.set(b.get());
@@ -285,17 +304,34 @@ Value constructNode(Value self_, std::span<const Value> a) {
 
 // ---- events -----------------------------------------------------------------
 
-void dispatchProcessorError(Value node, const std::string& name, const std::string& text) {
+// The innermost place in a stack: the first "path:line:column" of its lines.
+void firstPlace(const std::string& stack, std::string& file, int& line, int& column) {
+    static const std::regex place(R"((?:at |\()([^()\n]+?):(\d+):(\d+)\)?(?:\n|$))");
+    std::smatch m;
+    if (!std::regex_search(stack, m, place)) return;
+    file = m[1];
+    line = std::atoi(m[2].str().c_str());
+    column = std::atoi(m[3].str().c_str());
+    if (const size_t open = file.rfind(" ("); open != std::string::npos) file.erase(0, open + 2);
+}
+
+void dispatchProcessorError(Value node, const WorkletEvent& e) {
     if (!ev::isObject(node)) return;
     ev::Persistent target(node);
-    ObjectBuilder e;
-    e.set("type", "processorerror");
-    e.set("message", name + ": " + text);
-    ev::Persistent error(hostMakeDomError(name.c_str(), text));
-    e.set("error", error.get());
-    e.set("target", target.get());
-    e.set("currentTarget", target.get());
-    dispatchTargetEvent(target.get(), "processorerror", e.get());
+    std::string file;
+    int line = 0, column = 0;
+    firstPlace(e.stack, file, line, column);
+    ObjectBuilder init;
+    init.set("message", e.name + ": " + e.text);
+    init.set("filename", file);
+    init.set("lineno", ev::fromDouble(line));
+    init.set("colno", ev::fromDouble(column));
+    init.set("error", hostMakeDomError(e.name.c_str(), e.text));
+    ev::Persistent type(ev::fromUtf8("processorerror"));
+    const Value args[2] = {type.get(), init.get()};
+    const ev::GlobalValue cls = ev::globalValue("ErrorEvent");
+    const ev::CallResult made = cls.found ? ev::construct(cls.value, std::span<const Value>(args, 2)) : ev::CallResult{};
+    dispatchTargetEvent(target.get(), "processorerror", ev::isObject(made.value) && !made.thrown ? made.value : init.get());
 }
 
 void settleModule(WorkletContext& ctx, const WorkletEvent& e) {
@@ -332,7 +368,20 @@ void endContext(WorkletContext& ctx, const std::string& reason) {
         n.pin.set(ev::undefined());
     }
     takeBack(ctx);
-    for (const ev::Persistent& n : nodes) dispatchProcessorError(n.get(), "Error", "the AudioWorklet ended: " + reason);
+    WorkletEvent e;
+    e.name = "Error";
+    e.text = "the AudioWorklet ended: " + reason;
+    for (const ev::Persistent& n : nodes) dispatchProcessorError(n.get(), e);
+}
+
+// The messages of a node's port, or of the AudioWorklet's own.
+void flushPort(WorkletContext& ctx, const WorkletNodeEntry* n) {
+    const WorkletPortRef state = n ? n->port : ctx.port;
+    if (!state || state->waiting.empty()) return;
+    const Value owner = n ? n->node.get() : ctx.worklet.get();
+    if (!ev::isObject(owner)) return;
+    const std::shared_ptr<WorkletScope> scope = ctx.scope;
+    flushWorkletPort(scope->host(), ev::getProperty(owner, n ? "port" : "_port"), state);
 }
 
 void handleEvent(WorkletContext& ctx, const WorkletEvent& e) {
@@ -344,21 +393,15 @@ void handleEvent(WorkletContext& ctx, const WorkletEvent& e) {
         settleModule(ctx, e);
         break;
     case WorkletEvent::Kind::Message: {
-        std::shared_ptr<bool> closed = ctx.portClosed;
-        ev::Persistent owner(ctx.worklet.get());
-        if (e.id != 0) {
-            const WorkletNodeEntry* n = nodeEntry(ctx, e.id);
-            if (!n) break;
-            closed = n->portClosed;
-            owner.set(n->node.get());
-        }
-        if (!ev::isObject(owner.get())) break;
-        const std::shared_ptr<WorkletScope> scope = ctx.scope;
-        deliverToWorkletPort(scope->host(), ev::getProperty(owner.get(), "port"), closed, *e.message);
+        const WorkletNodeEntry* n = e.id != 0 ? nodeEntry(ctx, e.id) : nullptr;
+        if (e.id != 0 && !n) break;
+        const WorkletPortRef port = n ? n->port : ctx.port;
+        if (!port->closed) port->waiting.push_back(e.message);
+        flushPort(ctx, n);
         break;
     }
     case WorkletEvent::Kind::ProcessorError:
-        if (WorkletNodeEntry* n = nodeEntry(ctx, e.id)) dispatchProcessorError(n->node.get(), e.name, e.text);
+        if (WorkletNodeEntry* n = nodeEntry(ctx, e.id)) dispatchProcessorError(n->node.get(), e);
         break;
     case WorkletEvent::Kind::Dead:
         endContext(ctx, e.text);
@@ -450,6 +493,13 @@ void tickAudioWorklets() {
         const std::vector<WorkletEvent> events = c->scope->takeEvents();
         for (const WorkletEvent& e : events)
             if (!c->dead) handleEvent(*c, e);
+        // Ports started since their messages came.
+        std::vector<int> late;
+        for (const WorkletNodeEntry& n : c->nodes)
+            if (!n.port->waiting.empty()) late.push_back(n.shared->id);
+        for (const int id : late)
+            if (const WorkletNodeEntry* n = nodeEntry(*c, id)) flushPort(*c, n);
+        flushPort(*c, nullptr);
         c->hold.set(ev::undefined());
 
         std::erase_if(c->nodes, [&](const WorkletNodeEntry& n) {
@@ -484,7 +534,17 @@ void stopAudioWorklets() {
 
 void installAudioWorkletGlobals() {
     g_audioWorkletClass.install("AudioWorklet", 0, nullptr,
-                                [](ObjectBuilder& b) { b.def("addModule", 1, addModule); });
+                                [](ObjectBuilder& b) {
+        b.def("addModule", 1, addModule);
+        // The global scope's; there is a scope from the first use on.
+        b.accessor("port", [](Value self_, std::span<const Value>) -> Value {
+            ev::Persistent self(self_);
+            HostAudioWorklet* w = workletOf(self.get());
+            if (!w) return ev::undefined();
+            if (!w->scope && audioWorkletHost()) openScope(*w, self.get(), ev::getProperty(self.get(), "_context"));
+            return ev::getProperty(self.get(), "_port");
+        }, nullptr);
+    });
     g_audioWorkletNodeClass.install("AudioWorkletNode", 2, constructNode, nullptr);
     g_audioWorkletNodeClass.inherit(g_audioNodeClass);
     ev::addRealmDestroyHook([](ev::Realm* realm) {

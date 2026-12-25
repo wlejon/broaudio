@@ -12,6 +12,25 @@ namespace {
 
 HostClass g_pannerNodeClass;
 HostClass g_stereoPannerNodeClass;
+HostClass g_audioListenerClass;
+
+constexpr const char* kListenerParams[9] = {"positionX", "positionY", "positionZ", "forwardX", "forwardY",
+                                            "forwardZ",  "upX",       "upY",       "upZ"};
+
+struct HostAudioListener {
+    AudioGraph::ListenerParams params;
+};
+
+// setPosition / setOrientation: `count` numbers into the params from `first` on.
+Value setListener(Value self, std::span<const Value> a, size_t first, size_t count) {
+    const auto* l = ev::isObject(self) ? static_cast<const HostAudioListener*>(g_audioListenerClass.unwrap(self)) : nullptr;
+    if (!l) return ev::throwTypeError("AudioListener: not an AudioListener");
+    if (a.size() < count) return ev::throwTypeError("AudioListener: " + std::to_string(count) + " arguments required");
+    float v[6];
+    for (size_t i = 0; i < count; ++i) v[i] = floatAt(a, i, "AudioListener: the value");
+    for (size_t i = 0; i < count; ++i) setAudioParamValue(l->params[first + i], v[i]);
+    return ev::undefined();
+}
 
 constexpr std::pair<const char*, PannerDistance> kDistanceModels[] = {
     {"linear", PannerDistance::Linear},
@@ -43,7 +62,9 @@ Value setPannerParams(Value self, std::span<const Value> a, size_t first) {
     const HostAudioNode* n = pannerOf(self);
     if (!n) return ev::undefined();
     if (a.size() < 3) return ev::throwTypeError("PannerNode: 3 arguments required");
-    for (size_t i = 0; i < 3; ++i) setAudioParamValue(n->param(first + i), static_cast<float>(numAt(a, i)));
+    float v[3];
+    for (size_t i = 0; i < 3; ++i) v[i] = floatAt(a, i, "PannerNode: the value");
+    for (size_t i = 0; i < 3; ++i) setAudioParamValue(n->param(first + i), v[i]);
     return ev::undefined();
 }
 
@@ -115,21 +136,10 @@ Value makeDestinationNodeValue(Value contextValue) {
 }
 
 Value makeListenerValue(AudioGraph& graph) {
-    static constexpr const char* kNames[9] = {"positionX", "positionY", "positionZ", "forwardX", "forwardY",
-                                              "forwardZ",  "upX",       "upY",       "upZ"};
-    const AudioGraph::ListenerParams params = graph.listener();
-    ObjectBuilder b;
-    for (size_t i = 0; i < params.size(); ++i) b.set(kNames[i], makeAudioParamValue(params[i]));
-    b.def("setPosition", 3, [params](Value, std::span<const Value> a) -> Value {
-        if (a.size() < 3) return ev::throwTypeError("AudioListener.setPosition: 3 arguments required");
-        for (size_t i = 0; i < 3; ++i) setAudioParamValue(params[i], static_cast<float>(numAt(a, i)));
-        return ev::undefined();
-    });
-    b.def("setOrientation", 6, [params](Value, std::span<const Value> a) -> Value {
-        if (a.size() < 6) return ev::throwTypeError("AudioListener.setOrientation: 6 arguments required");
-        for (size_t i = 0; i < 6; ++i) setAudioParamValue(params[3 + i], static_cast<float>(numAt(a, i)));
-        return ev::undefined();
-    });
+    auto* l = new HostAudioListener{graph.listener()};
+    const AudioGraph::ListenerParams params = l->params;
+    ObjectBuilder b(g_audioListenerClass.make(l, [](void* p) { delete static_cast<HostAudioListener*>(p); }));
+    for (size_t i = 0; i < params.size(); ++i) b.set("_" + std::string(kListenerParams[i]), makeAudioParamValue(params[i]));
     return b.get();
 }
 
@@ -137,9 +147,18 @@ void installAudioSpatialGlobals() {
     installNodeClass(g_pannerNodeClass, "PannerNode", makePannerNodeValue, decoratePanner,
                      {"panningModel", "distanceModel", "positionX", "positionY", "positionZ", "orientationX",
                       "orientationY", "orientationZ", "refDistance", "maxDistance", "rolloffFactor", "coneInnerAngle",
-                      "coneOuterAngle", "coneOuterGain"});
-    installNodeClass(g_stereoPannerNodeClass, "StereoPannerNode", makeStereoPannerNodeValue, nullptr, {"pan"});
-    // Not constructible: a context has the one.
+                      "coneOuterAngle", "coneOuterGain"},
+                     {"positionX", "positionY", "positionZ", "orientationX", "orientationY", "orientationZ"});
+    installNodeClass(g_stereoPannerNodeClass, "StereoPannerNode", makeStereoPannerNodeValue, nullptr, {"pan"}, {"pan"});
+    // Neither is constructible: a context has the one.
+    g_audioListenerClass.install("AudioListener", 0, nullptr, [](ObjectBuilder& b) {
+        for (const char* param : kListenerParams)
+            b.accessor(param, [key = "_" + std::string(param)](Value self, std::span<const Value>) {
+                return ev::isObject(self) ? ev::getProperty(self, key) : ev::undefined();
+            }, nullptr);
+        b.def("setPosition", 3, [](Value self, std::span<const Value> a) { return setListener(self, a, 0, 3); });
+        b.def("setOrientation", 6, [](Value self, std::span<const Value> a) { return setListener(self, a, 3, 6); });
+    });
     g_audioDestinationNodeClass.install("AudioDestinationNode", 0, nullptr, [](ObjectBuilder& b) {
         b.accessor("maxChannelCount", [](Value self, std::span<const Value>) {
             const HostAudioNode* n = nodeOfKind(self, AudioNodeType::Destination);

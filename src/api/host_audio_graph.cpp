@@ -29,6 +29,7 @@ bool isSource(AudioNodeType kind) {
 bool pulls(const GraphNode& n) {
     switch (n.render->kind) {
     case AudioNodeType::AudioWorklet:
+    case AudioNodeType::ScriptProcessor:
     case AudioNodeType::Analyser:
     case AudioNodeType::MediaStreamDestination:
     case AudioNodeType::MediaStreamSource:
@@ -55,10 +56,11 @@ AudioGraph::AudioGraph(double sampleRate, std::shared_ptr<const double> clock)
       self_(std::make_shared<AudioGraph*>(this)) {
     add(std::make_shared<RenderNode>(AudioNodeType::Destination, 1, 0));
     const float defaults[9] = {0, 0, 0, 0, 0, -1, 0, 1, 0};
-    for (size_t i = 0; i < listener_.size(); ++i) {
-        listener_[i] = makeAudioParam(defaults[i], -kMostFloat, kMostFloat);
-        listener_[i]->graph = this;
-    }
+    for (size_t i = 0; i < listener_.size(); ++i) listener_[i] = makeAudioParam(defaults[i], -kMostFloat, kMostFloat);
+    add(std::make_shared<RenderNode>(AudioNodeType::Listener, 0, 0), {listener_.begin(), listener_.end()});
+    // The engine's stays where it is until a script moves this one.
+    listenerChanged_ = false;
+    heardFrom_ = {};
 }
 
 AudioGraph::~AudioGraph() {
@@ -68,7 +70,6 @@ AudioGraph::~AudioGraph() {
         n->out.clear();
         for (const ParamRef& p : n->params) p->graph = nullptr;
     }
-    for (const ParamRef& p : listener_) p->graph = nullptr;
 }
 
 double AudioGraph::now() const {
@@ -117,6 +118,14 @@ void AudioGraph::connect(GraphNode& from, int output, GraphNode& to, int input, 
     reshaped();
 }
 
+bool AudioGraph::listenerDriven() const {
+    const GraphNode* listener = nodes_[1].get();
+    if (std::any_of(listener_.begin(), listener_.end(), [](const ParamRef& p) { return !p->timeline.empty(); })) return true;
+    return std::any_of(nodes_.begin(), nodes_.end(), [&](const GraphNodeRef& n) {
+        return std::any_of(n->out.begin(), n->out.end(), [&](const GraphEdge& e) { return e.to == listener; });
+    });
+}
+
 bool AudioGraph::hears(const GraphNode& node) const {
     for (const GraphNodeRef& n : nodes_)
         for (const GraphEdge& e : n->out)
@@ -125,13 +134,12 @@ bool AudioGraph::hears(const GraphNode& node) const {
 }
 
 void AudioGraph::paramChanged(const ParamRef& p) {
-    if (p->index < 0) {
+    if (const auto at = std::find(listener_.begin(), listener_.end(), p); at != listener_.end()) {
         // Written even where it says what it said before: something else may
         // have moved the engine's since.
-        const bool moved = std::find(listener_.begin(), listener_.begin() + 3, p) != listener_.begin() + 3;
-        (moved ? heardFrom_.pos : heardFrom_.forward)[0] = std::numeric_limits<double>::quiet_NaN();
+        (at < listener_.begin() + 3 ? heardFrom_.pos : heardFrom_.forward)[0] = std::numeric_limits<double>::quiet_NaN();
         listenerChanged_ = true;
-        return touch();
+        reshaped_ = reshaped_ || (!listenerDrives_ && !p->timeline.empty());
     }
     if (p->dirty) return;
     p->dirty = true;
@@ -251,7 +259,7 @@ void AudioGraph::sweep() {
     std::vector<GraphNode*> reached;
     for (const GraphNodeRef& n : nodes_) {
         const bool sounds = n->render->sounding.load(std::memory_order_relaxed) && !isSource(n->render->kind);
-        n->mark_ = !n->orphan || n->playing || sounds || n == nodes_.front() ? 1 : 0;
+        n->mark_ = !n->orphan || n->playing || sounds || n == nodes_[0] || n == nodes_[1] ? 1 : 0;
         if (n->mark_) reached.push_back(n.get());
     }
     while (!reached.empty()) {
@@ -308,14 +316,15 @@ std::unique_ptr<Plan> AudioGraph::makePlan() {
     }
 
     // Depth first over inputs and param inputs, so a node comes after what it
-    // hears. An edge back to a node on the stack closes a cycle: through a
-    // DelayNode it carries the quantum before; without one the cycle is
-    // silent, and the walk starts again without it.
+    // hears. An edge back to a node on the stack closes a cycle: a DelayNode in
+    // it is split, read without its input, which is written at the quantum's
+    // end; without one the cycle is silent. Either way the walk starts again.
     std::vector<int> order;
     std::vector<std::pair<int, size_t>> stack;
     auto edgeOf = [&](const PlanNode& n, size_t at) -> const PlanEdge* {
         if (n.muted) return nullptr;
         for (const auto& in : n.inputs) {
+            if (n.split) break;
             if (at < in.size()) return &in[at];
             at -= in.size();
         }
@@ -345,27 +354,36 @@ std::unique_ptr<Plan> AudioGraph::makePlan() {
                 continue;
             }
             auto from = std::find_if(stack.begin(), stack.end(), [&](const auto& s) { return s.first == e->src; });
-            const bool delay = std::any_of(from, stack.end(), [&](const auto& s) {
-                return drafts[static_cast<size_t>(s.first)].node.node->kind == AudioNodeType::Delay;
+            const auto delay = std::find_if(from, stack.end(), [&](const auto& s) {
+                const PlanNode& n = drafts[static_cast<size_t>(s.first)].node;
+                return n.node->kind == AudioNodeType::Delay && !n.split;
             });
-            for (auto it = from; it != stack.end(); ++it) {
-                PlanNode& n = drafts[static_cast<size_t>(it->first)].node;
-                (delay ? n.inCycle : n.muted) = true;
+            if (delay != stack.end()) {
+                drafts[static_cast<size_t>(delay->first)].node.split = true;
+                return false;
             }
-            if (!delay) return false;
+            for (auto it = from; it != stack.end(); ++it) drafts[static_cast<size_t>(it->first)].node.muted = true;
+            return false;
         }
         return true;
     };
     for (bool again = true; again;) {
         again = false;
         order.clear();
-        for (Draft& d : drafts) {
-            d.state = 0;
-            d.node.inCycle = false;
-        }
-        again = !visit(0);
-        for (size_t i = 0; !again && i < drafts.size(); ++i)
+        for (Draft& d : drafts) d.state = 0;
+        // The listener before the panners that hear by it.
+        listenerDrives_ = listenerDriven();
+        again = listenerDrives_ && !visit(1);
+        if (!again && drafts[0].state == 0) again = !visit(0);
+        for (size_t i = 2; !again && i < drafts.size(); ++i)
             if (drafts[i].state == 0 && pulls(*drafts[i].host)) again = !visit(static_cast<int>(i));
+        // What the split delays hear.
+        for (size_t at = 0; !again && at < order.size(); ++at) {
+            const PlanNode& n = drafts[static_cast<size_t>(order[at])].node;
+            if (!n.split) continue;
+            for (const PlanEdge& e : n.inputs[0])
+                if (!again && drafts[static_cast<size_t>(e.src)].state == 0) again = !visit(e.src);
+        }
     }
 
     // The most channels each may come to have, from its sources on: again
@@ -395,6 +413,8 @@ std::unique_ptr<Plan> AudioGraph::makePlan() {
             return std::max(in, 2);
         case AudioNodeType::ChannelSplitter:
             return 1;
+        case AudioNodeType::ScriptProcessor:
+            return std::max(d.node.node->script->outputs, 1);
         case AudioNodeType::ChannelMerger:
             return static_cast<int>(d.node.inputs.size());
         case AudioNodeType::AudioWorklet: {
@@ -407,13 +427,14 @@ std::unique_ptr<Plan> AudioGraph::makePlan() {
             return in;
         }
     };
+    const bool splits = std::any_of(drafts.begin(), drafts.end(), [](const Draft& d) { return d.node.split; });
     for (Draft& d : drafts) d.host->channels_ = 1;
     for (bool more = true; more;) {
         more = false;
         for (int i : order) {
             const Draft& d = drafts[static_cast<size_t>(i)];
             const int n = std::min(outputChannels(d), kMaxChannels);
-            more = more || (n > d.host->channels_ && d.node.inCycle);
+            more = more || (n > d.host->channels_ && splits);
             d.host->channels_ = std::max(n, d.host->channels_);
         }
     }
@@ -430,6 +451,7 @@ std::unique_ptr<Plan> AudioGraph::makePlan() {
             o.reserve(h.channels_);
             o.setSilent(1);
         }
+        if (n.split) plan->split.push_back(static_cast<int>(plan->nodes.size()));
         plan->nodes.push_back(std::move(n));
     }
     // (`inputs` is moved from the drafts by now.)

@@ -18,7 +18,7 @@ HostClass g_oscillatorNodeClass;
 HostClass g_audioBufferSourceNodeClass;
 HostClass g_constantSourceNodeClass;
 
-constexpr float kMostDetune = 153600.0f;  // where 2^(detune / 1200) leaves a float
+constexpr float kMostDetune = 153600.0f;  // an oscillator's: where 2^(detune / 1200) leaves a float
 
 double timeArg(std::span<const Value> a, size_t i, const char* what) { return hasArg(a, i) ? timeAt(a, i, what) : 0.0; }
 
@@ -99,7 +99,8 @@ void decorateOscillator(ObjectBuilder& b) {
 
 HostAudioNode* bufferSourceOf(Value v) { return nodeOfKind(v, AudioNodeType::BufferSource); }
 
-// The buffer's contents are taken at start(); one given after that is not played.
+// The buffer's contents are taken at start(). A source started without one ends as
+// soon as the graph comes to it; until then it may still be given.
 Value setSourceBuffer(Value self, std::span<const Value> a) {
     HostAudioNode* n = bufferSourceOf(self);
     if (!n) return ev::undefined();
@@ -108,10 +109,13 @@ Value setSourceBuffer(Value self, std::span<const Value> a) {
         return ev::throwTypeError("AudioBufferSourceNode.buffer must be an AudioBuffer or null");
     }
     ev::Persistent source(self);
-    if (!clear && ev::isObject(ev::getProperty(source.get(), "_buffer"))) {
+    if (!clear && n->hadBuffer) {
         return throwInvalidStateError("AudioBufferSourceNode.buffer: a source is given its buffer once");
     }
+    n->hadBuffer = n->hadBuffer || !clear;
     ev::setProperty(source.get(), "_buffer", clear ? ev::null() : a[0]);
+    // Started already, and by the same turn of the program: its contents now.
+    if (!clear && started(*n)) n->node->edit().pcm = bufferPcm(a[0]);
     return ev::undefined();
 }
 
@@ -164,10 +168,10 @@ void decorateBufferSource(ObjectBuilder& b) {
 
 // ---- PeriodicWave ---------------------------------------------------------------------
 
-// One of a wave's halves: missing, undefined or null is empty.
-bool readHalf(Value v, const char* what, std::vector<float>& out) {
-    if (ev::isUndefined(v) || ev::isNull(v)) return true;
-    return readFloatArrayArg(v, FloatArrayArg::Float32OrPlain, what, out);
+// One of a wave's halves.
+std::vector<float> readHalf(Value v, const char* what) {
+    const std::vector<double> d = finiteNumbers(v, what);
+    return std::vector<float>(d.begin(), d.end());
 }
 
 }  // namespace
@@ -184,7 +188,7 @@ Value makeOscillatorNodeValue(Value context, Value options) {
     if (ev::isObject(opts.get())) {
         ev::Persistent wave(ev::getProperty(opts.get(), "periodicWave"));
         ev::Persistent type(ev::getProperty(opts.get(), "type"));
-        if (!ev::isUndefined(wave.get()) && !ev::isNull(wave.get())) {
+        if (!ev::isUndefined(wave.get())) {
             const Value arg = wave.get();
             setPeriodicWave(node.get(), std::span<const Value>(&arg, 1));
         } else if (ev::isString(type.get())) {
@@ -196,7 +200,7 @@ Value makeOscillatorNodeValue(Value context, Value options) {
 
 Value makeAudioBufferSourceNodeValue(Value context, Value) {
     static constexpr ParamSpec kParams[] = {{"playbackRate", 1.0f, -kMostFloat, kMostFloat, true},
-                                            {"detune", 0.0f, -kMostDetune, kMostDetune, true}};
+                                            {"detune", 0.0f, -kMostFloat, kMostFloat, true}};
     ev::Persistent node(makeAudioNode(context, g_audioBufferSourceNodeClass, std::make_unique<HostAudioNode>(),
                                       std::make_shared<RenderNode>(AudioNodeType::BufferSource, 0, 1), kParams));
     ev::setProperty(node.get(), "onended", ev::null());
@@ -220,15 +224,26 @@ HostPeriodicWave* hostPeriodicWaveOf(Value v) {
 }
 
 Value makePeriodicWaveValue(std::vector<float> real, std::vector<float> imag, bool disableNorm) {
-    // Web Audio wants the halves equally long; the shorter is filled with zeros.
-    const size_t count = std::max(real.size(), imag.size());
-    real.resize(count, 0.0f);
-    imag.resize(count, 0.0f);
     auto* wave = new HostPeriodicWave();
     wave->real = std::move(real);
     wave->imag = std::move(imag);
     wave->disableNormalization = disableNorm;
     return g_periodicWaveClass.make(wave, hostPeriodicWaveDtor);
+}
+
+// Of two halves equally long, either of which may be missing: then it is zeros.
+Value periodicWaveOf(Value realValue, Value imagValue, bool disableNorm) {
+    ev::Persistent imagV(imagValue);
+    const bool hasReal = !ev::isUndefined(realValue), hasImag = !ev::isUndefined(imagValue);
+    std::vector<float> real, imag;
+    if (hasReal) real = readHalf(realValue, "PeriodicWave: real");
+    if (hasImag) imag = readHalf(imagV.get(), "PeriodicWave: imag");
+    if (!hasReal && !hasImag) real = {0.0f, 0.0f}, imag = {0.0f, 1.0f};
+    else if (!hasReal) real.assign(imag.size(), 0.0f);
+    else if (!hasImag) imag.assign(real.size(), 0.0f);
+    if (real.size() != imag.size()) return throwDomException("IndexSizeError", "PeriodicWave: real and imag differ in length");
+    if (real.size() < 2) return throwDomException("IndexSizeError", "PeriodicWave: needs 2 coefficients or more");
+    return makePeriodicWaveValue(std::move(real), std::move(imag), disableNorm);
 }
 
 static void installPeriodicWaveClass() {
@@ -237,24 +252,21 @@ static void installPeriodicWaveClass() {
         requireGraph(a.empty() ? ev::undefined() : a[0], "PeriodicWave");
         ev::Persistent options(a.size() > 1 ? a[1] : ev::undefined());
         if (!ev::isObject(options.get())) return makePeriodicWaveValue({0.0f, 0.0f}, {0.0f, 1.0f}, false);
-        std::vector<float> real, imag;
-        if (!readHalf(ev::getProperty(options.get(), "real"), "PeriodicWave: options.real", real) ||
-            !readHalf(ev::getProperty(options.get(), "imag"), "PeriodicWave: options.imag", imag)) {
-            return ev::undefined();
-        }
+        ev::Persistent re(ev::getProperty(options.get(), "real")), im(ev::getProperty(options.get(), "imag"));
         const bool disable = ev::toBool(ev::getProperty(options.get(), "disableNormalization"));
-        return makePeriodicWaveValue(std::move(real), std::move(imag), disable);
+        return periodicWaveOf(re.get(), im.get(), disable);
     }, nullptr);
 }
 
 void installAudioSourceGlobals() {
     installPeriodicWaveClass();
     installNodeClass(g_oscillatorNodeClass, "OscillatorNode", makeOscillatorNodeValue, decorateOscillator,
-                     {"frequency", "detune"});
+                     {"frequency", "detune"}, {"frequency", "detune"});
     installNodeClass(g_audioBufferSourceNodeClass, "AudioBufferSourceNode", makeAudioBufferSourceNodeValue,
-                     decorateBufferSource, {"buffer", "detune", "loop", "loopEnd", "loopStart", "playbackRate"});
+                     decorateBufferSource, {"buffer", "detune", "loop", "loopEnd", "loopStart", "playbackRate"},
+                     {"playbackRate", "detune"});
     installNodeClass(g_constantSourceNodeClass, "ConstantSourceNode", makeConstantSourceNodeValue,
-                     decorateScheduledSource, {"offset"});
+                     decorateScheduledSource, {"offset"}, {"offset"});
 }
 
 }  // namespace broaudio::api

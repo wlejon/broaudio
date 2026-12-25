@@ -89,6 +89,9 @@ static const char* kPrelude = R"JS(
                     to[c][i] = from[c] ? from[c][i] * this.sign * (by.length > 1 ? by[i] : by[0]) : 0;
                 return true;
             }
+        });
+        registerProcessor('clock', class extends AudioWorkletProcessor {
+            process(inputs, outputs) { outputs[0][0].fill(currentFrame); return true; }
         });`;
 )JS";
 
@@ -151,6 +154,11 @@ int main() {
         const off = new OfflineAudioContext(2, frames, 48000);
         await build(off);
         const want = (await off.startRendering()).getChannelData(0);
+        const timed = new OfflineAudioContext(1, 512, 48000);
+        await timed.audioWorklet.addModule(MODULE);
+        new AudioWorkletNode(timed, 'clock', { numberOfInputs: 0 }).connect(timed.destination);
+        const clock = (await timed.startRendering()).getChannelData(0);
+        for (let i = 0; i < 512; i++) expect(clock[i] === i - i % 128, 'currentFrame at ' + i + ': ' + clock[i]);
         const ctx = new AudioContext();
         ctx.setLimiterEnabled(false);
         await build(ctx);

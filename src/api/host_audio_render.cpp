@@ -321,7 +321,7 @@ void Renderer::processWorklet(PlanNode& n, WorkletRealm* realm) {
     io.constant.assign(n.params.size(), 1);
     for (size_t i = 0; i < n.params.size(); ++i)
         io.constant[i] = paramValues(n, i, false, io.params[i].data()) ? 1 : 0;
-    realm->process(*r.worklet, io, frame);
+    realm->process(*r.worklet, io, k_.frame0);
     for (size_t o = 0; o < io.outputs.size() && o < n.outputs.size(); ++o) {
         n.outputs[o].copy(io.outputs[o]);
         n.outputs[o].silent = false;

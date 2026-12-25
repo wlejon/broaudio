@@ -64,6 +64,7 @@ struct Voice {
     double pendingReleaseAt = std::numeric_limits<double>::infinity();
 
     void markStart(double when) {
+        over.store(false, std::memory_order_relaxed);
         startTime.store(when, std::memory_order_relaxed);
         startSeq.store(triggerSeq.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         triggerStart.store(true, std::memory_order_release);
@@ -96,6 +97,16 @@ struct Voice {
     bool started = false;
     EnvStage envStage = EnvStage::Idle;
     float envLevel = 0.0f;
+
+    // The note is over: set by the audio thread, read by any, false again from
+    // the next markStart.
+    std::atomic<bool> over{false};
+    void finish() {
+        envLevel = 0.0f;
+        envStage = EnvStage::Done;
+        active = false;
+        over.store(true, std::memory_order_release);
+    }
 
     // Audio-thread-only unison cache
     int unisonCountCached = 1;

@@ -690,6 +690,7 @@ void decorateOscillatorNodeProto(ObjectBuilder& b) {
         workletSourceStarted(self.get(), osc->live);
         refreshLiveParams(eng->currentTime());
         eng->startVoice(osc->voiceId, when);
+        holdPlayingSource(osc->live, self.get());
         return ev::undefined();
     });
 

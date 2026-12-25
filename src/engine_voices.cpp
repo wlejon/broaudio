@@ -283,6 +283,12 @@ void Engine::stopVoice(int id, double when)
     }
 }
 
+bool Engine::voiceOver(int id)
+{
+    auto v = findVoice(id);
+    return !v || v->over.load(std::memory_order_acquire);
+}
+
 // ---------------------------------------------------------------------------
 // Spatial
 // ---------------------------------------------------------------------------

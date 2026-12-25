@@ -225,19 +225,11 @@ void Engine::generateSamples(int numFrames, const BusList& buses)
                     break;
                 case EnvStage::Sustain:
                     voice.envLevel = susLevel;
-                    if (susLevel < 0.0001f) {
-                        voice.envLevel = 0.0f;
-                        voice.envStage = EnvStage::Done;
-                        voice.active = false;
-                    }
+                    if (susLevel < 0.0001f) voice.finish();
                     break;
                 case EnvStage::Release:
                     voice.envLevel *= relCoeff;
-                    if (voice.envLevel < 0.0001f) {
-                        voice.envLevel = 0.0f;
-                        voice.envStage = EnvStage::Done;
-                        voice.active = false;
-                    }
+                    if (voice.envLevel < 0.0001f) voice.finish();
                     break;
                 case EnvStage::Done:
                 case EnvStage::Idle:

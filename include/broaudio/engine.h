@@ -96,6 +96,8 @@ public:
     void setVoiceUnisonStereoWidth(int id, float width);
     void startVoice(int id, double when);
     void stopVoice(int id, double when);
+    /// Whether a started voice has sounded to its end, or is gone.
+    bool voiceOver(int id);
 
     // --- Modulation ---
 

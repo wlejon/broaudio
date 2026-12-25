@@ -421,6 +421,38 @@ static void test_playing_source_is_held() {
         expect(globalThis.__playing.deref() === undefined, "ended source was collected");
         return "SUCCESS";
     )JS"));
+
+    // An oscillator started and forgotten sounds until its stop time, then fires `ended`; one never
+    // stopped goes on; one stopped before its start ends without a sound.
+    runScript("an unreferenced oscillator: start", withPrelude(R"JS(
+        globalThis.__log = [];
+        (function () {
+            const tone = (name, gain, from, to) => {
+                const osc = ctx.createOscillator(), g = ctx.createGain(); g.gain.value = gain;
+                osc.connect(g).connect(ctx.destination);
+                osc.addEventListener("ended", (e) => __log.push(name + (e.target === osc ? "" : "?")));
+                osc.start(ctx.currentTime + from); if (to !== null) osc.stop(ctx.currentTime + to);
+                return new WeakRef(osc);
+            };
+            globalThis.__short = tone("short", 0.5, 0, 0.1);
+            globalThis.__never = tone("never", 0.5, 0.2, 0);
+        })();
+        ctx.renderBlock(128);
+        return "SUCCESS";
+    )JS"));
+    collectNow();
+    runScript("an unreferenced oscillator: plays to its stop", withPrelude(R"JS(
+        expect(peak(ctx.renderBlock(1024), 512, 1024) > 0.1, "still sounding");
+        for (let k = 0; k < 8; k++) ctx.renderBlock(4096);
+        expect(__log.sort().join() === "never,short", "ended, each once: " + __log.join());
+        expect(peak(ctx.renderBlock(1024), 0, 1024) < 1e-4, "silent after it");
+        return "SUCCESS";
+    )JS"));
+    collectNow();
+    runScript("an unreferenced oscillator: released after it ended", withPrelude(R"JS(
+        expect(__short.deref() === undefined && __never.deref() === undefined, "ended oscillators were collected");
+        return "SUCCESS";
+    )JS"));
 }
 
 static void test_is_clip_playing() {

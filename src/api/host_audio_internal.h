@@ -274,7 +274,7 @@ inline float compressorThresholdLinear(float thresholdDb) {
 std::shared_ptr<const OfflineClock> offlineCreationClock();
 
 // Registration. The registry keeps weak references (the node owns its
-// LiveSource / LiveFilter) except for playing buffer sources, below.
+// LiveSource / LiveFilter) except for playing sources, below.
 void registerLiveSource(const std::shared_ptr<LiveSource>& src);
 void registerLiveFilter(const std::shared_ptr<LiveFilter>& filter);
 // A param got a timeline: evaluate it every tick until the timeline empties.
@@ -283,7 +283,7 @@ void noteAutomatedParam(const ParamRef& param);
 // its value at the current time. Leaves `param->value` (the value the
 // timeline's first ramp starts from) alone.
 void paramTimelineChanged(const ParamRef& param);
-// A buffer source that started playing: the registry holds it (and roots its
+// A buffer source or oscillator that started playing: the registry holds it (and roots its
 // JS node, as Web Audio keeps a playing source alive) until its playback ends
 // or is stopped, then calls the node's `onended` on the next tick.
 void holdPlayingSource(const std::shared_ptr<LiveSource>& src, Value node);

@@ -13,7 +13,7 @@ namespace {
 
 struct PlayingHold {
     std::shared_ptr<LiveSource> source;
-    ev::Persistent node;  // the AudioBufferSourceNode, for onended
+    ev::Persistent node;  // the AudioBufferSourceNode or OscillatorNode, for onended
 };
 
 struct LiveRegistry {
@@ -228,7 +228,9 @@ void tickLiveParams() {
     std::vector<ev::Persistent> ended;
     for (size_t i = 0; i < r.playing.size();) {
         LiveSource& s = *r.playing[i].source;
-        const auto state = e->getPlaybackState(s.id);
+        const auto state = s.kind == LiveSource::Kind::Playback ? e->getPlaybackState(s.id)
+                         : e->voiceOver(s.id)                   ? broaudio::Engine::PlaybackState::Finished
+                                                                : broaudio::Engine::PlaybackState::Playing;
         if (state == broaudio::Engine::PlaybackState::Invalid ||
             state == broaudio::Engine::PlaybackState::Finished) {
             s.ended = true;

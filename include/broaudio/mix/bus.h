@@ -1,6 +1,7 @@
 #pragma once
 
 #include "broaudio/types.h"
+#include "broaudio/core/ring_buffer.h"
 #include "broaudio/dsp/params.h"
 #include "broaudio/dsp/biquad.h"
 #include "broaudio/dsp/chorus.h"
@@ -33,6 +34,10 @@ struct Bus {
     Bus() = default;
 
     int id = 0;
+
+    // Set before the bus is published: its mix goes into this ring (stereo,
+    // interleaved; a block that does not fit is dropped) and to no parent.
+    std::shared_ptr<RingBuffer<float>> tap;
 
     // Parameters (main thread → audio thread)
     std::atomic<float> gain{1.0f};

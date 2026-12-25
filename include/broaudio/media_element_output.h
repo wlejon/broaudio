@@ -8,6 +8,7 @@ namespace broaudio {
 struct MediaElementOutput {
     float gain = 1.0f;
     float pan = 0.0f;
+    int bus = 0;          // the engine bus its stream plays into (an AudioWorklet's tap, else master)
     bool taken = false;   // a graph has the element
 };
 

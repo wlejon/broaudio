@@ -895,10 +895,7 @@ Value makeSequenceValue(Value allocatorObj) {
 // ---------------------------------------------------------------------------
 
 Value makeMediaStreamValue() {
-    auto* s = new HostMediaStream();
-    ObjectBuilder b(g_mediaStreamClass.make(s, hostMediaStreamDtor));
-    b.accessor("active", [](Value, std::span<const Value>) { return ev::fromBool(true); }, nullptr);
-    return b.get();
+    return g_mediaStreamClass.make(new HostMediaStream(), hostMediaStreamDtor);
 }
 
 Value makeMediaStreamAudioSourceNodeValue() {
@@ -928,12 +925,19 @@ void installAudioSynthGlobals() {
 
     g_mediaStreamClass.install("MediaStream", 0,
         [](Value, std::span<const Value>) { return makeMediaStreamValue(); },
-        nullptr);
+        [](ObjectBuilder& b) {
+            b.accessor("active", [](Value, std::span<const Value>) { return ev::fromBool(true); }, nullptr);
+        });
 
     g_mediaStreamAudioSourceNodeClass.install("MediaStreamAudioSourceNode", 0,
-        [](Value, std::span<const Value>) { return makeMediaStreamAudioSourceNodeValue(); },
+        [](Value, std::span<const Value> a) {
+            // new MediaStreamAudioSourceNode(context, { mediaStream })
+            const Value stream = a.size() > 1 && ev::isObject(a[1]) ? ev::getProperty(a[1], "mediaStream") : ev::undefined();
+            return ev::isObject(stream) ? makeMediaStreamSourceValue(stream) : makeMediaStreamAudioSourceNodeValue();
+        },
         decorateMediaStreamSourceNodeProto);
     g_mediaStreamAudioSourceNodeClass.inherit(g_audioNodeClass);
+    installAudioMediaStreamGlobals();
 }
 
 void installAudioSequencerGlobals() {

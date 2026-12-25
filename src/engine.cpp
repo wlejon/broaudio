@@ -294,13 +294,13 @@ void Engine::renderBlock(int numFrames)
     // freeze-in-place semantics as the realtime callback.
     if (masterPaused_.load(std::memory_order_relaxed)) return;
 
-    // Reader scope for host-driven (no device) rendering — covers
-    // renderInternal / generateSamples / processBusEffects transitively.
-    RcuDomain::ReadScope rcuScope(rcu_);
-
     // Process in chunks up to scratch buffer size
     while (numFrames > 0) {
-        int chunk = std::min(numFrames, MAX_SCRATCH_FRAMES);
+        int chunk = std::min(numFrames, renderBlockHook_ ? 512 : MAX_SCRATCH_FRAMES);
+        if (renderBlockHook_) renderBlockHook_(chunk);
+        // Reader scope for host-driven (no device) rendering — covers
+        // renderInternal / generateSamples / processBusEffects transitively.
+        RcuDomain::ReadScope rcuScope(rcu_);
         renderInternal(chunk);
         numFrames -= chunk;
     }

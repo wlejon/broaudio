@@ -72,8 +72,10 @@ enum class AudioNodeType : uint8_t {
     ChannelMerger,
     MediaStreamSource,
     MediaElementSource,
+    MediaStreamDestination,
     ConstantSource,
     IIRFilter,
+    AudioWorklet,
     Generic,
 };
 
@@ -787,6 +789,33 @@ Value makeMediaElementSourceNodeValue(Value element);
 void walkMediaElementSources();
 void refreshMediaElementSources(double t);
 void shutdownMediaElementSources();
+struct MediaElementRoute {
+    ev::Persistent node;
+    std::shared_ptr<MediaElementOutput> output;
+};
+std::vector<MediaElementRoute> mediaElementRoutes();
+// A node of `nodeClass` for the sound that `out` says how loud to play. It
+// lives as long as `out` does.
+Value makeOutputSourceNodeValue(std::shared_ptr<MediaElementOutput> out, HostClass& nodeClass);
+
+// MediaStreamAudioSourceNode of any MediaStream, and
+// MediaStreamAudioDestinationNode (host_audio_media_stream.cpp).
+void installAudioMediaStreamGlobals();
+Value makeMediaStreamSourceValue(Value stream);
+void registerAudioContextMedia(ObjectBuilder& b);
+
+// AudioWorklet (host_audio_worklet.h). What the rest of the graph tells it: a
+// live source started, `source`'s edges changed, a live param's value or
+// timeline changed.
+void installAudioWorkletGlobals();
+Value audioWorkletOf(Value context);
+void workletSourceStarted(Value node, const std::shared_ptr<LiveSource>& live);
+void workletGraphChanged(Value source);
+void workletParamChanged(const HostAudioParam* param);
+void tickAudioWorklets();
+void closeAudioWorklet(Value context);
+// An AudioWorkletNode's input and output counts; false for any other node.
+bool workletPorts(const HostAudioNode* node, uint32_t& inputs, uint32_t& outputs);
 void registerAudioContextVoice(ObjectBuilder& b);
 void registerAudioContextClips(ObjectBuilder& b);
 // The rest of the AudioContext surface, one file each: short ADSR names,

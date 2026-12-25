@@ -431,6 +431,7 @@ void decorateAudioBufferSourceNodeProto(ObjectBuilder& b) {
 
                 if (!cur || std::find(visited.begin(), visited.end(), cur) != visited.end()) continue;
                 visited.push_back(cur);
+                if (cur->nodeType == AudioNodeType::AudioWorklet) continue;  // routed below
 
                 if (cur->nodeType == AudioNodeType::Gain) {
                     auto* gn = reinterpret_cast<HostGainNode*>(cur);
@@ -586,6 +587,7 @@ void decorateAudioBufferSourceNodeProto(ObjectBuilder& b) {
                 live->id = src->playbackId;
                 src->live = live;
                 registerLiveSource(live);
+                workletSourceStarted(self.get(), live);
                 // Web Audio keeps a playing source alive; the hold also fires
                 // `onended` once the playback finishes or is stopped.
                 holdPlayingSource(live, self.get());

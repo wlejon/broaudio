@@ -39,6 +39,7 @@ Value makeAudioContextValue() {
 // node is made under its OfflineNodeScope: it takes nothing from the engine
 // and joins that context's graph (host_audio_offline.cpp).
 void decorateBaseAudioContextMembers(ObjectBuilder& b) {
+    b.accessor("audioWorklet", [](Value self, std::span<const Value>) { return audioWorkletOf(self); });
     b.def("createGain", 0, [](Value self_, std::span<const Value>) {
         OfflineNodeScope scope(self_);
         return scope.finish(makeGainNodeValue());
@@ -394,6 +395,7 @@ void decorateAudioContextProto(ObjectBuilder& b) {
         if (ctx && ctx->state != "closed") {
             ctx->state = "closed";
             queueTargetEvent(self_, "statechange");
+            closeAudioWorklet(self_);
             auto* e = getAudioEngine();
             if (e) {
                 for (int vid : ctx->voiceIds) {
@@ -414,13 +416,7 @@ void decorateAudioContextProto(ObjectBuilder& b) {
     // 3. The BaseAudioContext members, shared with OfflineAudioContext.
     decorateBaseAudioContextMembers(b);
 
-    b.def("createMediaStreamSource", 1, [](Value, std::span<const Value> a) -> Value {
-        if (a.empty()) return ev::undefined();
-        if (!ev::isObject(a[0]) || !hostMediaStreamOf(a[0])) {
-            return ev::throwTypeError("Expected MediaStream argument");
-        }
-        return makeMediaStreamAudioSourceNodeValue();
-    });
+    registerAudioContextMedia(b);
 
     b.def("createMediaElementSource", 1, [](Value, std::span<const Value> a) -> Value {
         return makeMediaElementSourceNodeValue(a.empty() ? ev::undefined() : a[0]);
@@ -954,6 +950,7 @@ void installAudioGlobals() {
     // 16. Synth & Sequencer Globals
     installAudioSynthGlobals();
     installAudioMediaElementGlobals();
+    installAudioWorkletGlobals();
     installAudioSequencerGlobals();
     installAudioVerifiedDspGlobals();
 

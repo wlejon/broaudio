@@ -163,6 +163,7 @@ void tickAsyncJobs() {
     // Scheduled param automation reaches playing sources, and finished
     // buffer sources get their `onended` (host_audio_live.cpp).
     tickLiveParams();
+    tickAudioWorklets();
     // bro.ear.fit's async jobs: scoring requests, progress, completion.
     tickEarFitJobs();
     auto& v = jobs();

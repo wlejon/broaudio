@@ -108,7 +108,8 @@ public:
     /// Master bus mapping table helper: bus 0 is master
     Bus* masterBus() const { return findBus(MASTER_BUS_ID).get(); }
 
-    int createBus();                               // returns bus id, feeds into master
+    // Returns the bus id; feeds into master, or, with `tap`, that ring alone (Bus::tap).
+    int createBus(std::shared_ptr<RingBuffer<float>> tap = nullptr);
     void deleteBus(int busId);                     // cannot delete master
     // rampSeconds > 0: linear ramp from the current gain, landing on `gain`
     // exactly rampSeconds later (sample-accurate on the audio clock). 0: a
@@ -403,6 +404,8 @@ public:
     // A no-op while an output device stream is open: its callback drives the
     // pipeline, and a second driver would race it.
     void renderBlock(int numFrames);
+    // Called by renderBlock before each chunk (then at most 512 frames) with its length.
+    void setRenderBlockHook(std::function<void(int)> hook) { renderBlockHook_ = std::move(hook); }
 
     // Process mono samples through a bus's effect chain offline (non-realtime).
     // Creates a temporary bus with cloned params, processes in chunks, returns mono output.
@@ -994,6 +997,7 @@ private:
     // Pre-allocated scratch buffer for the output callback (avoids heap
     // allocs on the audio thread).
     std::vector<float> outputScratch_;
+    std::function<void(int)> renderBlockHook_;
 
     // Max decoded clip size (bytes). 0 = unlimited.
     size_t maxClipDecodedBytes_ = 200 * 1024 * 1024;  // 200 MB

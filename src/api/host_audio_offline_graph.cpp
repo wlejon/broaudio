@@ -8,6 +8,7 @@
 // quantum of delay), and a cycle without one is silent, as Web Audio says.
 
 #include "host_audio_offline.h"
+#include "host_audio_worklet.h"
 
 #include <algorithm>
 #include <cmath>
@@ -71,9 +72,12 @@ struct GraphNode {
     bool inCycle = false;     // a delay in a cycle: at least a quantum of delay
     bool muted = false;       // in a cycle without a delay
     int state = 0;            // DFS: 0 new, 1 on stack, 2 done
+    WorkletIo io;             // an AudioWorkletNode's quantum
 };
 
 int numInputs(const HostAudioNode& n) {
+    uint32_t in = 0, out = 0;
+    if (workletPorts(&n, in, out)) return static_cast<int>(in);
     switch (n.nodeType) {
     case AudioNodeType::Oscillator:
     case AudioNodeType::BufferSource:
@@ -88,6 +92,8 @@ int numInputs(const HostAudioNode& n) {
 }
 
 int numOutputs(const HostAudioNode& n) {
+    uint32_t in = 0, out = 0;
+    if (workletPorts(&n, in, out)) return static_cast<int>(out);
     switch (n.nodeType) {
     case AudioNodeType::Destination:
         return 0;
@@ -130,6 +136,8 @@ std::vector<ParamRef> paramsOf(HostAudioNode& n) {
         auto& c = reinterpret_cast<HostDynamicsCompressorNode&>(n);
         return {c.thresholdParam, c.kneeParam, c.ratioParam, c.attackParam, c.releaseParam};
     }
+    case AudioNodeType::AudioWorklet:
+        return reinterpret_cast<HostAudioWorkletNode&>(n).params;
     default:
         return {};
     }
@@ -163,6 +171,7 @@ struct Graph {
     std::vector<int> order;        // processing order
     ListenerState listener;
     std::vector<ParamRef> listenerParams;  // position, forward, up (9)
+    WorkletRealm* realm = nullptr;         // while the quanta run on the worklet thread
 };
 
 // Depth-first from `root` over inputs and param inputs, appending to `order`
@@ -213,7 +222,12 @@ void computeOrder(Graph& g) {
             n.inCycle = false;
         }
         std::vector<int> stack;
-        if (!visit(g, g.destination, stack)) break;
+        bool again = visit(g, g.destination, stack);
+        // A worklet is processed whether or not it is heard.
+        for (size_t i = 0; !again && i < g.nodes.size(); ++i)
+            if (g.nodes[i].state == 0 && g.nodes[i].host->nodeType == AudioNodeType::AudioWorklet)
+                again = visit(g, static_cast<int>(i), stack);
+        if (!again) break;
     }
 }
 
@@ -271,6 +285,33 @@ void paramValues(const GraphNode& n, const std::vector<GraphNode>& all, size_t i
 
 bool automated(const ParamSlot& p) { return p.param && (!p.param->timeline.empty() || !p.inputs.empty()); }
 
+void processWorklet(Graph& g, GraphNode& n, const KernelContext& k) {
+    WorkletNodeShared& node = *reinterpret_cast<HostAudioWorkletNode*>(n.host)->shared;
+    WorkletIo& io = n.io;
+    io.inputs.resize(n.inputs.size());
+    bool connected = false;
+    for (size_t i = 0; i < n.inputs.size(); ++i) {
+        if (n.inputs[i].empty()) {
+            io.inputs[i].setSilent(0);
+            continue;
+        }
+        connected = true;
+        mixInput(n, g.nodes, static_cast<int>(i), io.inputs[i]);
+    }
+    if (!g.realm || (!connected && !node.active.load(std::memory_order_relaxed))) {
+        for (AudioBus& o : n.outputs) o.setSilent(1);
+        return;
+    }
+    io.params.resize(n.params.size());
+    io.constant.assign(n.params.size(), 1);
+    for (size_t i = 0; i < n.params.size(); ++i) {
+        paramValues(n, g.nodes, i, k, io.params[i].data());
+        io.constant[i] = !automated(n.params[i]) || n.params[i].param->kRate ? 1 : 0;
+    }
+    g.realm->process(node, io, k.frame0);
+    for (size_t o = 0; o < io.outputs.size() && o < n.outputs.size(); ++o) n.outputs[o] = io.outputs[o];
+}
+
 void processNode(Graph& g, int idx, const KernelContext& k) {
     GraphNode& n = g.nodes[static_cast<size_t>(idx)];
     HostAudioNode& h = *n.host;
@@ -280,6 +321,7 @@ void processNode(Graph& g, int idx, const KernelContext& k) {
         for (auto& o : n.outputs) o.setSilent(1);
         return;
     }
+    if (h.nodeType == AudioNodeType::AudioWorklet) return processWorklet(g, n, k);
     float p[6][kRenderQuantum];
     for (size_t i = 0; i < n.params.size() && i < 6; ++i) paramValues(n, g.nodes, i, k, p[i]);
     AudioBus in;
@@ -428,11 +470,7 @@ Graph buildGraph(Value context, double sampleRate) {
     return g;
 }
 
-}  // namespace
-
-void renderOfflineGraph(Value context, OfflineRender& render, int64_t endFrame) {
-    Graph g = buildGraph(context, render.sampleRate);
-    if (g.destination < 0) return;
+void renderQuanta(Graph& g, OfflineRender& render, int64_t endFrame) {
     KernelContext k;
     k.sampleRate = render.sampleRate;
     while (render.frame < endFrame) {
@@ -455,8 +493,33 @@ void renderOfflineGraph(Value context, OfflineRender& render, int64_t endFrame) 
         for (int c = 0; c < render.channels; ++c)
             std::copy(out.channel(c), out.channel(c) + n, render.output[static_cast<size_t>(c)].begin() + render.frame);
         render.frame += n;
+        if (g.realm) g.realm->endQuantum();
     }
     render.clock->time = static_cast<double>(render.frame) / render.sampleRate;
+}
+
+}  // namespace
+
+void renderOfflineGraph(Value context, OfflineRender& render, int64_t endFrame) {
+    ev::Persistent ctx(context);
+    Graph g = buildGraph(ctx.get(), render.sampleRate);
+    if (g.destination < 0) return;
+    std::shared_ptr<WorkletScope> scope;
+    for (const GraphNode& n : g.nodes)
+        if (n.host->nodeType == AudioNodeType::AudioWorklet) scope = reinterpret_cast<HostAudioWorkletNode*>(n.host)->scope;
+    if (scope) {
+        holdWorkletContext(scope.get(), ctx.get());
+        // On the worklet's thread, this one waiting: process() runs in graph
+        // order, at the frame it renders.
+        scope->runSync([&](WorkletRealm& realm, WorkletMixer&) {
+            g.realm = &realm;
+            renderQuanta(g, render, endFrame);
+        });
+        g.realm = nullptr;
+    }
+    // All of it without a worklet; with one, what is left if its program was
+    // ended, its nodes silent.
+    if (render.frame < endFrame) renderQuanta(g, render, endFrame);
 }
 
 }  // namespace broaudio::api

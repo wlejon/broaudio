@@ -25,13 +25,14 @@ std::shared_ptr<Bus> Engine::findBus(int busId) const
     return nullptr;
 }
 
-int Engine::createBus()
+int Engine::createBus(std::shared_ptr<RingBuffer<float>> tap)
 {
     std::lock_guard<std::mutex> lock(busWriteMutex_);
 
     auto bus = std::make_shared<Bus>();
     int id = nextBusId_++;
     bus->id = id;
+    bus->tap = std::move(tap);
     bus->parentId.store(MASTER_BUS_ID, std::memory_order_relaxed);
     bus->initAudioState(sampleRate_, MAX_SCRATCH_FRAMES);
     bus->jitPipeline.setDomain(rcu_);

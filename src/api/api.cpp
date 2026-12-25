@@ -1,5 +1,6 @@
 #include "api.h"
 #include "host_audio_internal.h"
+#include "host_audio_worklet.h"
 #include "object_builder.h"
 
 namespace broaudio::api {
@@ -38,6 +39,7 @@ void setAudioEngineProvider(std::function<broaudio::Engine*()> provider) {
 }
 
 void shutdownAudio() {
+    stopAudioWorklets();  // their threads render into the engine
     // Background clip loads hold the engine pointer: join them before the
     // engine they decode into goes away.
     shutdownActiveMic();

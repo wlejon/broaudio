@@ -58,6 +58,8 @@ void walk(ElementSource& s, double t) {
             if (auto& p = reinterpret_cast<HostGainNode*>(cur)->gainParam) s.gains.push_back(p);
         } else if (cur->nodeType == AudioNodeType::StereoPanner) {
             if (auto& p = reinterpret_cast<HostStereoPannerNode*>(cur)->panParam) s.pans.push_back(p);
+        } else if (cur->nodeType == AudioNodeType::AudioWorklet) {
+            continue;  // host_audio_worklet_route.cpp takes it from here
         } else if (eng) {
             engageMasterEffect(*eng, cur, t);
         }
@@ -71,6 +73,7 @@ void write(ElementSource& s, double t) {
     float gain = s.heard ? 1.0f : 0.0f, pan = 0.0f;
     for (const auto& p : s.gains) gain *= p->evaluate(t);
     for (const auto& p : s.pans) pan += p->evaluate(t);
+    if (out->bus != 0) gain = 1.0f, pan = 0.0f;  // the worklet thread applies the path
     out->gain = gain;
     out->pan = std::clamp(pan, -1.0f, 1.0f);
 }
@@ -98,6 +101,13 @@ void refreshMediaElementSources(double t) {
     for (auto& s : elementSources()) write(*s, t);
 }
 
+std::vector<MediaElementRoute> mediaElementRoutes() {
+    std::vector<MediaElementRoute> out;
+    for (auto& s : elementSources())
+        if (auto o = s->output.lock()) out.push_back({s->node, std::move(o)});
+    return out;
+}
+
 void shutdownMediaElementSources() { elementSources().clear(); }
 
 Value makeMediaElementSourceNodeValue(Value element) {
@@ -106,12 +116,16 @@ Value makeMediaElementSourceNodeValue(Value element) {
     if (out->taken) {
         return throwInvalidStateError("createMediaElementSource: the element is already the source of another node");
     }
+    return makeOutputSourceNodeValue(std::move(out), g_mediaElementAudioSourceNodeClass);
+}
+
+Value makeOutputSourceNodeValue(std::shared_ptr<MediaElementOutput> out, HostClass& nodeClass) {
     out->taken = true;
     auto* node = new HostAudioNode();
     node->nodeType = AudioNodeType::MediaElementSource;
     auto s = std::make_unique<ElementSource>();
     s->output = out;
-    s->node.set(g_mediaElementAudioSourceNodeClass.make(node, [](void* p) { delete static_cast<HostAudioNode*>(p); }));
+    s->node.set(nodeClass.make(node, [](void* p) { delete static_cast<HostAudioNode*>(p); }));
     write(*s, 0.0);
     elementSources().push_back(std::move(s));
     return elementSources().back()->node.get();

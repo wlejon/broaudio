@@ -131,6 +131,7 @@ float unpannedGain(const LiveSource& s, double t) {
 void syncAudioParamValue(HostAudioParam* p, float val) {
     p->value = std::clamp(val, p->minValue, p->maxValue);
     if (p->clock) return;  // an offline context's: its render reads it
+    workletParamChanged(p);
     auto* e = getAudioEngine();
     if (!e) return;
     applyDirectTarget(*e, *p, p->value);
@@ -139,6 +140,7 @@ void syncAudioParamValue(HostAudioParam* p, float val) {
 
 void paramTimelineChanged(const ParamRef& p) {
     if (!p || p->clock) return;
+    workletParamChanged(p.get());
     if (!p->timeline.empty()) noteAutomatedParam(p);
     auto* e = getAudioEngine();
     if (!e) return;

@@ -379,6 +379,7 @@ void decorateAudioNodeProto(ObjectBuilder& b) {
                 if (HostAudioNode* destNode = hostAudioNodeOf(target.get())) driveMasterEffect(*eng, destNode, now);
             }
             walkMediaElementSources();
+            workletGraphChanged(self.get());
         }
         return toParam ? ev::undefined() : target.get();
     });
@@ -438,6 +439,7 @@ void decorateAudioNodeProto(ObjectBuilder& b) {
                 if (eng) eng->setBusReverbEnabled(Engine::MASTER_BUS_ID, false);
             }
             walkMediaElementSources();
+            workletGraphChanged(self.get());
         }
         return ev::undefined();
     });
@@ -455,20 +457,24 @@ void decorateAudioNodeProto(ObjectBuilder& b) {
             auto* m = reinterpret_cast<HostChannelMergerNode*>(node);
             return ev::fromDouble(m->numberOfInputs);
         }
-        return ev::fromDouble(1.0);
+        uint32_t in = 1, out = 1;
+        workletPorts(node, in, out);
+        return ev::fromDouble(in);
     }, nullptr);
 
     b.accessor("numberOfOutputs", [](Value self_, std::span<const Value>) {
         HostAudioNode* node = hostAudioNodeOf(self_);
         if (!node) return ev::fromDouble(1.0);
-        if (node->nodeType == AudioNodeType::Destination) {
+        if (node->nodeType == AudioNodeType::Destination || node->nodeType == AudioNodeType::MediaStreamDestination) {
             return ev::fromDouble(0.0);
         }
         if (node->nodeType == AudioNodeType::ChannelSplitter) {
             auto* s = reinterpret_cast<HostChannelSplitterNode*>(node);
             return ev::fromDouble(s->numberOfOutputs);
         }
-        return ev::fromDouble(1.0);
+        uint32_t in = 1, out = 1;
+        workletPorts(node, in, out);
+        return ev::fromDouble(out);
     }, nullptr);
 
     // The channel mixing of the node's inputs: kept on the node and followed
@@ -654,6 +660,7 @@ void decorateOscillatorNodeProto(ObjectBuilder& b) {
             HostAudioNode* cur = hostAudioNodeOf(curObj.get());
             if (!cur || std::find(visited.begin(), visited.end(), cur) != visited.end()) continue;
             visited.push_back(cur);
+            if (cur->nodeType == AudioNodeType::AudioWorklet) continue;  // routed below
 
             // Gain, pan and position are live: the path's params go on the
             // voice's LiveSource, which recomputes them whenever one changes
@@ -680,6 +687,7 @@ void decorateOscillatorNodeProto(ObjectBuilder& b) {
             pushConnectedTargets(curObj.get(), queue, when);
         }
 
+        workletSourceStarted(self.get(), osc->live);
         refreshLiveParams(eng->currentTime());
         eng->startVoice(osc->voiceId, when);
         return ev::undefined();

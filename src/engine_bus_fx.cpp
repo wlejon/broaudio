@@ -262,6 +262,11 @@ void Engine::advanceBusGain(Bus& bus, int numFrames)
 
 void Engine::mixChildBus(const BusList& buses, Bus& bus, int numFrames)
 {
+    if (bus.tap) {
+        const size_t n = std::min(static_cast<size_t>(numFrames) * 2, bus.buffer.size());
+        if (bus.tap->availableWrite() >= n) bus.tap->push(bus.buffer.data(), n);
+        return;
+    }
     // Solo gate: a silenced bus contributes neither to its parent nor to
     // its aux send (its effect state still ran, so un-soloing is click-free
     // and tails stay warm).

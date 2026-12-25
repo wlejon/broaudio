@@ -74,6 +74,10 @@ void setPathResolver(std::function<std::string(const std::string&)> resolver);
 /// it; the node goes when the element does. Unset, there are no such elements.
 void setMediaElementOutput(std::function<std::shared_ptr<MediaElementOutput>(bronze::Value element)> of);
 
+/// The same for createMediaStreamSource and a MediaStream that the host plays.
+/// Null for the microphone's stream, which the engine has itself.
+void setMediaStreamOutput(std::function<std::shared_ptr<MediaElementOutput>(bronze::Value stream)> of);
+
 // ---- Access -----------------------------------------------------------------
 //
 // Which files a program may touch is the host's decision, not broaudio's:

@@ -8,6 +8,7 @@ set(BROAUDIO_API_SOURCES
     host_audio_param.cpp
     host_audio_live.cpp
     host_audio_media_element.cpp
+    host_audio_media_stream.cpp
     host_audio_spatial.cpp
     host_audio_buffer.cpp
     host_audio_dsp.cpp
@@ -34,6 +35,11 @@ set(BROAUDIO_API_SOURCES
     host_audio_ear_decompose.cpp
     host_audio_synth_graph.cpp
     host_audio_verified_dsp.cpp
+    host_audio_worklet.cpp
+    host_audio_worklet_mixer.cpp
+    host_audio_worklet_realm.cpp
+    host_audio_worklet_route.cpp
+    host_audio_worklet_thread.cpp
     native_mic.cpp
 )
 

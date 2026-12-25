@@ -28,12 +28,17 @@ struct MicFeed {
     broaudio::MicTapId tap = broaudio::kInvalidMicTapId;
 };
 
+struct StateStep {
+    ev::Persistent context, promise;
+    std::string state;
+};
+
 struct LiveRegistry {
     std::vector<std::weak_ptr<LiveContext>> contexts;
     std::vector<PlayingHold> playing;
     std::vector<MicFeed> mics;
     std::vector<std::pair<ev::Persistent, std::string>> queuedEvents;
-    std::vector<ev::Persistent> starting;
+    std::vector<StateStep> steps;
 };
 
 // Per thread, like every JS value the holds root. Deliberately leaked: a
@@ -92,10 +97,25 @@ void LiveOutput::discard(int64_t frames) {
     }
 }
 
+double LiveOutput::now() {
+    if (!paused()) {
+        const double lag = static_cast<double>(lag_.load(std::memory_order_acquire)) / engine_.sampleRate();
+        seen_ = std::max(seen_, engine_.currentTime() - lag);
+    }
+    return seen_;
+}
+
+void LiveOutput::pause(bool paused) {
+    now();
+    paused_.store(paused, std::memory_order_release);
+}
+
 void LiveOutput::render(float* stereo, int frames, uint64_t start) {
+    const int64_t lag = lag_.load(std::memory_order_relaxed);
+    if (paused_.load(std::memory_order_acquire)) return lag_.store(lag + frames, std::memory_order_release);
     const int driver = driver_.load(std::memory_order_acquire);
     if (driver != kWorklet) {
-        const int64_t first = static_cast<int64_t>(start), end = first + frames;
+        const int64_t first = static_cast<int64_t>(start) - lag, end = first + frames;
         if (renderer_->frame - queued() != first) {
             // The beginning, or time the graph was not asked for: its clock is
             // the engine's.
@@ -192,16 +212,26 @@ LiveContextRef liveContextOf(Value context) {
     return c ? c->live : nullptr;
 }
 
-bool otherLiveContexts(const LiveContextRef& than) {
+bool anyLiveContext() {
     bool any = false;
-    forEachContext([&](LiveContext& c) { any = any || &c != than.get(); });
+    forEachContext([&](LiveContext&) { any = true; });
     return any;
+}
+
+void LiveContext::pause(bool paused) {
+    if (output) output->pause(paused);
+    // The engine is every context's: it rests when none of them runs.
+    bool running = false;
+    forEachContext([&](LiveContext& c) { running = running || (c.output && !c.output->paused()); });
+    if (auto* e = getAudioEngine()) e->setMasterPaused(!running);
 }
 
 LiveContextRef openLiveContext() {
     auto c = std::make_shared<LiveContext>();
     auto* e = getAudioEngine();
-    c->graph = std::make_unique<AudioGraph>(e ? e->sampleRate() : 48000, nullptr);
+    c->graph = std::make_unique<AudioGraph>(e ? e->sampleRate() : 48000, true, [live = c.get()] {
+        return live->output ? live->output->now() : 0.0;
+    });
     c->graph->destination()->edit().channelCountMode = NodeSettings::kModeExplicit;  // stereo
     if (e) {
         c->output = std::make_shared<LiveOutput>(*e, c->graph->renderer());
@@ -214,6 +244,7 @@ LiveContextRef openLiveContext() {
 void closeLiveContext(const LiveContextRef& live) {
     if (!live || live->graph->closed) return;
     live->graph->closed = true;
+    if (live->output) live->output->pause(true);
     if (auto* e = existingAudioEngine(); e && live->output) e->removeGraphSource(live->output.get());
 }
 
@@ -252,18 +283,31 @@ void tickLiveParams() {
         return true;
     });
 
-    for (const ev::Persistent& context : std::exchange(r.starting, {})) {
-        HostAudioContext* c = hostAudioContextOf(context.get());
-        if (!c || !c->starting || c->state != "suspended") continue;
-        c->starting = false;
-        c->state = "running";
-        queueTargetEvent(context.get(), "statechange");
-    }
-
     // Handlers run JS, which may start another source or queue another event:
     // take what there is out first.
     auto queued = std::exchange(r.queuedEvents, {});
     for (auto& [target, type] : queued) dispatchTargetEvent(target.get(), type.c_str(), ev::undefined());
+
+    // One a tick for each context, so that a program sees every state it goes
+    // through; its event is the next tick's, after the promise's handlers.
+    std::vector<const HostAudioContext*> changed;
+    std::vector<StateStep> later;
+    for (StateStep& s : std::exchange(r.steps, {})) {
+        HostAudioContext* c = hostAudioContextOf(s.context.get());
+        if (std::find(changed.begin(), changed.end(), c) != changed.end()) {
+            later.push_back(std::move(s));
+            continue;
+        }
+        changed.push_back(c);
+        if (!c || c->state == "closed") {
+            ev::Persistent error(hostMakeDomError("InvalidStateError", "the context was closed"));
+            if (ev::isObject(s.promise.get())) ev::rejectPromise(s.promise.get(), error.get());
+            continue;
+        }
+        if (std::exchange(c->state, s.state) != s.state) queueTargetEvent(s.context.get(), "statechange");
+        if (ev::isObject(s.promise.get())) ev::resolvePromise(s.promise.get(), ev::undefined());
+    }
+    r.steps = std::move(later);
 
     std::vector<ev::Persistent> ended;
     std::erase_if(r.playing, [&](PlayingHold& h) {
@@ -276,7 +320,9 @@ void tickLiveParams() {
     for (auto& node : ended) dispatchTargetEvent(node.get(), "ended", ev::undefined());
 }
 
-void startOnNextTick(Value context) { registry().starting.emplace_back(context); }
+void changeStateOnTick(Value context, const char* state, Value promise) {
+    registry().steps.push_back(StateStep{ev::Persistent(context), ev::Persistent(promise), state});
+}
 
 void queueTargetEvent(Value target, const char* type) {
     registry().queuedEvents.emplace_back(ev::Persistent(target), type);
@@ -286,7 +332,7 @@ void shutdownLiveGraphs() {
     auto& r = registry();
     r.playing.clear();
     r.queuedEvents.clear();
-    r.starting.clear();
+    r.steps.clear();
     shutdownScriptProcessors();
     if (auto* e = existingAudioEngine()) {
         for (const MicFeed& m : r.mics) e->removeMicTap(m.tap);

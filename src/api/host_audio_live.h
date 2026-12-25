@@ -43,6 +43,12 @@ public:
 
     void render(float* stereo, int frames, uint64_t start) override;
 
+    // JS thread. The context's clock, which stands still while it is paused, and
+    // is the engine's less what it stood still for.
+    double now();
+    void pause(bool paused);
+    bool paused() const { return paused_.load(std::memory_order_relaxed); }
+
     // JS thread. The worklet's thread renders from now on; where no device
     // calls back, `inlineScope`'s does when asked.
     void handOver();
@@ -64,6 +70,9 @@ private:
     const broaudio::Engine& engine_;
     const std::shared_ptr<Renderer> renderer_;
     SampleRing ring_{size_t{32768}};
+    std::atomic<bool> paused_{false};
+    std::atomic<int64_t> lag_{0};  // frames not rendered for that
+    double seen_ = 0.0;            // now() never goes back
     std::atomic<int> driver_{kCallback};
     std::weak_ptr<WorkletScope> inline_;  // renderBlock()'s thread is the JS thread
     // Frames the callback went without; how many of them renderAhead() has
@@ -76,6 +85,7 @@ private:
 struct LiveContext {
     std::unique_ptr<AudioGraph> graph;
     std::shared_ptr<LiveOutput> output;
+    void pause(bool paused);
 };
 
 // An AudioContext's; null for anything else.

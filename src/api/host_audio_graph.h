@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -101,14 +102,13 @@ using GraphNodeRef = std::shared_ptr<GraphNode>;
 
 class AudioGraph {
 public:
-    // `clock`: an offline context's time; null for a live one, which has the
-    // engine's.
-    AudioGraph(double sampleRate, std::shared_ptr<const double> clock);
+    // `clock`: the context's time in seconds.
+    AudioGraph(double sampleRate, bool live, std::function<double()> clock);
     ~AudioGraph();
     AudioGraph(const AudioGraph&) = delete;
     AudioGraph& operator=(const AudioGraph&) = delete;
 
-    bool live() const { return clock_ == nullptr; }
+    bool live() const { return live_; }
     double sampleRate() const { return renderer_->sampleRate(); }
     double now() const;
     const std::shared_ptr<Renderer>& renderer() const { return renderer_; }
@@ -166,7 +166,8 @@ private:
     std::unique_ptr<Plan> makePlan();
 
     std::shared_ptr<Renderer> renderer_;
-    std::shared_ptr<const double> clock_;
+    const bool live_;
+    const std::function<double()> clock_;
     std::vector<GraphNodeRef> nodes_;  // the destination and the listener first, then as made
     std::vector<ParamRef> dirtyParams_;
     ListenerParams listener_;

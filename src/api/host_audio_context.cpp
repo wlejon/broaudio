@@ -1,4 +1,4 @@
-#include "host_audio_internal.h"
+#include "host_audio_live.h"
 #include "host_audio_synth_graph.h"
 #include "host_audio_verified_dsp.h"
 #include <broaudio/capture_gate.h>
@@ -21,6 +21,16 @@ static Value rejectedPromise(const char* name, const char* message) {
     ev::Persistent p(ev::createPromise());
     ev::Persistent err(hostMakeDomError(name, message));
     ev::rejectPromise(p.get(), err.get());
+    return p.get();
+}
+
+// suspend() and resume(): the graph stops or goes on at once, `state` and the
+// promise follow on the tick.
+static Value setRunning(Value contextValue, HostAudioContext& ctx, bool running) {
+    ev::Persistent context(contextValue);
+    ctx.live->pause(!running);
+    ev::Persistent p(ev::createPromise());
+    changeStateOnTick(context.get(), running ? "running" : "suspended", p.get());
     return p.get();
 }
 
@@ -54,14 +64,13 @@ Value makeAudioContextValue(Value options) {
     checkContextOptions(options);
     auto* ctx = new HostAudioContext();
     ctx->live = openLiveContext();
-    auto* e = getAudioEngine();
-    if (e) e->setMasterPaused(false);
+    ctx->live->pause(false);
     ObjectBuilder b(g_audioContextClass.make(ctx, hostAudioContextDtor));
 
     b.set("destination", makeDestinationNodeValue(b.get()));
     b.set("listener", makeListenerValue(*contextGraph(b.get())));
     b.set("onstatechange", ev::null());
-    startOnNextTick(b.get());
+    changeStateOnTick(b.get(), "running", ev::undefined());
     return b.get();
 }
 
@@ -211,9 +220,9 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
 
 void decorateAudioContextProto(ObjectBuilder& b) {
     // 1. Properties
-    b.accessor("currentTime", [](Value, std::span<const Value>) {
-        auto* e = getAudioEngine();
-        return ev::fromDouble(e ? e->currentTime() : 0.0);
+    b.accessor("currentTime", [](Value self, std::span<const Value>) {
+        const AudioGraph* g = contextGraph(self);
+        return ev::fromDouble(g ? g->now() : 0.0);
     }, nullptr);
 
     b.accessor("sampleRate", [](Value, std::span<const Value>) {
@@ -363,31 +372,13 @@ void decorateAudioContextProto(ObjectBuilder& b) {
     b.def("suspend", 0, [](Value self_, std::span<const Value>) {
         HostAudioContext* ctx = hostAudioContextOf(self_);
         if (!ctx || ctx->state == "closed") return rejectedPromise("InvalidStateError", "suspend: the context is closed");
-        // (One still starting is not to start.)
-        const bool sounds = std::exchange(ctx->starting, false) || ctx->state != "suspended";
-        if (ctx->state != "suspended") {
-            ctx->state = "suspended";
-            queueTargetEvent(self_, "statechange");
-        }
-        if (auto* e = getAudioEngine(); e && sounds) e->setMasterPaused(true);
-        ev::Persistent p{ev::createPromise()};
-        ev::resolvePromise(p.get(), ev::undefined());
-        return p.get();
+        return setRunning(self_, *ctx, false);
     });
 
     b.def("resume", 0, [](Value self_, std::span<const Value>) {
         HostAudioContext* ctx = hostAudioContextOf(self_);
         if (!ctx || ctx->state == "closed") return rejectedPromise("InvalidStateError", "resume: the context is closed");
-        ctx->starting = false;
-        if (ctx->state != "running") {
-            ctx->state = "running";
-            queueTargetEvent(self_, "statechange");
-            auto* e = getAudioEngine();
-            if (e) e->setMasterPaused(false);
-        }
-        ev::Persistent p{ev::createPromise()};
-        ev::resolvePromise(p.get(), ev::undefined());
-        return p.get();
+        return setRunning(self_, *ctx, true);
     });
 
     b.def("close", 0, [](Value self_, std::span<const Value>) {
@@ -399,9 +390,7 @@ void decorateAudioContextProto(ObjectBuilder& b) {
             closeAudioWorklet(self_);
             ctx = hostAudioContextOf(self_);
             closeLiveContext(ctx->live);
-            // The engine is every context's: it rests with the last.
-            auto* e = getAudioEngine();
-            if (e && !otherLiveContexts(ctx->live)) {
+            if (auto* e = getAudioEngine(); e && !anyLiveContext()) {
                 e->stopMicCapture();
                 e->stopRecording();
                 e->setMasterPaused(true);

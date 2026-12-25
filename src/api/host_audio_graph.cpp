@@ -50,8 +50,9 @@ NodeSettings& GraphNode::edit() {
 
 // ---- AudioGraph -----------------------------------------------------------------
 
-AudioGraph::AudioGraph(double sampleRate, std::shared_ptr<const double> clock)
-    : renderer_(std::make_shared<Renderer>(sampleRate, clock == nullptr)),
+AudioGraph::AudioGraph(double sampleRate, bool live, std::function<double()> clock)
+    : renderer_(std::make_shared<Renderer>(sampleRate, live)),
+      live_(live),
       clock_(std::move(clock)),
       self_(std::make_shared<AudioGraph*>(this)) {
     add(std::make_shared<RenderNode>(AudioNodeType::Destination, 1, 0));
@@ -72,11 +73,7 @@ AudioGraph::~AudioGraph() {
     }
 }
 
-double AudioGraph::now() const {
-    if (clock_) return *clock_;
-    auto* e = existingAudioEngine();
-    return e ? e->currentTime() : 0.0;
-}
+double AudioGraph::now() const { return clock_(); }
 
 GraphNodeRef AudioGraph::add(std::shared_ptr<RenderNode> render, std::vector<ParamRef> params) {
     auto n = std::make_shared<GraphNode>();

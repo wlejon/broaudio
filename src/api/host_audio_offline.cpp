@@ -216,7 +216,7 @@ Value constructOfflineContext(std::span<const Value> a) {
     auto* c = new HostOfflineContext();
     c->channels = static_cast<int>(channels);
     c->length = static_cast<int64_t>(length);
-    c->graph = std::make_unique<AudioGraph>(std::floor(rate), c->clock);
+    c->graph = std::make_unique<AudioGraph>(std::floor(rate), false, [clock = c->clock] { return *clock; });
     NodeSettings& heard = c->graph->destination()->edit();
     heard.channelCount = static_cast<uint32_t>(channels);
     heard.channelCountMode = NodeSettings::kModeExplicit;

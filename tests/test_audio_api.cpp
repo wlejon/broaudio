@@ -298,12 +298,6 @@ static void test_graph_script() {
             // Test 6: AudioContext lifecycle & state tracking
             // Turns to "running" on the next tick, so that a listener can be there for it.
             if (ctx.state !== "suspended") throw new Error("AudioContext initial state should be suspended, got: " + ctx.state);
-            ctx.resume();
-            if (ctx.state !== "running") throw new Error("AudioContext state after the first resume should be running, got: " + ctx.state);
-            ctx.suspend();
-            if (ctx.state !== "suspended") throw new Error("AudioContext state after suspend should be suspended, got: " + ctx.state);
-            ctx.resume();
-            if (ctx.state !== "running") throw new Error("AudioContext state after resume should be running, got: " + ctx.state);
             const closePromise = ctx.close();
             if (ctx.state !== "closed") throw new Error("AudioContext state after close should be closed, got: " + ctx.state);
             if (!(closePromise instanceof Promise)) throw new Error("close() must return a Promise");

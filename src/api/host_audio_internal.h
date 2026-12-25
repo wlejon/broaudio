@@ -55,7 +55,6 @@ inline constexpr uint32_t kHostMediaStreamTag        = 0x4D535452u; // 'MSTR'
 struct HostAudioContext {
     uint32_t tag = kHostAudioContextTag;
     std::string state = "suspended";
-    bool starting = true;  // to be 'running' on the next tick (host_audio_live.cpp)
     LiveContextRef live;
     ~HostAudioContext();
 };
@@ -114,7 +113,7 @@ int contextSampleRate(Value context);
 LiveContextRef openLiveContext();
 void closeLiveContext(const LiveContextRef& live);
 // Whether another AudioContext is open.
-bool otherLiveContexts(const LiveContextRef& than);
+bool anyLiveContext();
 // A source of a live graph that has begun: it counts as playing, and its JS
 // node is held, as Web Audio keeps a playing source alive, until it has ended;
 // then `ended` is fired at it. Nothing for an offline graph's.
@@ -202,8 +201,9 @@ void dispatchTargetEvent(Value target, const char* type, Value event);
 // EventTarget members of AudioNode and AudioContext).
 void decorateEventTargetMembers(ObjectBuilder& b);
 void inheritEventTarget(HostClass& cls);
-// Turns `context`, new, to 'running' on the next tick.
-void startOnNextTick(Value context);
+// On the next tick `state` is the context's, its `statechange` is due and
+// `promise` resolves. Without a promise: the start of a new one.
+void changeStateOnTick(Value context, const char* state, Value promise);
 // Fire `type` at `target` on the next tick (tickLiveParams), as the context's
 // statechange is queued after the change it reports.
 void queueTargetEvent(Value target, const char* type);

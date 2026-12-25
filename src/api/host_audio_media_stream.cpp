@@ -40,7 +40,9 @@ Value makeSource(Value contextValue, Value streamValue) {
     }
     if (outputOf()) {
         if (std::shared_ptr<MediaElementOutput> out = outputOf()(stream.get())) {
-            return makeOutputSourceNodeValue(context.get(), std::move(out), g_mediaStreamAudioSourceNodeClass);
+            ObjectBuilder b(makeOutputSourceNodeValue(context.get(), std::move(out), g_mediaStreamAudioSourceNodeClass));
+            b.set("mediaStream", stream.get());
+            return b.get();
         }
     }
     auto render = std::make_shared<RenderNode>(AudioNodeType::MediaStreamSource, 0, 1);

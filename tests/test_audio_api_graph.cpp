@@ -23,6 +23,9 @@ using Value = bronze::Value;
 static thread_local bool t_counting = false;
 static std::atomic<int> g_allocations{0};
 
+// Not on Windows: bronze's shared runtime hands out blocks its callers delete, so
+// the two have one operator new between them (brass::fast_new).
+#ifndef _WIN32
 void* operator new(std::size_t n) {
     if (t_counting) g_allocations.fetch_add(1);
     if (void* p = std::malloc(n ? n : 1)) return p;
@@ -30,6 +33,7 @@ void* operator new(std::size_t n) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 static const char* kPrelude = R"JS(
     globalThis.expect = function (cond, what) { if (!cond) throw new Error(what); };

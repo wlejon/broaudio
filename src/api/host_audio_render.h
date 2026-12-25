@@ -120,7 +120,7 @@ struct ParamSegment {
 ParamSegment paramSegmentAt(float value, const std::vector<ParamTimelineEvent>& events, double t);
 
 struct RenderParam {
-    float value = 0.0f, minValue = -3.402823466e+38f, maxValue = 3.402823466e+38f;
+    float value = 0.0f, defaultValue = 0.0f, minValue = -3.402823466e+38f, maxValue = 3.402823466e+38f;
     bool kRate = false;
     std::unique_ptr<const std::vector<ParamTimelineEvent>> events;  // null: `value` alone
     float last = 0.0f;  // at the end of the last quantum
@@ -257,6 +257,7 @@ struct RenderNode {
     double played = 0.0;
     bool begun = false;
     bool finished = false;
+    bool looping = false;   // a buffer source has reached its loop
     int channelsSeen = 0;     // of `storage`, in use
     int64_t written = 0;      // to the delay line
     int linePos = 0;

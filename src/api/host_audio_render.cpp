@@ -124,9 +124,9 @@ ParamSegment paramSegmentAt(float value, const std::vector<ParamTimelineEvent>& 
         s.t1 = e.time;
         s.v1 = e.value;
         if (s.t1 <= s.t0) s.v0 = e.value;
-        else if (e.type == ParamEventType::ExponentialRamp && s.v0 > 0.0f && s.v1 > 0.0f)
-            s.kind = ParamSegment::Kind::Exponential;
-        else s.kind = ParamSegment::Kind::Linear;
+        else if (e.type == ParamEventType::LinearRamp) s.kind = ParamSegment::Kind::Linear;
+        else if (s.v0 * s.v1 > 0.0f) s.kind = ParamSegment::Kind::Exponential;
+        // (Between 0 or two signs there is no such ramp: it stays, then jumps.)
     }
     s.until = e.time;
     return s;
@@ -178,7 +178,10 @@ bool Renderer::paramValues(const PlanNode& n, size_t i, bool smooth, float* out)
         mixInto(mono_, sum_, false);
     }
     const float* m = sum_.channel(0);
-    for (int f = 0; f < kRenderQuantum; ++f) out[f] = clamped(out[f] + (p.kRate ? m[0] : m[f]));
+    for (int f = 0; f < kRenderQuantum; ++f) {
+        const float v = out[f] + (p.kRate ? m[0] : m[f]);
+        out[f] = clamped(std::isnan(v) ? p.defaultValue : v);
+    }
     return constant && (p.kRate || sum_.silent);
 }
 

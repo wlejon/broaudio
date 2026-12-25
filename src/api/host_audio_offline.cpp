@@ -97,6 +97,27 @@ void scheduleRender(const ev::Persistent& ctx) {
     queueJob([target]() { renderStep(target); });
 }
 
+// `ended` for the sources that have played to their end, each as a job of its own.
+void fireEnded(const ev::Persistent& ctx) {
+    ev::Persistent playing(ev::getProperty(ctx.get(), "_playing"));
+    if (!ev::isObject(playing.get())) return;
+    const uint32_t count = saturateU32(ev::toDouble(ev::getProperty(playing.get(), "length")));
+    ev::Persistent on(ev::makeArray());
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        ev::Persistent source(ev::getElement(playing.get(), i));
+        const HostAudioNode* n = hostAudioNodeOf(source.get());
+        if (!n) continue;
+        if (!n->node->render->ended.load(std::memory_order_acquire)) {
+            ev::setElement(on.get(), kept++, source.get());
+            continue;
+        }
+        n->node->playing = false;
+        queueJob([source]() { dispatchTargetEvent(source.get(), "ended", ev::undefined()); });
+    }
+    ev::setProperty(ctx.get(), "_playing", on.get());
+}
+
 void renderStep(const ev::Persistent& ctx) {
     HostOfflineContext* c = offlineContextOf(ctx.get());
     if (!c || c->state != "running") return;
@@ -111,6 +132,8 @@ void renderStep(const ev::Persistent& ctx) {
         scope->runSync([&](WorkletRealm& realm) { renderQuanta(*c, end, &realm); });
     renderQuanta(*c, end, nullptr);
     c->graph->tick();
+    fireEnded(ctx);
+    c = offlineContextOf(ctx.get());
     if (c->frame < c->length) {
         // At a suspend(time): suspended until resume(), its promise resolved.
         const int64_t frame = c->frame;
@@ -280,6 +303,20 @@ void decorateOfflineContextProto(ObjectBuilder& b) {
 }
 
 }  // namespace
+
+// Held by its context, in a list the collector sees: one that is never rendered
+// keeps nothing alive but itself.
+void holdOfflineSource(Value object) {
+    ev::Persistent source(object), context(ev::getProperty(source.get(), "context"));
+    if (!offlineContextOf(context.get())) return;
+    ev::Persistent playing(ev::getProperty(context.get(), "_playing"));
+    if (!ev::isObject(playing.get())) {
+        playing.set(ev::makeArray());
+        ev::setProperty(context.get(), "_playing", playing.get());
+    }
+    const uint32_t count = saturateU32(ev::toDouble(ev::getProperty(playing.get(), "length")));
+    ev::setElement(playing.get(), count, source.get());
+}
 
 AudioGraph* offlineContextGraph(Value context) {
     const HostOfflineContext* c = offlineContextOf(context);

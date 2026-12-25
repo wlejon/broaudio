@@ -68,7 +68,7 @@ static void test_destination_is_a_node() {
             throw new Error("maxChannelCount should not be an own property");
 
         // AudioNode's base surface reads through.
-        if (dest.numberOfOutputs !== 0)
+        if (dest.numberOfOutputs !== 1)
             throw new Error("destination numberOfOutputs: " + dest.numberOfOutputs);
         if (dest.numberOfInputs !== 1)
             throw new Error("destination numberOfInputs: " + dest.numberOfInputs);

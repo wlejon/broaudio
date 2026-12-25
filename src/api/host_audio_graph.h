@@ -49,6 +49,8 @@ struct HostAudioParam {
     // The time a schedule call counts as "now".
     double now() const;
     float evaluate(double t) const;
+    // The events are whole and in range already: the binding checks what a script gives.
+    void requireOutsideCurves(double time) const;
     void addSetValue(float val, double startTime);
     void addLinearRamp(float val, double endTime);
     void addExponentialRamp(float val, double endTime);

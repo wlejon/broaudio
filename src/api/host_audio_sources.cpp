@@ -20,12 +20,7 @@ HostClass g_constantSourceNodeClass;
 
 constexpr float kMostDetune = 153600.0f;  // where 2^(detune / 1200) leaves a float
 
-double timeArg(std::span<const Value> a, size_t i, const char* what) {
-    if (!hasArg(a, i)) return 0.0;
-    const double t = numAt(a, i);
-    if (!(t >= 0.0)) ev::throwRangeError(std::string(what) + " must be a non-negative number");
-    return t;
-}
+double timeArg(std::span<const Value> a, size_t i, const char* what) { return hasArg(a, i) ? timeAt(a, i, what) : 0.0; }
 
 HostAudioNode* scheduledOf(Value v) {
     HostAudioNode* n = hostAudioNodeOf(v);
@@ -104,8 +99,7 @@ void decorateOscillator(ObjectBuilder& b) {
 
 HostAudioNode* bufferSourceOf(Value v) { return nodeOfKind(v, AudioNodeType::BufferSource); }
 
-// The buffer's contents are taken when it plays: at start(), or when it is
-// given to a source already started.
+// The buffer's contents are taken at start(); one given after that is not played.
 Value setSourceBuffer(Value self, std::span<const Value> a) {
     HostAudioNode* n = bufferSourceOf(self);
     if (!n) return ev::undefined();
@@ -117,7 +111,6 @@ Value setSourceBuffer(Value self, std::span<const Value> a) {
     if (!clear && ev::isObject(ev::getProperty(source.get(), "_buffer"))) {
         return throwInvalidStateError("AudioBufferSourceNode.buffer: a source is given its buffer once");
     }
-    if (started(*n)) n->node->edit().pcm = clear ? nullptr : bufferPcm(a[0]);
     ev::setProperty(source.get(), "_buffer", clear ? ev::null() : a[0]);
     return ev::undefined();
 }
@@ -195,7 +188,7 @@ Value makeOscillatorNodeValue(Value context, Value options) {
             const Value arg = wave.get();
             setPeriodicWave(node.get(), std::span<const Value>(&arg, 1));
         } else if (ev::isString(type.get())) {
-            ev::setProperty(node.get(), "type", type.get());
+            if (const ev::CallResult r = ev::assignProperty(node.get(), "type", type.get()); r.thrown) ev::throwValue(r.value);
         }
     }
     return node.get();

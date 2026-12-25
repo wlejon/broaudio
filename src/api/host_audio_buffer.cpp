@@ -106,7 +106,7 @@ void decorateAudioBufferProto(ObjectBuilder& b) {
         if (!buf) return ev::undefined();
         int ch = i32At(a, 0);
         if (ch < 0 || ch >= buf->numberOfChannels) {
-            return ev::throwRangeError("AudioBuffer.getChannelData: channel index out of range");
+            return throwDomException("IndexSizeError", "AudioBuffer.getChannelData: channel index out of range");
         }
         // The cached view, unless its buffer was detached (transferred):
         // then a fresh view is made from the host copy.
@@ -130,17 +130,19 @@ void decorateAudioBufferProto(ObjectBuilder& b) {
 
     b.def("copyFromChannel", 3, [](Value thisValue, std::span<const Value> a) -> Value {
         HostAudioBuffer* buf = hostAudioBufferOf(thisValue);
-        if (!buf || a.size() < 2) return ev::undefined();
+        if (!buf) return ev::undefined();
+        if (a.size() < 2) return ev::throwTypeError("AudioBuffer.copyFromChannel: 2 arguments required");
         if (!isFloat32Array(a[0])) {
             throwArrayTypeError(a[0], "AudioBuffer.copyFromChannel: destination", "a Float32Array");
             return ev::undefined();
         }
-        int ch = i32At(a, 1);
-        int startInChannel = a.size() >= 3 ? i32At(a, 2) : 0;
-        if (ch < 0 || ch >= buf->numberOfChannels || startInChannel < 0 ||
-            startInChannel >= buf->length) {
-            return ev::undefined();
+        const int ch = i32At(a, 1);
+        if (ch < 0 || ch >= buf->numberOfChannels) {
+            return throwDomException("IndexSizeError", "AudioBuffer: channel index out of range");
         }
+        // (An unsigned long: a negative one is far past the end.)
+        const int startInChannel = a.size() >= 3 ? i32At(a, 2) : 0;
+        if (startInChannel < 0 || startInChannel >= buf->length) return ev::undefined();
 
         // A getChannelData() view is the channel's live storage (the script
         // may have written into it); fold it into the host copy first.
@@ -171,17 +173,19 @@ void decorateAudioBufferProto(ObjectBuilder& b) {
 
     b.def("copyToChannel", 3, [](Value thisValue, std::span<const Value> a) -> Value {
         HostAudioBuffer* buf = hostAudioBufferOf(thisValue);
-        if (!buf || a.size() < 2) return ev::undefined();
+        if (!buf) return ev::undefined();
+        if (a.size() < 2) return ev::throwTypeError("AudioBuffer.copyToChannel: 2 arguments required");
         if (!isFloat32Array(a[0])) {
             throwArrayTypeError(a[0], "AudioBuffer.copyToChannel: source", "a Float32Array");
             return ev::undefined();
         }
-        int ch = i32At(a, 1);
-        int startInChannel = a.size() >= 3 ? i32At(a, 2) : 0;
-        if (ch < 0 || ch >= buf->numberOfChannels || startInChannel < 0 ||
-            startInChannel >= buf->length) {
-            return ev::undefined();
+        const int ch = i32At(a, 1);
+        if (ch < 0 || ch >= buf->numberOfChannels) {
+            return throwDomException("IndexSizeError", "AudioBuffer: channel index out of range");
         }
+        // (An unsigned long: a negative one is far past the end.)
+        const int startInChannel = a.size() >= 3 ? i32At(a, 2) : 0;
+        if (startInChannel < 0 || startInChannel >= buf->length) return ev::undefined();
 
         if (ev::isTypedArray(a[0])) {
             ev::TypedArrayInfo info = ev::typedArrayInfo(a[0]);
@@ -220,6 +224,15 @@ void decorateAudioBufferProto(ObjectBuilder& b) {
         }
         return ev::undefined();
     });
+}
+
+void requireBufferShape(double channels, double length, double sampleRate) {
+    if (!(channels >= 1.0 && channels <= 32.0)) throwNotSupportedError("AudioBuffer: numberOfChannels must be in 1..32");
+    if (!(length >= 1.0)) throwNotSupportedError("AudioBuffer: length must be positive");
+    if (!(length <= INT32_MAX)) ev::throwRangeError("AudioBuffer: that length is over the limit");
+    if (!(sampleRate >= 3000.0 && sampleRate <= 768000.0)) {
+        throwNotSupportedError("AudioBuffer: sampleRate must be in 3000..768000");
+    }
 }
 
 Value makeAudioBufferValue(int channels, int length, int sampleRate) {
@@ -264,19 +277,14 @@ void installAudioBufferClass() {
             // starts one: the engine is process-global and this constructor
             // also runs in worker realms.
             auto* eng = existingAudioEngine();
-            int length = 0, channels = 1, sampleRate = eng ? eng->sampleRate() : 48000;
-            if (!a.empty() && ev::isObject(a[0])) {
-                // Read the options off a[0] (rooted) each time: a getProperty
-                // may move the object.
-                Value lenV = ev::getProperty(a[0], "length");
-                if (!ev::isUndefined(lenV) && !ev::isObject(lenV)) length = saturateI32(ev::toDouble(lenV));
-                Value chV = ev::getProperty(a[0], "numberOfChannels");
-                if (!ev::isUndefined(chV) && !ev::isObject(chV)) channels = saturateI32(ev::toDouble(chV));
-                Value srV = ev::getProperty(a[0], "sampleRate");
-                if (!ev::isUndefined(srV) && !ev::isObject(srV)) sampleRate = saturateI32(ev::toDouble(srV));
+            if (a.empty() || !ev::isObject(a[0])) return ev::throwTypeError("AudioBuffer: options are required");
+            if (ev::isUndefined(ev::getProperty(a[0], "length"))) {
+                return ev::throwTypeError("AudioBuffer: options.length is required");
             }
-            if (length <= 0) return ev::throwTypeError("AudioBuffer: length must be positive");
-            return makeAudioBufferValue(channels, length, sampleRate);
+            const double length = numberOption(a[0], "length", 0.0), channels = numberOption(a[0], "numberOfChannels", 1.0),
+                         sampleRate = numberOption(a[0], "sampleRate", eng ? eng->sampleRate() : 48000);
+            requireBufferShape(channels, length, sampleRate);
+            return makeAudioBufferValue(static_cast<int>(channels), static_cast<int>(length), static_cast<int>(sampleRate));
         },
         decorateAudioBufferProto);
 }

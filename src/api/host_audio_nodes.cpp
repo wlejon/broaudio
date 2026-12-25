@@ -5,6 +5,7 @@
 #include "host_audio_internal.h"
 
 #include <string_view>
+#include <string_view>
 #include <utility>
 
 namespace broaudio::api {
@@ -369,7 +370,8 @@ void decorateAudioNodeProto(ObjectBuilder& b) {
     }, nullptr);
     b.accessor("numberOfOutputs", [](Value self, std::span<const Value>) {
         const HostAudioNode* n = hostAudioNodeOf(self);
-        return n ? ev::fromDouble(n->node->render->outputs) : ev::undefined();
+        if (!n) return ev::undefined();
+        return ev::fromDouble(n->kind() == AudioNodeType::Destination ? 1 : n->node->render->outputs);
     }, nullptr);
 
     b.accessor("channelCount", [](Value self, std::span<const Value>) {
@@ -444,14 +446,22 @@ Value asSubclass(Value instance, HostClass& cls, Value nodeValue) {
 
 void applyNodeOptions(Value nodeValue, Value optionsValue, const std::vector<const char*>& members) {
     if (!ev::isObject(optionsValue)) return;
+    static constexpr std::string_view kEnumerations[] = {"type",          "oversample",       "panningModel",
+                                                         "distanceModel", "channelCountMode", "channelInterpretation"};
     ev::Persistent node(nodeValue), options(optionsValue);
     const auto apply = [&](const char* name) {
         ev::Persistent v(ev::getProperty(options.get(), name));
         if (ev::isUndefined(v.get())) return;
         if (const ParamRef p = hostAudioParamRef(ev::getProperty(node.get(), name))) {
-            setAudioParamValue(p, static_cast<float>(ev::toDouble(v.get())));
-        } else {
-            ev::setProperty(node.get(), name, v.get());
+            const Value number = v.get();
+            setAudioParamValue(p, static_cast<float>(finiteAt(std::span<const Value>(&number, 1), 0, name)));
+            return;
+        }
+        if (const ev::CallResult r = ev::assignProperty(node.get(), name, v.get()); r.thrown) ev::throwValue(r.value);
+        // An attribute passes over a name that is none of its enumeration's; an option may not.
+        if (std::ranges::find(kEnumerations, std::string_view(name)) != std::end(kEnumerations) &&
+            ev::toUtf8(ev::getProperty(node.get(), name)) != ev::toUtf8(v.get())) {
+            ev::throwTypeError(std::string("AudioNode options: ") + name + " cannot be '" + ev::toUtf8(v.get()) + "'");
         }
     };
     for (const char* name : members) apply(name);
@@ -469,6 +479,9 @@ void installNodeClass(HostClass& cls, const char* name, Value (*make)(Value cont
     cls.install(name, 1, [&cls, name, make, members = std::move(members)](Value self, std::span<const Value> a) -> Value {
         ev::Persistent instance(self);
         requireGraph(a.empty() ? ev::undefined() : a[0], name);
+        if (hasArg(a, 1) && !ev::isNull(a[1]) && !ev::isObject(a[1])) {
+            return ev::throwTypeError(std::string(name) + ": the options must be an object");
+        }
         ev::Persistent node(make(a[0], a.size() > 1 ? a[1] : ev::undefined()));
         node.set(asSubclass(instance.get(), cls, node.get()));
         applyNodeOptions(node.get(), a.size() > 1 ? a[1] : ev::undefined(), members);

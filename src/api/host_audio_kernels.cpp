@@ -228,15 +228,17 @@ void processBufferSource(RenderNode& n, float playbackRate, float detune, const 
     const int64_t start = s.startTime < 0.0 ? INT64_MAX : frameAt(s.startTime, k.sampleRate);
     const int64_t stop = frameAt(s.stopTime, k.sampleRate);
     if (!n.finished && start != INT64_MAX && stop <= k.frame0) n.finished = true;
+    // Started without a buffer there is nothing to wait for.
+    if (start < k.frame0 + kRenderQuantum && (!s.pcm || s.pcm->frames == 0)) n.finished = true;
     if (n.finished) n.ended.store(true, std::memory_order_release);
-    if (start >= k.frame0 + kRenderQuantum || n.finished || !s.pcm || s.pcm->frames == 0) return out.setSilent(1);
+    if (start >= k.frame0 + kRenderQuantum || n.finished) return out.setSilent(1);
     const PcmData& data = *s.pcm;
     const int channels = static_cast<int>(data.channels.size());
     out.setSilent(channels);
     out.silent = false;
     const double len = static_cast<double>(data.frames);
-    // The playhead moves this many buffer frames an output frame.
-    const double rate = std::clamp(playbackRate * std::pow(2.0, detune / 1200.0), 0.0, 1024.0) * data.rate / k.sampleRate;
+    // The playhead moves this many buffer frames an output frame, backwards too.
+    const double rate = std::clamp(playbackRate * std::pow(2.0, detune / 1200.0), -1024.0, 1024.0) * data.rate / k.sampleRate;
     double loopStart = 0.0, loopEnd = len;
     if (s.loop && s.loopStart >= 0.0 && s.loopEnd > 0.0 && s.loopStart < s.loopEnd) {
         loopStart = std::min(s.loopStart * data.rate, len);
@@ -264,27 +266,36 @@ void processBufferSource(RenderNode& n, float playbackRate, float detune, const 
             n.begun = true;
             n.phase = std::min(s.startOffset * data.rate, len) +
                       (f == start ? std::max(0.0, static_cast<double>(start) - s.startTime * k.sampleRate) * rate : 0.0);
-            if (s.loop && n.phase >= loopEnd) n.phase = loopStart;
+            if (s.loop && rate >= 0.0 && n.phase >= loopEnd) n.phase = loopStart;
         }
         double pos = n.phase;
         if (s.loop) {
-            if (pos >= loopEnd) pos = loopStart + std::fmod(pos - loopStart, loopEnd - loopStart);
-        } else if (pos >= len) {
-            n.finished = true;
-            break;
+            // It goes round once it is within the loop, from either side.
+            n.looping = n.looping || (pos >= loopStart && pos < loopEnd) || (rate >= 0.0 ? pos >= loopEnd : pos < loopStart);
+            if (n.looping && (pos < loopStart || pos >= loopEnd)) {
+                const double around = loopEnd - loopStart;
+                pos = std::max(loopStart, pos - std::floor((pos - loopStart) / around) * around);
+                if (pos >= loopEnd) pos = loopStart;  // a hair below the start rounds up to the end
+            }
+        } else {
+            n.looping = false;
+            if (rate >= 0.0 ? pos >= len : pos < 0.0) {
+                n.finished = true;
+                break;
+            }
         }
         at[i] = static_cast<int64_t>(pos);
         frac[i] = pos - static_cast<double>(at[i]);
         next[i] = at[i] + 1;
         if (s.loop && static_cast<double>(next[i]) >= loopEnd) next[i] = static_cast<int64_t>(loopStart);
         n.phase = pos + rate;
-        n.played += rate;
+        n.played += std::abs(rate);
     }
     for (int c = 0; c < channels; ++c) {
         const std::vector<float>& ch = data.channels[static_cast<size_t>(c)];
         float* o = out.channel(c);
         for (int i = from; i < to; ++i) {
-            const double a = ch[static_cast<size_t>(at[i])];
+            const double a = at[i] < static_cast<int64_t>(data.frames) ? ch[static_cast<size_t>(at[i])] : 0.0;
             const double b = next[i] < static_cast<int64_t>(data.frames) ? ch[static_cast<size_t>(next[i])] : 0.0;
             o[i] = static_cast<float>(a + (b - a) * frac[i]);
         }

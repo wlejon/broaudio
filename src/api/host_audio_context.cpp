@@ -93,12 +93,12 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
     });
 
     b.def("createBuffer", 3, [](Value self_, std::span<const Value> a) {
-        int ch = a.size() >= 1 ? i32At(a, 0) : 1;
-        int len = a.size() >= 2 ? i32At(a, 1) : 0;
-        // A buffer plays at its own rate, so a missing rate is the context's
-        // (no resampling), not a fixed 44100.
-        int sr = hasArg(a, 2) ? i32At(a, 2) : contextSampleRate(self_);
-        return makeAudioBufferValue(ch, len, sr);
+        if (a.size() < 2) ev::throwTypeError("createBuffer: 3 arguments required");
+        // A missing rate is the context's.
+        const double channels = numAt(a, 0), length = numAt(a, 1);
+        const double rate = hasArg(a, 2) ? numAt(a, 2) : contextSampleRate(self_);
+        requireBufferShape(channels, length, rate);
+        return makeAudioBufferValue(static_cast<int>(channels), static_cast<int>(length), static_cast<int>(rate));
     });
 
     // decodeAudioData
@@ -740,12 +740,11 @@ void decorateAudioContextProto(ObjectBuilder& b) {
 }
 
 void installAudioGlobals() {
-    // 1. AudioContext and webkitAudioContext
+    // 1. AudioContext
     g_audioContextClass.install(
         "AudioContext", 0,
         [](Value, std::span<const Value>) { return makeAudioContextValue(); },
         decorateAudioContextProto);
-    g_audioContextClass.alias("webkitAudioContext");
 
     // 2. The nodes, their params and AudioBuffer
     installAudioNodeGlobals();

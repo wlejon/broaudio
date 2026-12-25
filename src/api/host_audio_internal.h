@@ -86,7 +86,7 @@ struct HostAudioParamHandle {
     ParamRef param;
 
     double valueGet() const noexcept;
-    void valueSet(double v) noexcept;
+    void valueSet(double v);
     double defaultValueGet() const noexcept { return param ? static_cast<double>(param->defaultValue) : 1.0; }
     double minValueGet() const noexcept { return param ? static_cast<double>(param->minValue) : static_cast<double>(-3.4e38f); }
     double maxValueGet() const noexcept { return param ? static_cast<double>(param->maxValue) : static_cast<double>(3.4e38f); }
@@ -117,6 +117,8 @@ bool otherLiveContexts(const LiveContextRef& than);
 // node is held, as Web Audio keeps a playing source alive, until it has ended;
 // then `ended` is fired at it. Nothing for an offline graph's.
 void holdPlayingSource(const GraphNodeRef& node, Value object);
+// The same for an offline context's, which holds its own (host_audio_offline.cpp).
+void holdOfflineSource(Value object);
 // The microphone's captured frames into `node`'s input, until it is gone.
 void feedFromMic(const GraphNodeRef& node);
 // Every live graph's changes to its renderer now, whether or not this turn of
@@ -143,9 +145,9 @@ struct HostPeriodicWave {
 
 struct HostAnalyserNode : HostAudioNode {
     int fftSize = 2048;
-    float minDecibels = -100.0f;
-    float maxDecibels = -30.0f;
-    float smoothingTimeConstant = 0.8f;
+    double minDecibels = -100.0;
+    double maxDecibels = -30.0;
+    double smoothingTimeConstant = 0.8;
     // What it reads: 0 = what is connected to it, and with nothing connected
     // the engine's whole output; 1 = the microphone; 2 = both summed (the
     // microphone only while it is not muted).
@@ -332,6 +334,9 @@ Value asSubclass(Value instance, HostClass& cls, Value node);
 // A node constructor, `new X(context, options)`: `make` checks the context, and
 // each of `members` that the options have is then set on the node, a param's
 // value or the property of that name. So are the three channel mixing members.
+// What a script may ask an AudioBuffer to be; throws NotSupportedError else.
+void requireBufferShape(double channels, double length, double sampleRate);
+
 void installNodeClass(HostClass& cls, const char* name, Value (*make)(Value context, Value options),
                       std::function<void(ObjectBuilder&)> decorate, std::vector<const char*> members);
 void applyNodeOptions(Value node, Value options, const std::vector<const char*>& members);

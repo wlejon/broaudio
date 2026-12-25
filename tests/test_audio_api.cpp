@@ -42,7 +42,7 @@ static void test_mounts() {
     std::cout << "[1/3] mount points..." << std::endl;
 
     const char* ctors[] = {
-        "AudioContext", "webkitAudioContext", "AudioNode", "AudioParam",
+        "AudioContext", "AudioNode", "AudioParam",
         "GainNode", "OscillatorNode", "AudioBuffer", "AudioBufferSourceNode",
         "BiquadFilterNode", "AnalyserNode", "PannerNode", "StereoPannerNode",
         "DelayNode", "DynamicsCompressorNode", "WaveShaperNode", "ConvolverNode",
@@ -159,7 +159,6 @@ static void test_graph_script() {
             if (!(ctx instanceof AudioContext)) throw new Error("ctx is not an AudioContext");
             if (typeof ctx.sampleRate !== "number" || !(ctx.sampleRate > 0)) throw new Error("sampleRate: " + ctx.sampleRate);
             if (typeof ctx.state !== "string") throw new Error("state: " + ctx.state);
-            if (webkitAudioContext !== AudioContext) throw new Error("webkitAudioContext alias");
 
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
@@ -226,25 +225,26 @@ static void test_graph_script() {
             }
 
             // Test 2: AudioParam linear and exponential ramps and setTarget
+            const t0 = ctx.currentTime + 1;  // a time that is past counts as now
             const testGain = ctx.createGain();
-            testGain.gain.setValueAtTime(0.2, 0.0);
-            testGain.gain.linearRampToValueAtTime(0.8, 2.0);
+            testGain.gain.setValueAtTime(0.2, t0 + 0.0);
+            testGain.gain.linearRampToValueAtTime(0.8, t0 + 2.0);
 
-            if (Math.abs(testGain.gain.getValueAtTime(0.0) - 0.2) > 1e-4) throw new Error("linearRamp at t=0");
-            if (Math.abs(testGain.gain.getValueAtTime(1.0) - 0.5) > 1e-4) throw new Error("linearRamp at t=1: " + testGain.gain.getValueAtTime(1.0));
-            if (Math.abs(testGain.gain.getValueAtTime(2.0) - 0.8) > 1e-4) throw new Error("linearRamp at t=2");
+            if (Math.abs(testGain.gain.getValueAtTime(t0 + 0.0) - 0.2) > 1e-4) throw new Error("linearRamp at t=0");
+            if (Math.abs(testGain.gain.getValueAtTime(t0 + 1.0) - 0.5) > 1e-4) throw new Error("linearRamp at t=1: " + testGain.gain.getValueAtTime(t0 + 1.0));
+            if (Math.abs(testGain.gain.getValueAtTime(t0 + 2.0) - 0.8) > 1e-4) throw new Error("linearRamp at t=2");
 
             const expGain = ctx.createGain();
-            expGain.gain.setValueAtTime(1.0, 0.0);
-            expGain.gain.exponentialRampToValueAtTime(16.0, 4.0);
-            if (Math.abs(expGain.gain.getValueAtTime(0.0) - 1.0) > 1e-4) throw new Error("exponentialRamp at t=0");
-            if (Math.abs(expGain.gain.getValueAtTime(2.0) - 4.0) > 1e-4) throw new Error("exponentialRamp at t=2: " + expGain.gain.getValueAtTime(2.0));
-            if (Math.abs(expGain.gain.getValueAtTime(4.0) - 16.0) > 1e-4) throw new Error("exponentialRamp at t=4");
+            expGain.gain.setValueAtTime(1.0, t0 + 0.0);
+            expGain.gain.exponentialRampToValueAtTime(16.0, t0 + 4.0);
+            if (Math.abs(expGain.gain.getValueAtTime(t0 + 0.0) - 1.0) > 1e-4) throw new Error("exponentialRamp at t=0");
+            if (Math.abs(expGain.gain.getValueAtTime(t0 + 2.0) - 4.0) > 1e-4) throw new Error("exponentialRamp at t=2: " + expGain.gain.getValueAtTime(t0 + 2.0));
+            if (Math.abs(expGain.gain.getValueAtTime(t0 + 4.0) - 16.0) > 1e-4) throw new Error("exponentialRamp at t=4");
 
             const targetGain = ctx.createGain();
-            targetGain.gain.setValueAtTime(1.0, 0.0);
-            targetGain.gain.setTargetAtTime(0.0, 0.0, 1.0);
-            if (Math.abs(targetGain.gain.getValueAtTime(1.0) - 0.367879) > 1e-3) throw new Error("setTarget at t=1: " + targetGain.gain.getValueAtTime(1.0));
+            targetGain.gain.setValueAtTime(1.0, t0 + 0.0);
+            targetGain.gain.setTargetAtTime(0.0, t0, 1.0);
+            if (Math.abs(targetGain.gain.getValueAtTime(t0 + 1.0) - 0.367879) > 1e-3) throw new Error("setTarget at t=1: " + targetGain.gain.getValueAtTime(t0 + 1.0));
 
             // Test 3: AudioBufferSourceNode connected downstream settings (GainNode + PannerNode)
             const playBuf = new AudioBuffer({ length: 64, numberOfChannels: 1, sampleRate: 44100 });
@@ -309,8 +309,8 @@ static void test_graph_script() {
             try { osc.connect(); } catch (e) { threw = e instanceof TypeError; }
             if (!threw) throw new Error("connect() with no destination should throw TypeError");
             threw = false;
-            try { new AudioBuffer({ length: 0 }); } catch (e) { threw = e instanceof TypeError; }
-            if (!threw) throw new Error("AudioBuffer with length 0 should throw TypeError");
+            try { new AudioBuffer({ length: 0 }); } catch (e) { threw = e.name === "NotSupportedError"; }
+            if (!threw) throw new Error("AudioBuffer with length 0 should throw NotSupportedError");
 
             return "SUCCESS";
         })()

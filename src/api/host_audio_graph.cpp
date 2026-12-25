@@ -87,6 +87,7 @@ GraphNodeRef AudioGraph::add(std::shared_ptr<RenderNode> render, std::vector<Par
         p.graph = this;
         p.node = n;
         p.index = static_cast<int>(i);
+        p.render->defaultValue = p.defaultValue;
         p.render->minValue = p.minValue;
         p.render->maxValue = p.maxValue;
         paramChanged(n->params[i]);

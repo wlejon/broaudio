@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -24,6 +25,21 @@ inline double numAt(std::span<const Value> args, size_t i) {
     if (ev::isObject(v)) return 0.0;
     double d = ev::toDouble(v);
     return std::isfinite(d) ? d : 0.0;
+}
+
+// WebIDL's `double`, as Web Audio's own members take it: a TypeError when it is
+// missing or not a finite number.
+inline double finiteAt(std::span<const Value> args, size_t i, const char* what) {
+    const double d = i < args.size() ? ev::toDouble(args[i]) : std::numeric_limits<double>::quiet_NaN();
+    if (!std::isfinite(d)) ev::throwTypeError(std::string(what) + " must be a finite number");
+    return d;
+}
+
+// A time or a length of time: a RangeError when it is negative.
+inline double timeAt(std::span<const Value> args, size_t i, const char* what) {
+    const double t = finiteAt(args, i, what);
+    if (t < 0.0) ev::throwRangeError(std::string(what) + " must not be negative");
+    return t;
 }
 
 // Optional trailing rampSeconds (setPlaybackGain / setPlaybackSend /

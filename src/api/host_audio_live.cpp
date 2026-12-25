@@ -218,7 +218,9 @@ void closeLiveContext(const LiveContextRef& live) {
 
 void holdPlayingSource(const GraphNodeRef& node, Value object) {
     node->playing = true;
-    if (node->graph && node->graph->live()) registry().playing.push_back(PlayingHold{node, ev::Persistent(object)});
+    if (!node->graph) return;
+    if (node->graph->live()) registry().playing.push_back(PlayingHold{node, ev::Persistent(object)});
+    else holdOfflineSource(object);
 }
 
 void feedFromMic(const GraphNodeRef& node) {

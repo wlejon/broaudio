@@ -51,6 +51,11 @@ static const char* kPrelude = R"JS(
         if (!err) throw new Error(what + ": did not throw");
         if (!(err instanceof ctor)) throw new Error(what + ": threw " + err + ", not " + ctor.name);
     }
+    function expectNamed(fn, name, what) {
+        let err = null;
+        try { fn(); } catch (e) { err = e; }
+        if (!err || err.name !== name) throw new Error(what + ": threw " + err + ", not " + name);
+    }
     function peak(out, from, to) {
         let p = 0;
         for (let i = from; i < to; i++) p = Math.max(p, Math.abs(out[i]));
@@ -229,12 +234,12 @@ static void test_validation_and_defaults() {
         // conversion or an allocation that throws out of the binding.
         expectThrows(() => new AudioBuffer({ length: 1e10 }), RangeError, "new AudioBuffer length 1e10");
         expectThrows(() => new AudioBuffer({ length: Infinity }), RangeError, "new AudioBuffer length Infinity");
-        expectThrows(() => new AudioBuffer({ length: NaN }), TypeError, "new AudioBuffer length NaN");
-        expectThrows(() => new AudioBuffer({ length: 1 << 24, numberOfChannels: 1e9 }), RangeError,
+        expectNamed(() => new AudioBuffer({ length: NaN }), "NotSupportedError", "new AudioBuffer length NaN");
+        expectThrows(() => new AudioBuffer({ length: 1 << 24, numberOfChannels: 32 }), RangeError,
                      "new AudioBuffer: 32 channels x 2^24 frames is over the limit");
         expectThrows(() => ctx.createBuffer(2, 2e9, sr), RangeError, "createBuffer 2e9 frames");
-        expect(new AudioBuffer({ length: 8, numberOfChannels: 1e9 }).numberOfChannels === 32,
-               "numberOfChannels 1e9 clamps to 32");
+        expectNamed(() => new AudioBuffer({ length: 8, numberOfChannels: 1e9 }), "NotSupportedError",
+                     "numberOfChannels 1e9");
         const b = ctx.createBuffer(1, 64, sr);
         src.buffer = b;
         expect(src.buffer === b, "buffer reads back");

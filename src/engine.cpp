@@ -111,7 +111,7 @@ bool Engine::init(const AudioDeviceConfig& config)
     sc.streamName = "Output";
     sc.role = config.outputRole;
     sc.simulatedLatencySeconds = config.simulatedLatencySeconds;
-    sc.onInputRevoked = [this](const std::string&) { micCapturing_ = false; };
+    sc.onInputRevoked = [this](const std::string&) { micCapturing_ = micStarted_ = false; };
     stream_ = system_->open(sc, &Engine::deviceCallback, this, &error);
     if (!stream_) {
         log(LogLevel::Error, "broaudio: no output stream (%s): %s", system_->name(), error.c_str());
@@ -335,7 +335,7 @@ void Engine::shutdown()
     // Stop disk-stream decode workers before tearing the device down —
     // they hold clip/playback refs and a resampler each.
     stopAllFileStreams();
-    stopMicCapture();
+    closeMic();
     {
         std::lock_guard<std::mutex> lock(tapHoldsMu_);
         for (auto& hold : tapHolds_) releaseCapture(hold.second);

@@ -354,6 +354,11 @@ public:
     // the output. Returns false after initHeadless() (a headless engine has no
     // device and never opens the mic; drive taps with injectMicSamples()), when
     // the host refuses it, or when there is no microphone.
+    //
+    // The microphone is open from startMicCapture() to stopMicCapture(), and
+    // while there is a live tap (MicTapConfig::live), whichever is longer:
+    // whoever stops listening never closes it for another, and the last one
+    // does close it.
     bool startMicCapture();
     // Which microphone, which of its channels, and how it is processed. Raw is
     // the least delay, for hearing yourself. Applies now if capturing.
@@ -954,6 +959,10 @@ private:
     int sampleRate_ = 48000;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> micCapturing_{false};
+    bool micStarted_ = false;   // startMicCapture() without its stopMicCapture()
+    bool openMic();
+    void closeMic();
+    void closeMicIfUnused();
     std::atomic<double> outputLatencyOffsetSec_{0.0};
     // Seq-lock playout clock snapshot published after each rendered chunk.
     // Atomic fields make concurrent seqlock reads/writes C++20 data-race-free.

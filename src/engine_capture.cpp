@@ -61,6 +61,18 @@ void releaseCapture(uint64_t& token) {
 
 bool Engine::startMicCapture()
 {
+    micStarted_ = openMic();
+    return micStarted_;
+}
+
+void Engine::stopMicCapture()
+{
+    micStarted_ = false;
+    closeMicIfUnused();
+}
+
+bool Engine::openMic()
+{
     if (micCapturing_) return true;
     // A headless engine has no devices, and the mic stays closed: a headless
     // run never claims the machine's sound hardware (offline mic input goes
@@ -76,17 +88,26 @@ bool Engine::startMicCapture()
     return micCapturing_;
 }
 
-void Engine::stopMicCapture()
+void Engine::closeMic()
 {
+    micStarted_ = false;
     if (!micCapturing_.exchange(false)) return;
     if (stream_) stream_->setInput(std::nullopt);
+}
+
+void Engine::closeMicIfUnused()
+{
+    if (micStarted_) return;
+    for (auto& t : *micTaps_.load())
+        if (t->cfg.live) return;
+    closeMic();
 }
 
 void Engine::setMicInput(const StreamInput& input)
 {
     micInput_ = input;
     micInput_.channels = 1;
-    if (micCapturing_ && !stream_->setInput(micInput_)) stopMicCapture();
+    if (micCapturing_ && !stream_->setInput(micInput_)) closeMic();
 }
 
 void Engine::processMicSamples(const float* buffer, int samplesGot)
@@ -168,6 +189,7 @@ MicTapId Engine::addMicTap(const MicTapConfig& cfg, MicTapCallback cb)
         std::lock_guard<std::mutex> lock(tapHoldsMu_);
         tapHolds_.emplace_back(id, held);
     }
+    if (cfg.live) openMic();
     return id;
 }
 
@@ -212,6 +234,7 @@ void Engine::removeMicTap(MicTapId id)
     // callback that captured an old snapshot still holds it through the
     // ReadScope; once that scope ends and QSBR observes a quiescent state,
     // the MicTap destructor runs and frees the resampler.
+    closeMicIfUnused();
 }
 
 MicTapStats Engine::getMicTapStats(MicTapId id) const

@@ -50,6 +50,8 @@ Off-thread producers follow the same discipline:
 - `pushStreamSamples` is single-producer.
 - Mic taps and loopback callbacks run on capture threads and must do realtime-safe work only.
 - `addMicTap` and `removeMicTap` are single-writer: call them from one thread, not concurrently.
+- The microphone is open while there is a live tap (`MicTapConfig::live`) or a `startMicCapture()`
+  without its `stopMicCapture()`. Removing the last live tap closes it.
 
 Streaming sources, both live PCM and disk-streamed files, are fed through a ring the audio thread
 drains. File decoding and resampling happen on a dedicated worker, never in the callback.

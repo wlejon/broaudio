@@ -548,6 +548,7 @@ void installMic() {
         cfg.chunkFrames = chunkFrames;
         cfg.targetRate = targetRate;
         cfg.agc = agc;
+        cfg.live = live;
 
         if (ev::isFunction(onChunkCb.get())) {
             ms.onChunk.set(onChunkCb.get());
@@ -578,10 +579,7 @@ void installMic() {
             return ev::throwError("bro.mic.start: addMicTap failed");
         }
 
-        bool opened = true;
-        if (live && !e->isMicCapturing()) {
-            opened = e->startMicCapture();
-        }
+        const bool opened = !live || e->isMicCapturing();
         ms.active = true;
         // No microphone could be opened (no capture device, or an audio backend
         // without capture, as headless has): the tap stays for feed(), and

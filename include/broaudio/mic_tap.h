@@ -75,10 +75,16 @@ private:
 //                          fixed-size frames.
 //   * agc=false       -> deliver samples unchanged. true enables Agc with
 //                          agcCfg.
+//   * live=false      -> hear the microphone while something else has it open
+//                          (or injected samples). true opens it, and it stays
+//                          open until the last such tap is removed. Where
+//                          there is none to open the tap is added all the
+//                          same: isMicCapturing() tells.
 struct MicTapConfig {
     int       targetRate  = 0;
     int       chunkFrames = 0;
     bool      agc         = false;
+    bool      live        = false;
     AgcConfig agcCfg      = {};
     // The host took back the microphone (capture_gate.h): called with the
     // refusal, on the thread that added the tap, just before the tap is

@@ -73,6 +73,25 @@ TEST(engine_init_on_null_devices) {
     ASSERT_TRUE(waitUntil([&] { return e.inputLatencySeconds() == 0.0; }));
     e.removeMicTap(tap);
 
+    // Open while anyone listens: the last to leave closes it, and nobody
+    // closes it for another.
+    MicTapConfig live;
+    live.live = true;
+    MicTapId one = e.addMicTap(live, [](const float*, int) {});
+    ASSERT_TRUE(e.isMicCapturing());
+    MicTapId two = e.addMicTap(live, [](const float*, int) {});
+    e.stopMicCapture();
+    e.removeMicTap(one);
+    ASSERT_TRUE(e.isMicCapturing());
+    e.removeMicTap(two);
+    ASSERT_FALSE(e.isMicCapturing());
+    ASSERT_TRUE(e.startMicCapture());
+    one = e.addMicTap(live, [](const float*, int) {});
+    e.removeMicTap(one);
+    ASSERT_TRUE(e.isMicCapturing());
+    e.stopMicCapture();
+    ASSERT_FALSE(e.isMicCapturing());
+
     e.update();
     e.shutdown();
     const double t = e.currentTime();

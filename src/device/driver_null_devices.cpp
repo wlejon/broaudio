@@ -152,6 +152,7 @@ public:
         cb.render = [](void* u, float* out, int n, int64_t t) { static_cast<NullEndpoint*>(u)->render(out, n, t); };
         cb.capture = [](void* u, const float*, int n, int64_t t) { static_cast<NullEndpoint*>(u)->capture(n, t); };
         timer_ = createTimerEndpoint(spec.flow, f, cb, spec.simulatedLatencySeconds);
+        format_ = timer_->format();
         if (spec.flow == DeviceFlow::Output) {
             line_ = device_->take();
             if (line_) {
@@ -160,7 +161,7 @@ public:
                 line_->end.store(0, std::memory_order_release);
             }
         } else {
-            const EndpointFormat& made = timer_->format();
+            const EndpointFormat& made = format_;
             made_.resize(static_cast<size_t>(made.periodSeconds * made.sampleRate + 1.5) * made.channels);
         }
     }
@@ -171,7 +172,7 @@ public:
     }
 
     bool start(std::string* error) override { return timer_->start(error); }
-    const EndpointFormat& format() const override { return timer_->format(); }
+    const EndpointFormat& format() const override { return format_; }
     bool lost() const override { return device_->gone.load(std::memory_order_acquire); }
 
 private:
@@ -230,6 +231,7 @@ private:
 
     std::shared_ptr<Device> device_, heard_;
     EndpointCallbacks callbacks_;
+    EndpointFormat format_;             // The timer's own, for its thread still runs while timer_ is let go of.
     std::unique_ptr<Endpoint> timer_;
     Line* line_ = nullptr;
     std::vector<float> made_;

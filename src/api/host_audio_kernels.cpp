@@ -314,6 +314,37 @@ void processBufferSource(RenderNode& n, float playbackRate, float detune, const 
     if (n.finished || stop <= k.frame0 + kRenderQuantum) n.ended.store(true, std::memory_order_release);
 }
 
+GraphInput::GraphInput(int stride_, int ringRate, int graphRate)
+    : ring(std::make_shared<SampleRing>(size_t{32768})),
+      stride(stride_),
+      rate(ringRate == graphRate ? nullptr : StreamResampler::create(stride_, ringRate, graphRate)) {}
+
+int64_t GraphInput::available() const {
+    const int64_t waiting = static_cast<int64_t>(ring->availableRead()) / stride;
+    if (!rate) return waiting;
+    const double reach = static_cast<double>(waiting) + rate->buffered() - rate->latencyFrames() - 1.0;
+    return std::max<int64_t>(0, static_cast<int64_t>(reach / rate->step()));
+}
+
+void GraphInput::take(float* frames, int64_t count) {
+    if (!rate) {
+        ring->pop(frames, static_cast<size_t>(count * stride));
+        return;
+    }
+    while (count > 0) {
+        const int got = rate->get(frames, static_cast<int>(count));
+        frames += got * stride;
+        count -= got;
+        if (count == 0) return;
+        float more[kRenderQuantum * 2];
+        const size_t whole = std::min(ring->availableRead() / static_cast<size_t>(stride), size_t{kRenderQuantum});
+        if (whole == 0) break;
+        ring->pop(more, whole * static_cast<size_t>(stride));
+        rate->put(more, static_cast<int>(whole));
+    }
+    std::fill_n(frames, count * stride, 0.0f);
+}
+
 // The microphone's or a media element's frames. The thread that brings them and
 // the graph's quanta do not fall together, so some are always kept waiting;
 // what begins or runs dry fades.
@@ -324,22 +355,25 @@ void processInput(RenderNode& n, const KernelContext& k, AudioBus& out) {
     const int stride = in.stride;
     out.setSilent(stride);
     float frames[kRenderQuantum * 2];
-    int64_t available = static_cast<int64_t>(in.ring->availableRead()) / stride;
+    int64_t available = in.available();
     // More than this over is what a stall left behind.
-    constexpr int64_t kMostExtra = 4096;
+    const int64_t kMostExtra = in.rate ? static_cast<int64_t>(4096 / in.rate->step()) : 4096;
     const int64_t waiting = std::max<int64_t>(k.inputWaiting, 2 * kRenderQuantum);
     bool begins = false;
     if (!in.primed || available > waiting + kMostExtra) {
         if (available < waiting) return;
-        for (; available > waiting; available -= std::min<int64_t>(available - waiting, kRenderQuantum))
-            in.ring->pop(frames, static_cast<size_t>(std::min<int64_t>(available - waiting, kRenderQuantum) * stride));
+        while (available > waiting) {
+            const int64_t past = std::min<int64_t>(available - waiting, kRenderQuantum);
+            in.take(frames, past);
+            available -= past;
+        }
         in.primed = begins = true;
     }
     if (available < kRenderQuantum) {
         in.primed = false;
         return;
     }
-    in.ring->pop(frames, static_cast<size_t>(kRenderQuantum) * static_cast<size_t>(stride));
+    in.take(frames, kRenderQuantum);
     // Not another quantum behind this one: it may be the last.
     const bool ends = available < 2 * kRenderQuantum;
     in.primed = !ends;

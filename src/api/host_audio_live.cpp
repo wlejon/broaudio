@@ -5,6 +5,7 @@
 #include "host_audio_worklet.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace broaudio::api {
@@ -68,7 +69,11 @@ void forEachContext(Fn&& fn) {
 // ---- LiveOutput -----------------------------------------------------------------
 
 LiveOutput::LiveOutput(const broaudio::Engine& engine, std::shared_ptr<Renderer> renderer)
-    : engine_(engine), renderer_(std::move(renderer)) {}
+    : engine_(engine),
+      renderer_(std::move(renderer)),
+      ratio_(renderer_->sampleRate() / engine.sampleRate()),
+      rate_(ratio_ == 1.0 ? nullptr
+                          : StreamResampler::create(2, static_cast<int>(renderer_->sampleRate()), engine.sampleRate())) {}
 
 void LiveOutput::renderQuantum(WorkletRealm* realm, int64_t inputWaiting) {
     const broaudio::Listener& l = engine_.listener();
@@ -85,7 +90,39 @@ void LiveOutput::renderQuantum(WorkletRealm* realm, int64_t inputWaiting) {
             pairs[i * 2 + 1] = right[i];
         }
     }
-    ring_.push(pairs, static_cast<size_t>(kRenderQuantum) * 2);
+    fill(pairs);
+}
+
+void LiveOutput::fill(const float* pairs) {
+    if (rate_) {
+        rate_->put(pairs, kRenderQuantum);
+        rate_->skip(std::exchange(skip_, 0.0));
+        float out[kRenderQuantum * 2];
+        while (const int n = rate_->get(out, kRenderQuantum)) queue(out, n);
+        return;
+    }
+    const float silence[kRenderQuantum * 2] = {};
+    const int64_t skip = static_cast<int64_t>(std::exchange(skip_, 0.0));
+    queue((pairs ? pairs : silence) + skip * 2, kRenderQuantum - skip);
+}
+
+void LiveOutput::queue(const float* pairs, int64_t frames) {
+    made_ += frames;
+    const int64_t past = std::min(drop_, frames);
+    drop_ -= past;
+    ring_.push(pairs + past * 2, static_cast<size_t>(frames - past) * 2);
+}
+
+// The next frame filled in is the engine's `first`, and the graph's clock is
+// the engine's.
+void LiveOutput::startAt(int64_t first) {
+    discard(queued());
+    if (rate_) rate_->clear();
+    const double at = static_cast<double>(first) * ratio_;
+    renderer_->frame = static_cast<int64_t>(at) / kRenderQuantum * kRenderQuantum;
+    skip_ = at - static_cast<double>(renderer_->frame);
+    made_ = first;
+    drop_ = 0;
 }
 
 void LiveOutput::discard(int64_t frames) {
@@ -115,22 +152,16 @@ void LiveOutput::render(float* stereo, int frames, uint64_t start) {
     if (paused_.load(std::memory_order_acquire)) return lag_.store(lag + frames, std::memory_order_release);
     const int driver = driver_.load(std::memory_order_acquire);
     if (driver != kWorklet) {
-        const int64_t first = static_cast<int64_t>(start) - lag, end = first + frames;
-        if (renderer_->frame - queued() != first) {
-            // The beginning, or time the graph was not asked for: its clock is
-            // the engine's.
-            discard(queued());
-            renderer_->frame = first / kRenderQuantum * kRenderQuantum;
-            const int64_t skip = first - renderer_->frame;
-            if (skip > 0) {
-                renderQuantum(nullptr, end - renderer_->frame + 2 * kRenderQuantum);
-                discard(skip);
-            }
-        }
+        const int64_t first = static_cast<int64_t>(start) - lag;
+        // The beginning, or time the graph was not asked for.
+        if (made_ - queued() != first) startAt(first);
         // What came in for this block is there; what a quantum reads past the
         // block's end is not, so inputs run two quanta late: one for that,
-        // and one more behind it, by which the graph knows they go on.
-        const auto inputWaiting = [&] { return end - renderer_->frame + 2 * kRenderQuantum; };
+        // and one more behind it, by which the graph knows they go on. A
+        // resampler reads further still.
+        const int64_t end = static_cast<int64_t>(std::ceil(static_cast<double>(first + frames) * ratio_));
+        const int64_t reach = 2 * kRenderQuantum + (rate_ ? rate_->latencyFrames() + 2 : 0);
+        const auto inputWaiting = [&] { return end - renderer_->frame + reach; };
         if (const auto scope = inline_.lock(); scope && queued() < frames) {
             scope->runSync([&](WorkletRealm& realm) {
                 while (queued() < frames) {
@@ -176,14 +207,14 @@ void LiveOutput::renderAhead(WorkletRealm& realm) {
         // The engine's clock went on without the graph: go on from the clock,
         // with more in hand.
         caughtUp_ += missed;
-        const int64_t past = quantumUp(missed);
-        const float silence[kRenderQuantum * 2] = {};
-        ring_.push(silence, static_cast<size_t>(past - missed) * 2);
+        drop_ += missed;
+        const int64_t past = quantumUp(static_cast<int64_t>(std::ceil(static_cast<double>(missed) * ratio_)));
+        for (int64_t f = 0; f < past; f += kRenderQuantum) fill(nullptr);
         renderer_->frame += past;
         lead_ = std::min(lead_ + 512, kWorkletMaxLead);
     }
     while (queued() < lead_) {
-        renderQuantum(&realm, kAheadInput);
+        renderQuantum(&realm, static_cast<int64_t>(kAheadInput * std::max(1.0, ratio_)));
         realm.endQuantum(renderer_->frame);
     }
 }
@@ -226,10 +257,17 @@ void LiveContext::pause(bool paused) {
     if (auto* e = getAudioEngine()) e->setMasterPaused(!running);
 }
 
-LiveContextRef openLiveContext() {
+std::shared_ptr<GraphInput> makeGraphInput(Value context, int stride) {
+    auto* e = getAudioEngine();
+    const int rate = contextSampleRate(context);
+    return std::make_shared<GraphInput>(stride, e ? e->sampleRate() : rate, rate);
+}
+
+LiveContextRef openLiveContext(int sampleRate) {
     auto c = std::make_shared<LiveContext>();
     auto* e = getAudioEngine();
-    c->graph = std::make_unique<AudioGraph>(e ? e->sampleRate() : 48000, true, [live = c.get()] {
+    if (sampleRate == 0) sampleRate = e ? e->sampleRate() : 48000;
+    c->graph = std::make_unique<AudioGraph>(sampleRate, true, [live = c.get()] {
         return live->output ? live->output->now() : 0.0;
     });
     c->graph->destination()->edit().channelCountMode = NodeSettings::kModeExplicit;  // stereo

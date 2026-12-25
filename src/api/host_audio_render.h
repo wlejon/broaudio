@@ -16,6 +16,7 @@
 // each kind of node does with a quantum, host_audio_kernels_pan.cpp the panners.
 
 #include <broaudio/core/ring_buffer.h>
+#include <broaudio/dsp/stream_resampler.h>
 #include <broaudio/spatial/spatial_chain.h>
 
 #include <algorithm>
@@ -225,10 +226,17 @@ using SampleRing = broaudio::RingBuffer<float>;
 
 // Sound from outside the graph (the microphone, a media element), interleaved.
 struct GraphInput {
-    explicit GraphInput(int stride_) : ring(std::make_shared<SampleRing>(size_t{32768})), stride(stride_) {}
+    // The ring's frames are at `ringRate`, the engine's; the graph reads them at
+    // `graphRate`.
+    GraphInput(int stride_, int ringRate, int graphRate);
     std::shared_ptr<SampleRing> ring;
     const int stride;     // samples per frame
-    bool primed = false;  // the renderer's
+
+    // The renderer's.
+    int64_t available() const;                // frames there, at the graph's rate
+    void take(float* frames, int64_t count);  // at most available()
+    const std::unique_ptr<StreamResampler> rate;  // null at equal rates
+    bool primed = false;
 };
 
 // What a MediaStreamAudioDestinationNode records: stereo, interleaved, to the

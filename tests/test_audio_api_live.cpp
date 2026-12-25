@@ -15,9 +15,12 @@
 #include "eval/eval.h"
 #include "broaudio/engine.h"
 
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace ev = bronze::embed;
 using Value = bronze::Value;
@@ -482,6 +485,73 @@ static void test_is_clip_playing() {
     )JS"));
 }
 
+// A context at a rate of its own sounds as one at the engine's does, to the
+// frame and the phase, whatever the block size; what comes in is converted too.
+static const char* kToneFit = R"JS(
+    // The `hz` tone in out[from..]: its level, its phase in degrees against one
+    // that began at time `t0` (out[0] is at time `at`), and the rest in dB.
+    function toneIn(out, from, hz, at, t0) {
+        let ss = 0, sc = 0, cc = 0, xs = 0, xc = 0, rest = 0;
+        const w = i => 2 * Math.PI * hz * (at + i / sr - t0);
+        for (let i = from; i < out.length; i++) {
+            const s = Math.sin(w(i)), c = Math.cos(w(i));
+            ss += s * s; cc += c * c; sc += s * c; xs += out[i] * s; xc += out[i] * c;
+        }
+        const d = ss * cc - sc * sc, a = (xs * cc - xc * sc) / d, b = (xc * ss - xs * sc) / d;
+        for (let i = from; i < out.length; i++) rest += (out[i] - a * Math.sin(w(i)) - b * Math.cos(w(i))) ** 2;
+        const power = (a * a + b * b) / 2 * (out.length - from);
+        return { level: Math.hypot(a, b), phase: Math.atan2(b, a) * 180 / Math.PI, rest: 10 * Math.log10(rest / power) };
+    }
+)JS";
+
+static void test_context_sample_rate(broaudio::Engine& engine) {
+    runScript("AudioContext sampleRate: a tone at any rate", withPrelude((std::string(kToneFit) + R"JS(
+        // The master chain's look-ahead delays every context alike.
+        let level = 0, late = 0;
+        for (const rate of [undefined, 3000, 16000, 44100, 96000]) for (const block of [2048, 333]) {
+            const what = rate + " Hz by " + block;
+            const c = new AudioContext({ sampleRate: rate });
+            expect(c.sampleRate === (rate || sr), what + ": sampleRate " + c.sampleRate);
+            const at = c.currentTime, begin = at + 0.02;
+            const o = c.createOscillator();
+            o.frequency.value = 440;
+            o.connect(c.destination);
+            o.start(begin);
+            const out = [];
+            while (out.length < 8000) for (const v of c.renderBlock(block)) out.push(v);
+            near(c.currentTime - at, out.length / sr, 1e-9, what + ": the clock is the engine's");
+            const tone = toneIn(out, 3000, 440, at, begin);
+            if (!level) { level = tone.level; late = tone.phase; }
+            near(tone.level, level, level * 0.002, what + ": level");
+            near(tone.phase, late, 0.1, what + ": phase");
+            expect(tone.rest < -50, what + ": clean, " + tone.rest.toFixed(1) + " dB");
+            c.close();
+        }
+        return "SUCCESS";
+    )JS").c_str()));
+
+    // The microphone, a block of it with every block out.
+    runScript("AudioContext sampleRate: the microphone into 16 kHz", withPrelude(R"JS(
+        const c = new AudioContext({ sampleRate: 16000 });
+        c.createMediaStreamSource(new MediaStream()).connect(c.destination);
+        globalThis.heard = { c, sr, out: [] };
+        return "SUCCESS";
+    )JS"));
+    const int block = 480;
+    std::vector<float> mic(block);
+    int64_t frame = 0;
+    for (int i = 0; i < 40; ++i) {
+        for (float& v : mic) v = 0.25f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 1000.0 * frame++ / engine.sampleRate()));
+        engine.injectMicSamples(mic.data(), block);
+        TEST_CHECK(!bronze::eval::evalScript("for (const v of heard.c.renderBlock(480)) heard.out.push(v)").thrown);
+    }
+    runScript("... comes out whole", "(function() { const { c, sr, out } = heard; delete globalThis.heard;" + std::string(kToneFit) + R"JS(
+        const tone = toneIn(out, 6000, 1000, 0, 0);
+        c.close();
+        return tone.level > 0.1 && tone.rest < -50 ? "SUCCESS" : JSON.stringify(tone);
+    })())JS");
+}
+
 int main() {
     std::cout << "Running broaudio API live-param tests..." << std::endl;
     const char* stress = std::getenv("BRONZE_GC_STRESS");
@@ -500,6 +570,7 @@ int main() {
         test_buffer_source();
         test_playing_source_is_held();
         test_is_clip_playing();
+        test_context_sample_rate(engine);
         broaudio::api::shutdownAudio();
     }
     ev::destroyRealm(realm);

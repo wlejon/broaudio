@@ -42,8 +42,9 @@ HostAudioContext* hostAudioContextOf(Value v) {
 }
 
 // new AudioContext({ latencyHint, sampleRate }): what is not one is refused.
-static void checkContextOptions(Value value) {
-    if (ev::isUndefined(value) || ev::isNull(value)) return;
+// The rate asked for, or 0.
+static int readContextOptions(Value value) {
+    if (ev::isUndefined(value) || ev::isNull(value)) return 0;
     if (!ev::isObject(value)) ev::throwTypeError("AudioContext: the options must be an object");
     ev::Persistent options(value);
     ev::Persistent hint(ev::getProperty(options.get(), "latencyHint"));
@@ -56,14 +57,16 @@ static void checkContextOptions(Value value) {
         const Value v = hint.get();
         finiteAt(std::span<const Value>(&v, 1), 0, "AudioContext: latencyHint");
     }
-    const double rate = numberOption(options.get(), "sampleRate", 48000.0);
+    if (ev::isUndefined(ev::getProperty(options.get(), "sampleRate"))) return 0;
+    const double rate = numberOption(options.get(), "sampleRate", 0.0);
     if (!(rate >= 3000.0 && rate <= 768000.0)) throwNotSupportedError("AudioContext: sampleRate must be in 3000..768000");
+    return static_cast<int>(std::lround(rate));
 }
 
 Value makeAudioContextValue(Value options) {
-    checkContextOptions(options);
+    const int rate = readContextOptions(options);
     auto* ctx = new HostAudioContext();
-    ctx->live = openLiveContext();
+    ctx->live = openLiveContext(rate);
     ctx->live->pause(false);
     ObjectBuilder b(g_audioContextClass.make(ctx, hostAudioContextDtor));
 
@@ -225,9 +228,8 @@ void decorateAudioContextProto(ObjectBuilder& b) {
         return ev::fromDouble(g ? g->now() : 0.0);
     }, nullptr);
 
-    b.accessor("sampleRate", [](Value, std::span<const Value>) {
-        auto* e = getAudioEngine();
-        return ev::fromDouble(e ? e->sampleRate() : 48000);
+    b.accessor("sampleRate", [](Value self, std::span<const Value>) {
+        return ev::fromDouble(contextSampleRate(self));
     }, nullptr);
 
     b.accessor("state", [](Value self_, std::span<const Value>) {

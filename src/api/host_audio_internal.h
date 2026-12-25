@@ -110,7 +110,9 @@ AudioGraph& requireGraph(Value context, const char* who);
 // The sample rate a context renders at; the engine's for anything else.
 int contextSampleRate(Value context);
 
-LiveContextRef openLiveContext();
+LiveContextRef openLiveContext(int sampleRate);  // 0: the engine's
+// A sound from outside for `context`'s graph, brought at the engine's rate.
+std::shared_ptr<GraphInput> makeGraphInput(Value context, int stride);
 void closeLiveContext(const LiveContextRef& live);
 // Whether another AudioContext is open.
 bool anyLiveContext();

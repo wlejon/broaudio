@@ -256,7 +256,9 @@ void AudioGraph::sweep() {
     std::vector<GraphNode*> reached;
     for (const GraphNodeRef& n : nodes_) {
         const bool sounds = n->render->sounding.load(std::memory_order_relaxed) && !isSource(n->render->kind);
-        n->mark_ = !n->orphan || n->playing || sounds || n == nodes_[0] || n == nodes_[1] ? 1 : 0;
+        // The microphone brings sound for as long as anything is connected to it.
+        const bool brings = n->render->kind == AudioNodeType::MediaStreamSource && !n->out.empty();
+        n->mark_ = !n->orphan || n->playing || sounds || brings || n == nodes_[0] || n == nodes_[1] ? 1 : 0;
         if (n->mark_) reached.push_back(n.get());
     }
     while (!reached.empty()) {

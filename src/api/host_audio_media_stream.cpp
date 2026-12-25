@@ -46,7 +46,7 @@ Value makeSource(Value contextValue, Value streamValue) {
         }
     }
     auto render = std::make_shared<RenderNode>(AudioNodeType::MediaStreamSource, 0, 1);
-    render->input = std::make_shared<GraphInput>(1);
+    render->input = makeGraphInput(context.get(), 1);
     ObjectBuilder b(makeAudioNode(context.get(), g_mediaStreamAudioSourceNodeClass, std::make_unique<HostAudioNode>(),
                                   std::move(render)));
     b.set("mediaStream", stream.get());

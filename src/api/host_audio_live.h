@@ -15,11 +15,16 @@
 //                     has the worklet's render just the quanta it needs, and
 //                     waits; exact, like an offline context.
 //
+// A context made with a sampleRate of its own renders at that; what it makes is
+// brought to the engine's rate on its way into the ring, whose frames are the
+// engine's always.
+//
 // Going over to the worklet, the callback fills the ring up to the lead itself
 // and then lets go, so nothing is heard of it.
 
 #include "host_audio_internal.h"
 
+#include <broaudio/dsp/stream_resampler.h>
 #include <broaudio/graph_source.h>
 
 #include <atomic>
@@ -65,11 +70,20 @@ private:
 
     int64_t queued() const { return static_cast<int64_t>(ring_.availableRead() / 2); }
     void renderQuantum(WorkletRealm* realm, int64_t inputWaiting);
+    void fill(const float* pairs);  // a quantum's, or silence when null
+    void queue(const float* pairs, int64_t frames);
+    void startAt(int64_t first);
     void discard(int64_t frames);
 
     const broaudio::Engine& engine_;
     const std::shared_ptr<Renderer> renderer_;
     SampleRing ring_{size_t{32768}};
+    // The filling thread's.
+    const double ratio_;  // graph frames in one of the engine's
+    const std::unique_ptr<StreamResampler> rate_;  // null at equal rates
+    int64_t made_ = 0;     // the engine frame after the last one filled in
+    double skip_ = 0.0;    // graph frames of the next quantum before the start
+    int64_t drop_ = 0;     // engine frames to leave out, their time being past
     std::atomic<bool> paused_{false};
     std::atomic<int64_t> lag_{0};  // frames not rendered for that
     double seen_ = 0.0;            // now() never goes back

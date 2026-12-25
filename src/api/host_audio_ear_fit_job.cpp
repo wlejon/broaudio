@@ -133,7 +133,10 @@ struct FitJob {
 
     ~FitJob() {
         if (worker.joinable()) {
-            sh->cancel.store(true);
+            {
+                std::lock_guard<std::mutex> l(sh->mu);
+                sh->cancel.store(true);
+            }
             sh->cv.notify_all();
             worker.join();
         }

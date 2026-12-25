@@ -258,7 +258,7 @@ void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n)
 {
     if (!p.delayBuf || !p.bus || n <= 0) return;
     const PropagationDelayBuffer& buf = *p.delayBuf;
-    if (buf.capacity < 8) return;
+    if (buf.capacity < 16) return;
     const float* L0 = buf.data.data();
     const int mask = buf.mask;
     const float maxD = std::max(2.0f, static_cast<float>(buf.capacity - 4));
@@ -266,6 +266,23 @@ void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n)
     const int count = std::min(p.reflectionCount, kMaxEarlyReflections);
     const int baseW = s.writePos - n;
     const float invN = 1.0f / static_cast<float>(n);
+    const float sr = p.sampleRate > 8000.0f ? p.sampleRate : 48000.0f;
+    // Woodworth spherical-head maximum half-ITD (~0.33 ms per ear -> ~0.66 ms interaural).
+    const float maxHalfItd = 0.00033f * sr;
+
+    auto readHermite = [&](float rp) noexcept -> float {
+        const float fl = std::floor(rp);
+        const float t = rp - fl;
+        const int i0 = static_cast<int>(fl);
+        const float xm1 = L0[(i0 - 1) & mask];
+        const float x0 = L0[i0 & mask];
+        const float x1 = L0[(i0 + 1) & mask];
+        const float x2 = L0[(i0 + 2) & mask];
+        const float c1 = 0.5f * (x1 - xm1);
+        const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+        const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+        return ((c3 * t + c2) * t + c1) * t + x0;
+    };
 
     for (int t = 0; t < kMaxEarlyReflections; ++t) {
         const bool active = t < count;
@@ -283,14 +300,31 @@ void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n)
             s.reflectionDelay[t] = targetD;
             s.reflectionPrimed[t] = true;
         }
-        const float lp = active ? std::clamp(p.reflections[t].lpCoeff, 0.0f, 0.995f) : 0.5f;
-        const float oneMinusLp = 1.0f - lp;
+
+        // Derive lateral incidence sin(az) in [-1, 1] from the tap's stereo power balance
+        // (+1 = right wall -> right ear arrives earlier, left ear shadowed; 0 = median plane).
+        const float eL = targetGL * targetGL, eR = targetGR * targetGR;
+        const float lat = (eL + eR > 1e-12f) ? std::clamp((eR - eL) / (eL + eR), -1.0f, 1.0f) : 0.0f;
+        const float absLat = std::fabs(lat);
+        const float az = std::asin(absLat);
+        // Woodworth factor (az + sin(az)) / (pi/2 + 1) normalized to [0, 1].
+        const float woodworth = (az + absLat) * 0.3889845f;
+        const float signedHalfItd = (lat >= 0.0f ? 1.0f : -1.0f) * maxHalfItd * woodworth;
+
+        const float baseLp = active ? std::clamp(p.reflections[t].lpCoeff, 0.0f, 0.995f) : 0.5f;
+        // Contralateral ear receives subtle head-shadow additional HF roll-off.
+        const float lpL = lat > 0.0f ? std::clamp(baseLp + 0.28f * lat * (0.96f - baseLp), 0.0f, 0.995f) : baseLp;
+        const float lpR = lat < 0.0f ? std::clamp(baseLp - 0.28f * lat * (0.96f - baseLp), 0.0f, 0.995f) : baseLp;
+        const float oneMinusLpL = 1.0f - lpL;
+        const float oneMinusLpR = 1.0f - lpR;
+
         const float stepGL = (targetGL - prevGL) * invN;
         const float stepGR = (targetGR - prevGR) * invN;
         float gL = prevGL;
         float gR = prevGR;
         float d = s.reflectionDelay[t];
-        float z = s.reflectionZ[t];
+        float zL = s.reflectionZ[t];
+        float zR = s.reflectionZR[t];
 
         for (int i = 0; i < n; ++i) {
             gL += stepGL;
@@ -298,18 +332,19 @@ void chainReflections(const VoiceChainParams& p, VoiceChainState& s, int n)
             const float dd = std::clamp((targetD - d) * 0.002f, -0.25f, 0.25f);
             d = std::clamp(d + dd, 2.0f, maxD);
 
-            const float rp = static_cast<float>(baseW + i) - d;
-            const float fl = std::floor(rp);
-            const float frac = rp - fl;
-            const int i0 = static_cast<int>(fl);
-            const float x0 = L0[i0 & mask];
-            const float x1 = L0[(i0 + 1) & mask];
-            const float x = x0 + frac * (x1 - x0);
-            z = oneMinusLp * x + lp * z;
-            p.bus[2 * i] += z * gL;
-            p.bus[2 * i + 1] += z * gR;
+            const float dEarL = std::clamp(d + signedHalfItd, 2.0f, maxD);
+            const float dEarR = std::clamp(d - signedHalfItd, 2.0f, maxD);
+            const float wNow = static_cast<float>(baseW + i);
+            const float xL = readHermite(wNow - dEarL);
+            const float xR = (std::fabs(dEarL - dEarR) > 1e-4f) ? readHermite(wNow - dEarR) : xL;
+
+            zL = oneMinusLpL * xL + lpL * zL;
+            zR = oneMinusLpR * xR + lpR * zR;
+            p.bus[2 * i]     += zL * gL;
+            p.bus[2 * i + 1] += zR * gR;
         }
-        s.reflectionZ[t] = z;
+        s.reflectionZ[t] = zL;
+        s.reflectionZR[t] = zR;
         s.reflectionDelay[t] = d;
         s.reflectionGainL[t] = targetGL;
         s.reflectionGainR[t] = targetGR;

@@ -227,4 +227,36 @@ TEST(reverb_damping_reduces_high_frequency_content) {
     PASS();
 }
 
+TEST(reverb_preserves_stereo_lateral_image_and_diffuses) {
+    // A purely right-panned input impulse must preserve right-ear lateral energy dominance
+    // in the early FDN tail while diffusing smoothly into the left channel (no mono collapse).
+    Reverb rev;
+    rev.init(48000);
+    rev.enabled = true;
+    rev.roomSize = 0.82f;
+    rev.damping = 0.40f;
+    rev.mix = 1.0f;
+
+    const int frames = 48000;
+    std::vector<float> buf(frames * 2, 0.0f);
+    buf[1] = 1.0f; // Right-only impulse
+
+    rev.processStereo(buf.data(), frames);
+
+    float earlyL = 0.0f, earlyR = 0.0f;
+    for (int i = 0; i < 4800; ++i) { // first 100 ms
+        earlyL += buf[i * 2] * buf[i * 2];
+        earlyR += buf[i * 2 + 1] * buf[i * 2 + 1];
+    }
+    float lateL = 0.0f, lateR = 0.0f;
+    for (int i = 12000; i < 36000; ++i) { // 250..750 ms diffuse tail
+        lateL += buf[i * 2] * buf[i * 2];
+        lateR += buf[i * 2 + 1] * buf[i * 2 + 1];
+    }
+    ASSERT_GT(earlyR, earlyL * 1.35f);
+    ASSERT_GT(lateL, 1e-6f);
+    ASSERT_GT(lateR, 1e-6f);
+    PASS();
+}
+
 int main() { return runAllTests(); }

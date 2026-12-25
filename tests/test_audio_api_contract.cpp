@@ -51,6 +51,11 @@ static const char* kPrelude = R"JS(
         if (!err) throw new Error(what + ": did not throw");
         if (!(err instanceof ctor)) throw new Error(what + ": threw " + err + ", not " + ctor.name);
     }
+    function expectNamed(fn, name, what) {
+        let err = null;
+        try { fn(); } catch (e) { err = e; }
+        if (!err || err.name !== name) throw new Error(what + ": threw " + err + ", not " + name);
+    }
     function peak(out, from, to) {
         let p = 0;
         for (let i = from; i < to; i++) p = Math.max(p, Math.abs(out[i]));
@@ -171,11 +176,12 @@ static void test_typed_array_args() {
         expectThrows(() => buf.copyToChannel([1, 2], 0), TypeError, "copyToChannel with a plain array");
 
         // Inputs that also take a plain array of numbers.
-        rejects("createPeriodicWave real", (x) => ctx.createPeriodicWave(x, new Float32Array(8)));
-        rejects("createPeriodicWave imag", (x) => ctx.createPeriodicWave(new Float32Array(8), x));
+        // A sequence of numbers: any list of them does.
+        ctx.createPeriodicWave(new Int16Array([0, 1]), new Float64Array([0, 0]));
+        expectThrows(() => ctx.createPeriodicWave([0, NaN], [0, 0]), TypeError, "createPeriodicWave with NaN");
+        expectThrows(() => ctx.createPeriodicWave([0, 1]), TypeError, "createPeriodicWave with one half");
         ctx.createPeriodicWave([0, 1], [0, 0]);
-        ctx.createPeriodicWave(new Float32Array([0, 1, 0.5]), new Float32Array([0, 0]));
-        rejects("new PeriodicWave(ctx, {real})", (x) => new PeriodicWave(ctx, { real: x, imag: [0, 0] }));
+        ctx.createPeriodicWave(new Float32Array([0, 1, 0.5]), new Float32Array(3));
         expectThrows(() => new PeriodicWave([0, 1], [0, 0]), TypeError, "new PeriodicWave without a context");
         const pw = new PeriodicWave(ctx, { real: [0, 1], imag: [0, 0], disableNormalization: true });
         const osc = ctx.createOscillator();
@@ -188,7 +194,8 @@ static void test_typed_array_args() {
         ws.curve = null;
 
         const g = ctx.createGain();
-        rejects("setValueCurveAtTime", (x) => g.gain.setValueCurveAtTime(x, ctx.currentTime, 0.1));
+        // (A curve too is any list of numbers.)
+        ctx.createGain().gain.setValueCurveAtTime(new Int16Array([0, 1]), 100, 1);
         g.gain.setValueCurveAtTime([0, 1], ctx.currentTime, 0.1);
 
         // Engine-level inputs.
@@ -227,14 +234,14 @@ static void test_validation_and_defaults() {
         expectThrows(() => { conv.buffer = new Float32Array(4); }, TypeError, "buffer = Float32Array on a convolver");
         // Sizes from script: saturated and capped, never an undefined
         // conversion or an allocation that throws out of the binding.
-        expectThrows(() => new AudioBuffer({ length: 1e10 }), RangeError, "new AudioBuffer length 1e10");
-        expectThrows(() => new AudioBuffer({ length: Infinity }), RangeError, "new AudioBuffer length Infinity");
-        expectThrows(() => new AudioBuffer({ length: NaN }), TypeError, "new AudioBuffer length NaN");
-        expectThrows(() => new AudioBuffer({ length: 1 << 24, numberOfChannels: 1e9 }), RangeError,
+        expectThrows(() => new AudioBuffer({ length: 1e10, sampleRate: 48000 }), RangeError, "new AudioBuffer length 1e10");
+        expectNamed(() => new AudioBuffer({ length: Infinity, sampleRate: 48000 }), "NotSupportedError", "new AudioBuffer length Infinity");
+        expectNamed(() => new AudioBuffer({ length: NaN, sampleRate: 48000 }), "NotSupportedError", "new AudioBuffer length NaN");
+        expectThrows(() => new AudioBuffer({ length: 1 << 24, numberOfChannels: 32, sampleRate: 48000 }), RangeError,
                      "new AudioBuffer: 32 channels x 2^24 frames is over the limit");
         expectThrows(() => ctx.createBuffer(2, 2e9, sr), RangeError, "createBuffer 2e9 frames");
-        expect(new AudioBuffer({ length: 8, numberOfChannels: 1e9 }).numberOfChannels === 32,
-               "numberOfChannels 1e9 clamps to 32");
+        expectNamed(() => new AudioBuffer({ length: 8, numberOfChannels: 1e9, sampleRate: 48000 }), "NotSupportedError",
+                     "numberOfChannels 1e9");
         const b = ctx.createBuffer(1, 64, sr);
         src.buffer = b;
         expect(src.buffer === b, "buffer reads back");
@@ -257,7 +264,7 @@ static void test_validation_and_defaults() {
         ctx.renderBlock(256);
 
         expect(ctx.createBuffer(1, 10).sampleRate === sr, "createBuffer defaults to the context rate");
-        expect(new AudioBuffer({ length: 10 }).sampleRate === sr, "new AudioBuffer defaults to the context rate");
+        expectThrows(() => new AudioBuffer({ length: 10 }), TypeError, "new AudioBuffer without a rate");
         expect(ctx.createBuffer(1, 10, 22050).sampleRate === 22050, "an explicit rate is kept");
 
         // createClip(AudioBuffer) honours the buffer's rate.
@@ -477,9 +484,10 @@ static void test_wrong_receiver() {
         // A forged context is not a context: `state` answers the unbranded
         // default rather than reading a std::string out of foreign memory.
         const stateGet = Object.getOwnPropertyDescriptor(AudioContext.prototype, "state").get;
-        expect(stateGet.call(forged.ACTX) === "running", "forged context state");
-        ctx.suspend.call(forged.ACTX);
-        expect(ctx.state === "running", "suspend on a forged context leaves the real one alone");
+        expect(stateGet.call(forged.ACTX) === "closed", "forged context state");
+        const before = ctx.state;
+        ctx.suspend.call(forged.ACTX).catch(() => {});
+        expect(ctx.state === before, "suspend on a forged context leaves the real one alone");
 
         const buf = ctx.createBuffer(1, 128, sr);
         const gain = ctx.createGain();

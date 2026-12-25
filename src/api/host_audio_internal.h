@@ -54,7 +54,7 @@ inline constexpr uint32_t kHostMediaStreamTag        = 0x4D535452u; // 'MSTR'
 
 struct HostAudioContext {
     uint32_t tag = kHostAudioContextTag;
-    std::string state = "running";
+    std::string state = "suspended";
     LiveContextRef live;
     ~HostAudioContext();
 };
@@ -68,6 +68,7 @@ struct HostAudioContext {
 struct HostAudioNode {
     uint32_t tag = kHostAudioNodeTag;
     GraphNodeRef node;
+    bool hadBuffer = false;  // an AudioBufferSourceNode takes one buffer, ever
 
     HostAudioNode() = default;
     HostAudioNode(const HostAudioNode&) = delete;
@@ -86,7 +87,7 @@ struct HostAudioParamHandle {
     ParamRef param;
 
     double valueGet() const noexcept;
-    void valueSet(double v) noexcept;
+    void valueSet(double v);
     double defaultValueGet() const noexcept { return param ? static_cast<double>(param->defaultValue) : 1.0; }
     double minValueGet() const noexcept { return param ? static_cast<double>(param->minValue) : static_cast<double>(-3.4e38f); }
     double maxValueGet() const noexcept { return param ? static_cast<double>(param->maxValue) : static_cast<double>(3.4e38f); }
@@ -109,14 +110,18 @@ AudioGraph& requireGraph(Value context, const char* who);
 // The sample rate a context renders at; the engine's for anything else.
 int contextSampleRate(Value context);
 
-LiveContextRef openLiveContext();
+LiveContextRef openLiveContext(int sampleRate);  // 0: the engine's
+// A sound from outside for `context`'s graph, brought at the engine's rate.
+std::shared_ptr<GraphInput> makeGraphInput(Value context, int stride);
 void closeLiveContext(const LiveContextRef& live);
 // Whether another AudioContext is open.
-bool otherLiveContexts(const LiveContextRef& than);
+bool anyLiveContext();
 // A source of a live graph that has begun: it counts as playing, and its JS
 // node is held, as Web Audio keeps a playing source alive, until it has ended;
 // then `ended` is fired at it. Nothing for an offline graph's.
 void holdPlayingSource(const GraphNodeRef& node, Value object);
+// The same for an offline context's, which holds its own (host_audio_offline.cpp).
+void holdOfflineSource(Value object);
 // The microphone's captured frames into `node`'s input, until it is gone.
 void feedFromMic(const GraphNodeRef& node);
 // Every live graph's changes to its renderer now, whether or not this turn of
@@ -143,9 +148,9 @@ struct HostPeriodicWave {
 
 struct HostAnalyserNode : HostAudioNode {
     int fftSize = 2048;
-    float minDecibels = -100.0f;
-    float maxDecibels = -30.0f;
-    float smoothingTimeConstant = 0.8f;
+    double minDecibels = -100.0;
+    double maxDecibels = -30.0;
+    double smoothingTimeConstant = 0.8;
     // What it reads: 0 = what is connected to it, and with nothing connected
     // the engine's whole output; 1 = the microphone; 2 = both summed (the
     // microphone only while it is not muted).
@@ -197,6 +202,10 @@ void dispatchTargetEvent(Value target, const char* type, Value event);
 // addEventListener / removeEventListener / dispatchEvent on a prototype (the
 // EventTarget members of AudioNode and AudioContext).
 void decorateEventTargetMembers(ObjectBuilder& b);
+void inheritEventTarget(HostClass& cls);
+// On the next tick `state` is the context's, its `statechange` is due and
+// `promise` resolves. Without a promise: the start of a new one.
+void changeStateOnTick(Value context, const char* state, Value promise);
 // Fire `type` at `target` on the next tick (tickLiveParams), as the context's
 // statechange is queued after the change it reports.
 void queueTargetEvent(Value target, const char* type);
@@ -320,8 +329,8 @@ struct ParamSpec {
     bool alwaysKRate = false;
 };
 // Joins `host` (its own, new) to `graph` as `render`, with the channel mixing
-// Web Audio gives its kind, and makes its JS object: `context` and each param
-// are properties of it.
+// Web Audio gives its kind, and makes its JS object, which has `context` and, by
+// "_<name>", each param.
 Value makeAudioNode(Value context, HostClass& cls, std::unique_ptr<HostAudioNode> host,
                     std::shared_ptr<RenderNode> render, std::span<const ParamSpec> params = {});
 // Joins `render` to `graph` with the channel mixing Web Audio gives its kind.
@@ -332,10 +341,17 @@ Value asSubclass(Value instance, HostClass& cls, Value node);
 // A node constructor, `new X(context, options)`: `make` checks the context, and
 // each of `members` that the options have is then set on the node, a param's
 // value or the property of that name. So are the three channel mixing members.
+// `params`: its AudioParams, read-only accessors of the class.
+// What a script may ask an AudioBuffer to be; throws NotSupportedError else.
+void requireBufferShape(double channels, double length, double sampleRate);
+
 void installNodeClass(HostClass& cls, const char* name, Value (*make)(Value context, Value options),
-                      std::function<void(ObjectBuilder&)> decorate, std::vector<const char*> members);
+                      std::function<void(ObjectBuilder&)> decorate, std::vector<const char*> members,
+                      std::vector<const char*> params = {});
 void applyNodeOptions(Value node, Value options, const std::vector<const char*>& members);
 // A member of an options object, or `fallback` when there is none.
+// WebIDL's integers: what is not finite is 0.
+double integerOption(Value options, const char* name, double fallback);
 double numberOption(Value options, const char* name, double fallback);
 
 // AudioNode and GainNode (host_audio_nodes.cpp), the sources
@@ -350,6 +366,7 @@ Value makeOscillatorNodeValue(Value context, Value options);
 Value makeConstantSourceNodeValue(Value context, Value options);
 Value makeAudioBufferSourceNodeValue(Value context, Value options);
 Value makePeriodicWaveValue(std::vector<float> real, std::vector<float> imag, bool disableNorm);
+Value periodicWaveOf(Value real, Value imag, bool disableNorm);  // as a script gives them
 
 // BiquadFilterNode and IIRFilterNode (host_audio_filters.cpp)
 void installAudioFilterGlobals();
@@ -370,12 +387,25 @@ void decorateAudioContextProto(ObjectBuilder& b);
 // The node factories and decodeAudioData, on AudioContext.prototype and
 // OfflineAudioContext.prototype alike.
 void decorateBaseAudioContextMembers(ObjectBuilder& b);
-Value makeAudioContextValue();
+Value makeAudioContextValue(Value options);
 
 // OfflineAudioContext (host_audio_offline.cpp)
 void installOfflineAudioGlobals();
 AudioGraph* offlineContextGraph(Value context);
 extern HostClass g_offlineAudioContextClass;
+
+// ScriptProcessorNode (host_audio_script.cpp).
+void installAudioScriptGlobals();
+Value makeScriptProcessorNodeValue(Value context, std::span<const Value> args);
+// The `audioprocess` events that are due, of `graph` alone or, without one, of
+// every live graph. Runs JS.
+void tickScriptProcessors(const AudioGraph* graph = nullptr);
+// The frame at which the next of `graph`'s script processors has to be asked,
+// after `frame`; INT64_MAX without one.
+int64_t nextScriptFrame(const AudioGraph& graph, int64_t frame);
+void shutdownScriptProcessors();
+// Keeps `object` for as long as `context` is.
+void keepWithContext(Value context, Value object);
 
 // Panners, the destination and the listener (host_audio_spatial.cpp)
 void installAudioSpatialGlobals();

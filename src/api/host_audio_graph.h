@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -39,9 +40,9 @@ struct HostAudioParam {
     bool alwaysKRate = false;
     std::vector<ParamTimelineEvent> timeline;
 
-    // Whose it is, and which of its params; -1: the listener's.
+    // Whose it is, and which of its params.
     std::weak_ptr<GraphNode> node;
-    int index = -1;
+    int index = 0;
     AudioGraph* graph = nullptr;  // null once the graph is gone
     std::shared_ptr<RenderParam> render = std::make_shared<RenderParam>();
     bool dirty = false;
@@ -49,6 +50,8 @@ struct HostAudioParam {
     // The time a schedule call counts as "now".
     double now() const;
     float evaluate(double t) const;
+    // The events are whole and in range already: the binding checks what a script gives.
+    void requireOutsideCurves(double time) const;
     void addSetValue(float val, double startTime);
     void addLinearRamp(float val, double endTime);
     void addExponentialRamp(float val, double endTime);
@@ -99,14 +102,13 @@ using GraphNodeRef = std::shared_ptr<GraphNode>;
 
 class AudioGraph {
 public:
-    // `clock`: an offline context's time; null for a live one, which has the
-    // engine's.
-    AudioGraph(double sampleRate, std::shared_ptr<const double> clock);
+    // `clock`: the context's time in seconds.
+    AudioGraph(double sampleRate, bool live, std::function<double()> clock);
     ~AudioGraph();
     AudioGraph(const AudioGraph&) = delete;
     AudioGraph& operator=(const AudioGraph&) = delete;
 
-    bool live() const { return clock_ == nullptr; }
+    bool live() const { return live_; }
     double sampleRate() const { return renderer_->sampleRate(); }
     double now() const;
     const std::shared_ptr<Renderer>& renderer() const { return renderer_; }
@@ -119,6 +121,10 @@ public:
     // the engine's listener, which is everyone's.
     using ListenerParams = std::array<ParamRef, 9>;
     const ListenerParams& listener() const { return listener_; }
+    // They are on a timeline or audio is connected to them: the renderer
+    // follows them itself, frame by frame.
+    bool listenerDriven() const;
+    const std::vector<GraphNodeRef>& nodes() const { return nodes_; }
     ListenerState listenerAt(double t) const;
     // Its context was closed.
     bool closed = false;
@@ -151,7 +157,7 @@ public:
     // Once a frame: frees what the renderer is done with, publishes what had
     // to wait, lets go of nodes nobody can hear.
     void tick();
-    bool empty() const { return nodes_.size() <= 1; }
+    bool empty() const { return nodes_.size() <= 2; }
 
 private:
     void touch();
@@ -160,12 +166,14 @@ private:
     std::unique_ptr<Plan> makePlan();
 
     std::shared_ptr<Renderer> renderer_;
-    std::shared_ptr<const double> clock_;
-    std::vector<GraphNodeRef> nodes_;  // the destination first, then as made
+    const bool live_;
+    const std::function<double()> clock_;
+    std::vector<GraphNodeRef> nodes_;  // the destination and the listener first, then as made
     std::vector<ParamRef> dirtyParams_;
     ListenerParams listener_;
     ListenerState heardFrom_;  // as last given to the engine
     bool listenerChanged_ = false;
+    bool listenerDrives_ = false;  // in the last plan
     bool reshaped_ = false;
     bool asked_ = false;   // for a flush at the checkpoint
     int cuts_ = 0;         // edges fading out in the last plan

@@ -306,6 +306,20 @@ if(TARGET broaudio_api)
         )
     endif()
 
+    # What members and constructor options do, and what they refuse.
+    add_executable(broaudio_test_api_nodes test_audio_api_nodes.cpp)
+    target_link_libraries(broaudio_test_api_nodes PRIVATE broaudio_api bronze_runtime_shared)
+    if(WIN32)
+        add_custom_command(TARGET broaudio_test_api_nodes POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:bronze_runtime_shared>
+                $<TARGET_FILE_DIR:broaudio_test_api_nodes>
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_LINKER_FILE:bronze_runtime_shared>
+                $<TARGET_FILE_DIR:broaudio_test_api_nodes>
+        )
+    endif()
+
     # AudioWorkletNodes in a graph, live and offline, and on a device.
     add_executable(broaudio_test_api_worklet test_audio_api_worklet.cpp)
     target_link_libraries(broaudio_test_api_worklet PRIVATE broaudio_api bronze_runtime_shared)
@@ -367,7 +381,8 @@ if(TARGET broaudio_api)
     if(BRASS_HOST_BACKEND)
         foreach(plain_test broaudio_test_api_gc broaudio_test_api_live broaudio_test_api_contract
                            broaudio_test_api_synth broaudio_test_api_ear_fit broaudio_test_api_ear_impact
-                           broaudio_test_api_offline broaudio_test_api_graph broaudio_test_api_worklet)
+                           broaudio_test_api_offline broaudio_test_api_graph broaudio_test_api_nodes
+                         broaudio_test_api_worklet)
             add_test(NAME ${plain_test} COMMAND ${plain_test})
             if(WIN32)
                 set_tests_properties(${plain_test} PROPERTIES
@@ -383,7 +398,8 @@ if(TARGET broaudio_api)
                          broaudio_test_destination broaudio_test_api_gc
                          broaudio_test_api_live broaudio_test_api_contract
                          broaudio_test_api_synth broaudio_test_api_ear_fit broaudio_test_api_ear_impact
-                         broaudio_test_api_offline broaudio_test_api_graph broaudio_test_api_worklet)
+                         broaudio_test_api_offline broaudio_test_api_graph broaudio_test_api_nodes
+                         broaudio_test_api_worklet)
             add_test(NAME ${api_test}_gcstress COMMAND ${api_test})
             if(WIN32)
                 set_tests_properties(${api_test}_gcstress PROPERTIES
@@ -393,5 +409,7 @@ if(TARGET broaudio_api)
                     ENVIRONMENT "BRONZE_GC_STRESS=1;BRONZE_GC_POISON=1")
             endif()
         endforeach()
+        # On a device, in real time: a worklet thread that is kept waiting leaves a gap.
+        set_tests_properties(broaudio_test_api_worklet broaudio_test_api_worklet_gcstress PROPERTIES RUN_SERIAL TRUE)
     endif()
 endif()

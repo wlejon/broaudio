@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -24,6 +25,44 @@ inline double numAt(std::span<const Value> args, size_t i) {
     if (ev::isObject(v)) return 0.0;
     double d = ev::toDouble(v);
     return std::isfinite(d) ? d : 0.0;
+}
+
+// WebIDL's `double`, as Web Audio's own members take it: a TypeError when it is
+// missing or not a finite number.
+inline double finiteAt(std::span<const Value> args, size_t i, const char* what) {
+    const double d = i < args.size() ? ev::toDouble(args[i]) : std::numeric_limits<double>::quiet_NaN();
+    if (!std::isfinite(d)) ev::throwTypeError(std::string(what) + " must be a finite number");
+    return d;
+}
+
+// A time or a length of time: a RangeError when it is negative.
+inline double timeAt(std::span<const Value> args, size_t i, const char* what) {
+    const double t = finiteAt(args, i, what);
+    if (t < 0.0) ev::throwRangeError(std::string(what) + " must not be negative");
+    return t;
+}
+
+// WebIDL's `float`: what a float cannot hold is no number either.
+inline float floatAt(std::span<const Value> args, size_t i, const char* what) {
+    const double v = finiteAt(args, i, what);
+    if (!std::isfinite(static_cast<float>(v))) ev::throwTypeError(std::string(what) + " is too large");
+    return static_cast<float>(v);
+}
+
+// WebIDL's `sequence<double>`: a typed array of any kind or an array; a
+// TypeError when one of them is not a finite number.
+inline std::vector<double> finiteNumbers(Value v, const char* what) {
+    if (!ev::isObject(v) || ev::isFunction(v)) ev::throwTypeError(std::string(what) + " must be an array of numbers");
+    ev::Persistent list(v);
+    const Value lengthV = ev::getProperty(list.get(), "length");
+    const double length = ev::isNumber(lengthV) ? ev::toDouble(lengthV) : -1.0;
+    if (!(length >= 0.0 && length <= (1 << 26))) ev::throwTypeError(std::string(what) + " must be an array of numbers");
+    std::vector<double> out(static_cast<size_t>(length));
+    for (size_t i = 0; i < out.size(); ++i) {
+        const Value at = ev::getElement(list.get(), static_cast<uint32_t>(i));
+        out[i] = finiteAt(std::span<const Value>(&at, 1), 0, what);
+    }
+    return out;
 }
 
 // Optional trailing rampSeconds (setPlaybackGain / setPlaybackSend /
@@ -113,10 +152,23 @@ inline bool hasArg(std::span<const Value> args, size_t i) {
     return i < args.size() && !ev::isUndefined(args[i]);
 }
 
+// What throwDomException throws, made and not thrown. A name JavaScript has an
+// error class for (TypeError, ...) makes one of those; none, a plain Error.
 inline Value hostMakeDomError(const char* name, const std::string& message) {
     // Each allocation below may move every Value before it, so the message,
     // the constructor and the error all ride in Persistents.
     ev::Persistent msgVal(ev::fromUtf8(message));
+    if (name && name[0]) {
+        const std::string_view n(name);
+        const bool native = n == "Error" || n == "TypeError" || n == "RangeError" || n == "SyntaxError" || n == "ReferenceError";
+        const ev::GlobalValue cls = ev::globalValue(native ? n : std::string_view("DOMException"));
+        if (cls.found && ev::isFunction(cls.value)) {
+            ev::Persistent ctor(cls.value), nameVal(ev::fromUtf8(name));
+            const Value args[2] = {msgVal.get(), nameVal.get()};
+            const ev::CallResult r = ev::construct(ctor.get(), std::span<const Value>(args, native ? 1 : 2));
+            if (!r.thrown) return r.value;
+        }
+    }
     auto g = ev::globalValue("Error");
     ev::Persistent errObj;
     if (g.found && ev::isFunction(g.value)) {
@@ -193,6 +245,13 @@ inline void throwArrayTypeError(Value v, const char* what, const char* expected)
     if (isDetachedBuffer(v)) msg += " (its buffer is detached)";
     else if (ev::isTypedArray(v)) msg += " (got a typed array of another element type)";
     ev::throwTypeError(msg);
+}
+
+// Web Audio takes no view of memory another thread may write.
+inline void refuseShared(Value view, const char* what) {
+    if (ev::isSharedArrayBuffer(ev::getProperty(view, "buffer"))) {
+        ev::throwTypeError(std::string(what) + " cannot be a view of a SharedArrayBuffer");
+    }
 }
 
 enum class FloatArrayArg : uint8_t {

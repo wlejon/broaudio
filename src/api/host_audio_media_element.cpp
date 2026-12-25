@@ -60,13 +60,14 @@ Value makeMediaElementSourceNodeValue(Value contextValue, Value element) {
     return makeOutputSourceNodeValue(context.get(), std::move(out), g_mediaElementAudioSourceNodeClass);
 }
 
-Value makeOutputSourceNodeValue(Value context, std::shared_ptr<MediaElementOutput> out, HostClass& nodeClass) {
+Value makeOutputSourceNodeValue(Value contextValue, std::shared_ptr<MediaElementOutput> out, HostClass& nodeClass) {
+    ev::Persistent context(contextValue);
     auto render = std::make_shared<RenderNode>(AudioNodeType::MediaElementSource, 0, 1);
-    render->input = std::make_shared<GraphInput>(2);
+    render->input = makeGraphInput(context.get(), 2);
     ElementSource s;
     s.output = out;
     if (auto* e = getAudioEngine()) s.bus = e->createBus(render->input->ring);
-    s.node.set(makeAudioNode(context, nodeClass, std::make_unique<HostAudioNode>(), std::move(render)));
+    s.node.set(makeAudioNode(context.get(), nodeClass, std::make_unique<HostAudioNode>(), std::move(render)));
     out->taken = true;
     out->gain = 1.0f;
     out->pan = 0.0f;

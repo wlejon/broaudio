@@ -92,6 +92,9 @@ static const char* kPrelude = R"JS(
         });
         registerProcessor('clock', class extends AudioWorkletProcessor {
             process(inputs, outputs) { outputs[0][0].fill(currentFrame); return true; }
+        });
+        registerProcessor('throws', class extends AudioWorkletProcessor {
+            process() { throw new Error('on purpose'); }
         });`;
 )JS";
 
@@ -174,6 +177,23 @@ int main() {
         }
         expect(loudest > 0.5, 'silent: ' + loudest);
         await ctx.close();
+    )JS");
+
+    run("ports before their handlers, and errors with a place", false, R"JS(
+        const c = new OfflineAudioContext(1, 256, 48000);
+        expect(c.audioWorklet.port instanceof MessagePort, 'a port before addModule()');
+        await c.audioWorklet.addModule(MODULE);
+        const w = new AudioWorkletNode(c, 'scale');
+        w.port.postMessage({ sign: 3 });
+        await new Promise((done) => { let n = 0; globalThis.onTick = () => { if (++n === 20) done(); }; });
+        const said = await new Promise((done) => { w.port.addEventListener('message', (e) => done(e.data)); w.port.start(); });
+        expect(said.was === 3, 'kept until start(): ' + JSON.stringify(said));
+        const bad = new AudioWorkletNode(c, 'throws');
+        const failed = new Promise((done) => { bad.onprocessorerror = done; });
+        bad.connect(c.destination);
+        await c.startRendering();
+        const e = await failed;
+        expect(e.message === 'Error: on purpose' && e.lineno > 0 && e.colno > 0, e.message + ' at ' + e.lineno + ':' + e.colno);
     )JS");
 
     run("on a device: messages, and over to the worklet's thread and back", true, R"JS(

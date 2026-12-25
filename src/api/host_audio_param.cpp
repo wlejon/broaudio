@@ -39,7 +39,16 @@ double HostAudioParam::now() const {
     return e ? e->currentTime() : 0.0;
 }
 
+// Keeps the points in order, a later call after an earlier one of the same time,
+// and lets go of those that say nothing about now any more. A point in the past
+// counts from now.
 void HostAudioParam::insert(ParamTimelineEvent e) {
+    const double t = now();
+    e.time = std::max(e.time, t);
+    size_t settled = 0;
+    for (size_t i = 0; i < timeline.size() && timeline[i].time <= t; ++i)
+        if (timeline[i].type != ParamEventType::SetTarget && timeline[i].type != ParamEventType::SetValueCurve) settled = i;
+    timeline.erase(timeline.begin(), timeline.begin() + static_cast<std::ptrdiff_t>(settled));
     const auto it = std::upper_bound(timeline.begin(), timeline.end(), e.time,
                                      [](double t, const ParamTimelineEvent& o) { return t < o.time; });
     timeline.insert(it, std::move(e));
@@ -50,71 +59,97 @@ void HostAudioParam::anchor() {
     if (timeline.empty()) addSetValue(value, now());
 }
 
+// NotSupportedError for a point inside a curve.
+void HostAudioParam::requireOutsideCurves(double time) const {
+    const double at = std::max(time, now());
+    for (const ParamTimelineEvent& e : timeline)
+        if (e.type == ParamEventType::SetValueCurve && at >= e.time && at < e.end())
+            throwNotSupportedError("AudioParam: a setValueCurveAtTime() is under way at that time");
+}
+
 void HostAudioParam::addSetValue(float val, double startTime) {
-    if (!std::isfinite(val) || !std::isfinite(startTime)) return;
     ParamTimelineEvent e;
     e.time = startTime;
-    e.value = std::clamp(val, minValue, maxValue);
+    e.value = val;
     insert(std::move(e));
 }
 
 void HostAudioParam::addLinearRamp(float val, double endTime) {
-    if (!std::isfinite(val) || !std::isfinite(endTime)) return;
     anchor();
     ParamTimelineEvent e;
     e.type = ParamEventType::LinearRamp;
     e.time = endTime;
-    e.value = std::clamp(val, minValue, maxValue);
+    e.value = val;
     insert(std::move(e));
 }
 
 void HostAudioParam::addExponentialRamp(float val, double endTime) {
-    if (!std::isfinite(val) || !std::isfinite(endTime)) return;
     anchor();
     ParamTimelineEvent e;
     e.type = ParamEventType::ExponentialRamp;
     e.time = endTime;
-    e.value = std::clamp(val, minValue, maxValue);
+    e.value = val;
     insert(std::move(e));
 }
 
 void HostAudioParam::addSetTarget(float target, double startTime, float timeConstant) {
-    if (!std::isfinite(target) || !std::isfinite(startTime) || !std::isfinite(timeConstant)) return;
     anchor();
     ParamTimelineEvent e;
     e.type = ParamEventType::SetTarget;
     e.time = startTime;
-    e.value = std::clamp(target, minValue, maxValue);
+    e.value = target;
     e.timeConstant = timeConstant;
     insert(std::move(e));
 }
 
 void HostAudioParam::addSetValueCurve(const float* data, size_t count, double startTime, double duration) {
-    if (!std::isfinite(startTime) || !std::isfinite(duration)) return;
     ParamTimelineEvent e;
     e.type = ParamEventType::SetValueCurve;
     e.time = startTime;
     e.duration = duration;
     e.curve.assign(data, data + count);
-    for (float& v : e.curve) v = std::isfinite(v) ? std::clamp(v, minValue, maxValue) : defaultValue;
     insert(std::move(e));
 }
 
+// Also a curve that is under way at that time.
 void HostAudioParam::cancelScheduledValues(double cancelTime) {
-    auto it = std::lower_bound(timeline.begin(), timeline.end(), cancelTime,
-        [](const ParamTimelineEvent& e, double t) { return e.time < t; });
-    timeline.erase(it, timeline.end());
+    const double at = std::max(cancelTime, now());
+    std::erase_if(timeline, [&](const ParamTimelineEvent& e) {
+        return e.time >= at || (e.type == ParamEventType::SetValueCurve && at < e.end());
+    });
 }
 
+// What was under way goes on up to that time, a ramp along the line it was on, a
+// curve along its own.
 void HostAudioParam::cancelAndHoldAtTime(double cancelTime) {
-    float heldVal = evaluate(cancelTime);
-    cancelScheduledValues(cancelTime);
-    addSetValue(heldVal, cancelTime);
+    const double at = std::max(cancelTime, now());
+    std::erase_if(timeline, [&](const ParamTimelineEvent& e) { return e.type == ParamEventType::SetValueCurve && e.time >= at; });
+    for (ParamTimelineEvent& e : timeline) {
+        if (e.type != ParamEventType::SetValueCurve || at >= e.end()) continue;
+        e.cut = at;
+        std::erase_if(timeline, [&](const ParamTimelineEvent& later) { return later.time > at; });
+        return;
+    }
+    ParamTimelineEvent hold;
+    hold.time = at;
+    hold.value = paramSegmentAt(value, timeline, at).at(at);
+    const auto later = std::upper_bound(timeline.begin(), timeline.end(), at,
+                                        [](double t, const ParamTimelineEvent& e) { return t < e.time; });
+    if (later != timeline.end() && (later->type == ParamEventType::LinearRamp || later->type == ParamEventType::ExponentialRamp))
+        hold.type = later->type;
+    timeline.erase(later, timeline.end());
+    if (!timeline.empty() || hold.type != ParamEventType::SetValue) insert(std::move(hold));
 }
 
+// `value = val`: with a timeline, a point of it now.
 void setAudioParamValue(const ParamRef& p, float val) {
-    p->timeline.clear();
-    p->value = std::clamp(val, p->minValue, p->maxValue);
+    val = std::clamp(val, p->minValue, p->maxValue);
+    if (p->timeline.empty()) {
+        p->value = val;
+    } else {
+        p->requireOutsideCurves(p->now());
+        p->addSetValue(val, p->now());
+    }
     if (p->graph) p->graph->paramChanged(p);
 }
 
@@ -128,8 +163,16 @@ double HostAudioParamHandle::valueGet() const noexcept {
     return static_cast<double>(param->evaluate(param->now()));
 }
 
-void HostAudioParamHandle::valueSet(double v) noexcept {
+void HostAudioParamHandle::valueSet(double v) {
+    if (!std::isfinite(v) || std::abs(v) > kMostFloat) ev::throwTypeError("AudioParam.value must be a finite number");
     if (param) setAudioParamValue(param, static_cast<float>(v));
+}
+
+static ParamRef paramArg(Value self, std::span<const Value> a, size_t needed) {
+    ParamRef p = hostAudioParamRef(self);
+    if (!p) ev::throwTypeError("AudioParam: not an AudioParam");
+    if (a.size() < needed) ev::throwTypeError("AudioParam: " + std::to_string(needed) + " arguments required");
+    return p;
 }
 
 static void decorateAudioParamProto(ObjectBuilder& b) {
@@ -148,86 +191,81 @@ static void decorateAudioParamProto(ObjectBuilder& b) {
         return ev::undefined();
     });
 
-    b.def("setValueAtTime", 2, [](Value self_, std::span<const Value> a) -> Value {
-        ParamRef p = hostAudioParamRef(self_);
-        if (p && !a.empty()) {
-            float val = static_cast<float>(numAt(a, 0));
-            double time = a.size() >= 2 ? numAt(a, 1) : 0.0;
-            p->addSetValue(val, time);
-            paramTimelineChanged(p);
-        }
-        return self_;
+    b.def("setValueAtTime", 2, [](Value self, std::span<const Value> a) -> Value {
+        const ParamRef p = paramArg(self, a, 2);
+        const float v = floatAt(a, 0, "setValueAtTime: value");
+        const double t = timeAt(a, 1, "setValueAtTime: startTime");
+        p->requireOutsideCurves(t);
+        p->addSetValue(v, t);
+        paramTimelineChanged(p);
+        return self;
     });
 
-    b.def("linearRampToValueAtTime", 2, [](Value self_, std::span<const Value> a) -> Value {
-        ParamRef p = hostAudioParamRef(self_);
-        if (p && !a.empty()) {
-            float val = static_cast<float>(numAt(a, 0));
-            double time = a.size() >= 2 ? numAt(a, 1) : 0.0;
-            p->addLinearRamp(val, time);
-            paramTimelineChanged(p);
-        }
-        return self_;
+    b.def("linearRampToValueAtTime", 2, [](Value self, std::span<const Value> a) -> Value {
+        const ParamRef p = paramArg(self, a, 2);
+        const float v = floatAt(a, 0, "linearRampToValueAtTime: value");
+        const double t = timeAt(a, 1, "linearRampToValueAtTime: endTime");
+        p->requireOutsideCurves(t);
+        p->addLinearRamp(v, t);
+        paramTimelineChanged(p);
+        return self;
     });
 
-    b.def("exponentialRampToValueAtTime", 2, [](Value self_, std::span<const Value> a) -> Value {
-        ParamRef p = hostAudioParamRef(self_);
-        if (p && !a.empty()) {
-            float val = static_cast<float>(numAt(a, 0));
-            double time = a.size() >= 2 ? numAt(a, 1) : 0.0;
-            p->addExponentialRamp(val, time);
-            paramTimelineChanged(p);
-        }
-        return self_;
+    b.def("exponentialRampToValueAtTime", 2, [](Value self, std::span<const Value> a) -> Value {
+        const ParamRef p = paramArg(self, a, 2);
+        const float v = floatAt(a, 0, "exponentialRampToValueAtTime: value");
+        if (v == 0.0f) return ev::throwRangeError("exponentialRampToValueAtTime: value must not be 0");
+        const double t = timeAt(a, 1, "exponentialRampToValueAtTime: endTime");
+        p->requireOutsideCurves(t);
+        p->addExponentialRamp(v, t);
+        paramTimelineChanged(p);
+        return self;
     });
 
-    b.def("setTargetAtTime", 3, [](Value self_, std::span<const Value> a) -> Value {
-        ParamRef p = hostAudioParamRef(self_);
-        if (p && !a.empty()) {
-            float target = static_cast<float>(numAt(a, 0));
-            double startTime = a.size() >= 2 ? numAt(a, 1) : 0.0;
-            float timeConstant = a.size() >= 3 ? static_cast<float>(numAt(a, 2)) : 0.0f;
-            p->addSetTarget(target, startTime, timeConstant);
-            paramTimelineChanged(p);
-        }
-        return self_;
+    b.def("setTargetAtTime", 3, [](Value self, std::span<const Value> a) -> Value {
+        const ParamRef p = paramArg(self, a, 3);
+        const float target = floatAt(a, 0, "setTargetAtTime: target");
+        const double t = timeAt(a, 1, "setTargetAtTime: startTime");
+        const double timeConstant = timeAt(a, 2, "setTargetAtTime: timeConstant");
+        p->requireOutsideCurves(t);
+        p->addSetTarget(target, t, static_cast<float>(timeConstant));
+        paramTimelineChanged(p);
+        return self;
     });
 
     b.def("setValueCurveAtTime", 3, [](Value self_, std::span<const Value> a) -> Value {
-        ParamRef p = hostAudioParamRef(self_);
+        const ParamRef p = paramArg(self_, a, 3);
         // Reading a plain-array curve allocates; the receiver is returned
         // afterwards, so it is rooted first.
         ev::Persistent self(self_);
-        if (p && !a.empty()) {
-            std::vector<float> curve;
-            double startTime = a.size() >= 2 ? numAt(a, 1) : 0.0;
-            double duration = a.size() >= 3 ? numAt(a, 2) : 0.0;
-            if (!readFloatArrayArg(a[0], FloatArrayArg::Float32OrPlain,
-                                   "AudioParam.setValueCurveAtTime: values", curve)) {
-                return ev::undefined();
+        const std::vector<double> values = finiteNumbers(a[0], "setValueCurveAtTime: values");
+        const std::vector<float> curve(values.begin(), values.end());
+        const double t = std::max(timeAt(a, 1, "setValueCurveAtTime: startTime"), p->now());
+        const double duration = finiteAt(a, 2, "setValueCurveAtTime: duration");
+        if (duration <= 0.0) return ev::throwRangeError("setValueCurveAtTime: duration must be over 0");
+        if (curve.size() < 2) return throwInvalidStateError("setValueCurveAtTime: needs 2 values or more");
+        p->requireOutsideCurves(t);
+        for (const ParamTimelineEvent& e : p->timeline)
+            if (e.time > t && e.time < t + duration) {
+                return throwNotSupportedError("setValueCurveAtTime: something else is scheduled within that time");
             }
-            if (!curve.empty()) p->addSetValueCurve(curve.data(), curve.size(), startTime, duration);
-            paramTimelineChanged(p);
-        }
+        p->addSetValueCurve(curve.data(), curve.size(), t, duration);
+        paramTimelineChanged(p);
         return self.get();
     });
 
-    b.def("cancelScheduledValues", 1, [](Value self_, std::span<const Value> a) -> Value {
-        ParamRef p = hostAudioParamRef(self_);
-        if (p && !a.empty()) {
-            p->cancelScheduledValues(numAt(a, 0));
-            paramTimelineChanged(p);
-        }
-        return self_;
+    b.def("cancelScheduledValues", 1, [](Value self, std::span<const Value> a) -> Value {
+        const ParamRef p = paramArg(self, a, 1);
+        p->cancelScheduledValues(timeAt(a, 0, "cancelScheduledValues: cancelTime"));
+        paramTimelineChanged(p);
+        return self;
     });
 
-    b.def("cancelAndHoldAtTime", 1, [](Value self_, std::span<const Value> a) -> Value {
-        ParamRef p = hostAudioParamRef(self_);
-        if (p && !a.empty()) {
-            p->cancelAndHoldAtTime(numAt(a, 0));
-            paramTimelineChanged(p);
-        }
-        return self_;
+    b.def("cancelAndHoldAtTime", 1, [](Value self, std::span<const Value> a) -> Value {
+        const ParamRef p = paramArg(self, a, 1);
+        p->cancelAndHoldAtTime(timeAt(a, 0, "cancelAndHoldAtTime: cancelTime"));
+        paramTimelineChanged(p);
+        return self;
     });
 }
 

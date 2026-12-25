@@ -88,8 +88,24 @@ static void test_samples_match_chromium() {
     // the delay, as in Chromium.
     runAsync("feedback through a delay", R"JS(
         const d = (await render((c) => { const o = c.createOscillator(); const dl = c.createDelay(1); dl.delayTime.value = 0.01; const fb = c.createGain(); fb.gain.value = 0.5; o.connect(dl); dl.connect(fb); fb.connect(dl); dl.connect(c.destination); o.start(); o.stop(0.005); })).getChannelData(0);
-        near(d[442], 0.062648, 1e-5, 'direct'); near(d[900], 0, 1e-6, 'gap'); near(d[1100], -0.299055, 1e-5, 'echo');
-        near(d[1300], 0, 1e-6, 'after the echo'); near(rms(d), 0.180616, 1e-5, 'rms');
+        // Every 441 frames, exactly, half of the time before: a loop adds nothing to its delay.
+        const sine = (i) => i > 0 && i <= 220 ? Math.sin(2 * Math.PI * 440 * i / 44100) : 0;
+        for (let i = 0; i < 4 * 441; i++) near(d[i], i < 441 ? 0 : sine(i % 441) * 0.5 ** (Math.floor(i / 441) - 1), 1e-4, 'frame ' + i);
+    )JS");
+    runAsync("a script processor", R"JS(
+        // What it hears comes back a block later, and what it makes is heard two blocks after it.
+        let blocks = 0, times = [];
+        const d = (await render((c) => { const k = c.createConstantSource(); k.offset.value = 0.25; const s = c.createScriptProcessor(256, 1, 1); expect(s.bufferSize === 256 && s instanceof ScriptProcessorNode, 'node'); s.onaudioprocess = (e) => { times.push(e.playbackTime); const x = e.inputBuffer.getChannelData(0), y = e.outputBuffer.getChannelData(0); blocks++; for (let i = 0; i < 256; i++) y[i] = 2 * x[i] + blocks; }; k.connect(s).connect(c.destination); k.start(); }, 1, 1024)).getChannelData(0);
+        expect(blocks === 4, 'blocks ' + blocks); near(times[0], 512 / 44100, 1e-9, 'playbackTime');
+        near(d[511], 0, 0, 'before'); near(d[512], 1.5, 1e-6, 'first'); near(d[767], 1.5, 1e-6, 'first, its end'); near(d[768], 2.5, 1e-6, 'second');
+        let err; try { new OfflineAudioContext(1, 1, 44100).createScriptProcessor(300); } catch (e) { err = e; }
+        expect(err && err.name === 'IndexSizeError', 'a size that is no power of 2');
+    )JS");
+    runAsync("audio into the listener's place", R"JS(
+        // Heard from 1 m, then from 10: a tenth.
+        const d = (await render((c) => { const k = c.createConstantSource(), p = c.createPanner(), m = c.createConstantSource(); p.setPosition(0, 0, -1); m.offset.setValueAtTime(0, 0); m.offset.setValueAtTime(9, 1000 / 44100); m.connect(c.listener.positionZ); m.start(); k.connect(p).connect(c.destination); k.start(); }, 1, 2048)).getChannelData(0);
+        near(d[999] / d[1001], 10, 1e-3, 'ten times as far');
+        expect(new OfflineAudioContext(1, 1, 44100).listener instanceof AudioListener, 'AudioListener');
     )JS");
     runAsync("audio-rate frequency modulation", R"JS(
         const d = (await render((c) => { const m = c.createOscillator(); m.frequency.value = 50; const mg = c.createGain(); mg.gain.value = 100; const o = c.createOscillator(); m.connect(mg).connect(o.frequency); o.connect(c.destination); m.start(); o.start(); })).getChannelData(0);

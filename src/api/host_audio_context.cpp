@@ -1,9 +1,11 @@
-#include "host_audio_internal.h"
+#include "host_audio_live.h"
 #include "host_audio_synth_graph.h"
 #include "host_audio_verified_dsp.h"
 #include <broaudio/capture_gate.h>
 #include <broaudio/dsp/resampler.h>
 #include <broaudio/io/audio_file.h>
+
+#include <string_view>
 
 namespace broaudio::api {
 
@@ -15,6 +17,23 @@ void hostAudioContextDtor(void* p) {
     delete static_cast<HostAudioContext*>(p);
 }
 
+static Value rejectedPromise(const char* name, const char* message) {
+    ev::Persistent p(ev::createPromise());
+    ev::Persistent err(hostMakeDomError(name, message));
+    ev::rejectPromise(p.get(), err.get());
+    return p.get();
+}
+
+// suspend() and resume(): the graph stops or goes on at once, `state` and the
+// promise follow on the tick.
+static Value setRunning(Value contextValue, HostAudioContext& ctx, bool running) {
+    ev::Persistent context(contextValue);
+    ctx.live->pause(!running);
+    ev::Persistent p(ev::createPromise());
+    changeStateOnTick(context.get(), running ? "running" : "suspended", p.get());
+    return p.get();
+}
+
 HostAudioContext* hostAudioContextOf(Value v) {
     if (!ev::isObject(v)) return nullptr;
     auto* p = static_cast<HostAudioContext*>(g_audioContextClass.unwrap(v));
@@ -22,17 +41,39 @@ HostAudioContext* hostAudioContextOf(Value v) {
     return p;
 }
 
-Value makeAudioContextValue() {
+// new AudioContext({ latencyHint, sampleRate }): what is not one is refused.
+// The rate asked for, or 0.
+static int readContextOptions(Value value) {
+    if (ev::isUndefined(value) || ev::isNull(value)) return 0;
+    if (!ev::isObject(value)) ev::throwTypeError("AudioContext: the options must be an object");
+    ev::Persistent options(value);
+    ev::Persistent hint(ev::getProperty(options.get(), "latencyHint"));
+    if (ev::isString(hint.get())) {
+        const std::string h = ev::toUtf8(hint.get());
+        if (h != "interactive" && h != "balanced" && h != "playback") {
+            ev::throwTypeError("AudioContext: latencyHint cannot be '" + h + "'");
+        }
+    } else if (!ev::isUndefined(hint.get())) {
+        const Value v = hint.get();
+        finiteAt(std::span<const Value>(&v, 1), 0, "AudioContext: latencyHint");
+    }
+    if (ev::isUndefined(ev::getProperty(options.get(), "sampleRate"))) return 0;
+    const double rate = numberOption(options.get(), "sampleRate", 0.0);
+    if (!(rate >= 3000.0 && rate <= 768000.0)) throwNotSupportedError("AudioContext: sampleRate must be in 3000..768000");
+    return static_cast<int>(std::lround(rate));
+}
+
+Value makeAudioContextValue(Value options) {
+    const int rate = readContextOptions(options);
     auto* ctx = new HostAudioContext();
-    ctx->live = openLiveContext();
-    auto* e = getAudioEngine();
-    if (e) e->setMasterPaused(false);
+    ctx->live = openLiveContext(rate);
+    ctx->live->pause(false);
     ObjectBuilder b(g_audioContextClass.make(ctx, hostAudioContextDtor));
 
     b.set("destination", makeDestinationNodeValue(b.get()));
     b.set("listener", makeListenerValue(*contextGraph(b.get())));
     b.set("onstatechange", ev::null());
-
+    changeStateOnTick(b.get(), "running", ev::undefined());
     return b.get();
 }
 
@@ -60,7 +101,7 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
 
     b.def("createDelay", 1, [](Value self, std::span<const Value> a) {
         requireGraph(self, "createDelay");
-        return makeDelayNodeValue(self, hasArg(a, 0) ? numAt(a, 0) : 1.0);
+        return makeDelayNodeValue(self, hasArg(a, 0) ? finiteAt(a, 0, "createDelay: maxDelayTime") : 1.0);
     });
     b.def("createChannelSplitter", 1, [](Value self, std::span<const Value> a) {
         requireGraph(self, "createChannelSplitter");
@@ -75,30 +116,28 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
         return makeIIRFilterNodeValue(self, a.empty() ? ev::undefined() : a[0], a.size() < 2 ? ev::undefined() : a[1]);
     });
 
-    b.def("createPeriodicWave", 3, [](Value, std::span<const Value> a) -> Value {
-        if (a.size() < 2) return ev::null();
-        // The options read may run a getter and move the heap, so it goes
-        // first and the arrays' bytes are copied out after it.
-        bool disableNorm = false;
-        if (a.size() >= 3 && ev::isObject(a[2])) {
-            Value dn = ev::getProperty(a[2], "disableNormalization");
-            if (ev::isBool(dn)) disableNorm = ev::toBool(dn);
-        }
-        std::vector<float> real, imag;
-        if (!readFloatArrayArg(a[0], FloatArrayArg::Float32OrPlain, "createPeriodicWave: real", real) ||
-            !readFloatArrayArg(a[1], FloatArrayArg::Float32OrPlain, "createPeriodicWave: imag", imag)) {
-            return ev::undefined();
-        }
-        return makePeriodicWaveValue(std::move(real), std::move(imag), disableNorm);
+    b.def("createScriptProcessor", 0, [](Value self, std::span<const Value> a) {
+        requireGraph(self, "createScriptProcessor");
+        return makeScriptProcessorNodeValue(self, a);
     });
 
+    b.def("createPeriodicWave", 2, [](Value, std::span<const Value> a) -> Value {
+        if (a.size() < 2 || ev::isUndefined(a[0]) || ev::isUndefined(a[1])) {
+            return ev::throwTypeError("createPeriodicWave: 2 arguments required");
+        }
+        const bool disable = a.size() > 2 && ev::isObject(a[2]) && ev::toBool(ev::getProperty(a[2], "disableNormalization"));
+        return periodicWaveOf(a[0], a[1], disable);
+    });
+
+    b.accessor("renderQuantumSize", [](Value, std::span<const Value>) { return ev::fromDouble(kRenderQuantum); }, nullptr);
+
     b.def("createBuffer", 3, [](Value self_, std::span<const Value> a) {
-        int ch = a.size() >= 1 ? i32At(a, 0) : 1;
-        int len = a.size() >= 2 ? i32At(a, 1) : 0;
-        // A buffer plays at its own rate, so a missing rate is the context's
-        // (no resampling), not a fixed 44100.
-        int sr = hasArg(a, 2) ? i32At(a, 2) : contextSampleRate(self_);
-        return makeAudioBufferValue(ch, len, sr);
+        if (a.size() < 2) ev::throwTypeError("createBuffer: 3 arguments required");
+        // A missing rate is the context's.
+        const double channels = numAt(a, 0), length = numAt(a, 1);
+        const double rate = hasArg(a, 2) ? numAt(a, 2) : contextSampleRate(self_);
+        requireBufferShape(channels, length, rate);
+        return makeAudioBufferValue(static_cast<int>(channels), static_cast<int>(length), static_cast<int>(rate));
     });
 
     // decodeAudioData
@@ -110,8 +149,8 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
         const bool hasSuccessCb = a.size() >= 2 && ev::isFunction(a[1]);
         const bool hasErrorCb = a.size() >= 3 && ev::isFunction(a[2]);
         ev::Persistent p(ev::createPromise());
-        auto fail = [&](const std::string& msg) -> Value {
-            ev::Persistent err(hostMakeDomError("EncodingError", msg));
+        auto fail = [&](const std::string& msg, const char* name = "EncodingError") -> Value {
+            ev::Persistent err(hostMakeDomError(name, msg));
             if (hasErrorCb) {
                 const Value arg = err.get();
                 ev::call(a[2], ev::undefined(), std::span<const Value>(&arg, 1));
@@ -125,10 +164,10 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
             return p.get();
         }
 
+        if (isDetachedBuffer(a[0])) return fail("decodeAudioData: the buffer is detached", "DataCloneError");
         const uint8_t* rawData = nullptr;
         size_t rawLen = 0, elemSize = 1;
         if (!bufferBytes(a[0], &rawData, &rawLen, &elemSize) || rawLen == 0) {
-            if (!hasSuccessCb && !hasErrorCb) return ev::null();
             return fail("decodeAudioData: invalid buffer");
         }
 
@@ -136,7 +175,6 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
         // anything allocates.
         broaudio::AudioFileData data = broaudio::loadAudioFileFromMemory(rawData, rawLen);
         if (!data.valid()) {
-            if (!hasSuccessCb && !hasErrorCb) return ev::null();
             return fail(data.error.empty() ? "decodeAudioData: failed to decode audio" : data.error);
         }
 
@@ -185,20 +223,36 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
 
 void decorateAudioContextProto(ObjectBuilder& b) {
     // 1. Properties
-    b.accessor("currentTime", [](Value, std::span<const Value>) {
-        auto* e = getAudioEngine();
-        return ev::fromDouble(e ? e->currentTime() : 0.0);
+    b.accessor("currentTime", [](Value self, std::span<const Value>) {
+        const AudioGraph* g = contextGraph(self);
+        return ev::fromDouble(g ? g->now() : 0.0);
     }, nullptr);
 
-    b.accessor("sampleRate", [](Value, std::span<const Value>) {
-        auto* e = getAudioEngine();
-        return ev::fromDouble(e ? e->sampleRate() : 48000);
+    b.accessor("sampleRate", [](Value self, std::span<const Value>) {
+        return ev::fromDouble(contextSampleRate(self));
     }, nullptr);
 
     b.accessor("state", [](Value self_, std::span<const Value>) {
         HostAudioContext* ctx = hostAudioContextOf(self_);
-        return ev::fromUtf8(ctx ? ctx->state : "running");
+        return ev::fromUtf8(ctx ? ctx->state : "closed");
     }, nullptr);
+
+    // What is heard now, and when that is on the clock of performance.now().
+    b.def("getOutputTimestamp", 0, [](Value self, std::span<const Value>) {
+        const AudioGraph& graph = requireGraph(self, "getOutputTimestamp");
+        auto* e = getAudioEngine();
+        const double heard = std::max(0.0, graph.now() - (e ? e->outputLatencySeconds() : 0.0));
+        double at = 0.0;
+        ev::Persistent clock(ev::getGlobal("performance"));
+        if (ev::isObject(clock.get())) {
+            const ev::CallResult r = ev::call(ev::getProperty(clock.get(), "now"), clock.get(), {});
+            if (!r.thrown) at = ev::toDouble(r.value);
+        }
+        ObjectBuilder o;
+        o.set("contextTime", ev::fromDouble(heard));
+        o.set("performanceTime", ev::fromDouble(at));
+        return o.get();
+    });
 
     b.accessor("outputLatency", [](Value, std::span<const Value>) {
         auto* e = getAudioEngine();
@@ -319,41 +373,26 @@ void decorateAudioContextProto(ObjectBuilder& b) {
     // 2. Lifecycle
     b.def("suspend", 0, [](Value self_, std::span<const Value>) {
         HostAudioContext* ctx = hostAudioContextOf(self_);
-        if (ctx && ctx->state != "closed" && ctx->state != "suspended") {
-            ctx->state = "suspended";
-            queueTargetEvent(self_, "statechange");
-            auto* e = getAudioEngine();
-            if (e) e->setMasterPaused(true);
-        }
-        ev::Persistent p{ev::createPromise()};
-        ev::resolvePromise(p.get(), ev::undefined());
-        return p.get();
+        if (!ctx || ctx->state == "closed") return rejectedPromise("InvalidStateError", "suspend: the context is closed");
+        return setRunning(self_, *ctx, false);
     });
 
     b.def("resume", 0, [](Value self_, std::span<const Value>) {
         HostAudioContext* ctx = hostAudioContextOf(self_);
-        if (ctx && ctx->state != "closed" && ctx->state != "running") {
-            ctx->state = "running";
-            queueTargetEvent(self_, "statechange");
-            auto* e = getAudioEngine();
-            if (e) e->setMasterPaused(false);
-        }
-        ev::Persistent p{ev::createPromise()};
-        ev::resolvePromise(p.get(), ev::undefined());
-        return p.get();
+        if (!ctx || ctx->state == "closed") return rejectedPromise("InvalidStateError", "resume: the context is closed");
+        return setRunning(self_, *ctx, true);
     });
 
     b.def("close", 0, [](Value self_, std::span<const Value>) {
         HostAudioContext* ctx = hostAudioContextOf(self_);
-        if (ctx && ctx->state != "closed") {
+        if (!ctx || ctx->state == "closed") return rejectedPromise("InvalidStateError", "close: the context is closed already");
+        {
             ctx->state = "closed";
             queueTargetEvent(self_, "statechange");
             closeAudioWorklet(self_);
             ctx = hostAudioContextOf(self_);
             closeLiveContext(ctx->live);
-            // The engine is every context's: it rests with the last.
-            auto* e = getAudioEngine();
-            if (e && !otherLiveContexts(ctx->live)) {
+            if (auto* e = getAudioEngine(); e && !anyLiveContext()) {
                 e->stopMicCapture();
                 e->stopRecording();
                 e->setMasterPaused(true);
@@ -740,12 +779,12 @@ void decorateAudioContextProto(ObjectBuilder& b) {
 }
 
 void installAudioGlobals() {
-    // 1. AudioContext and webkitAudioContext
+    // 1. AudioContext
     g_audioContextClass.install(
         "AudioContext", 0,
-        [](Value, std::span<const Value>) { return makeAudioContextValue(); },
+        [](Value, std::span<const Value> a) { return makeAudioContextValue(a.empty() ? ev::undefined() : a[0]); },
         decorateAudioContextProto);
-    g_audioContextClass.alias("webkitAudioContext");
+    inheritEventTarget(g_audioContextClass);
 
     // 2. The nodes, their params and AudioBuffer
     installAudioNodeGlobals();
@@ -756,6 +795,7 @@ void installAudioGlobals() {
     installAudioAnalyserGlobals();
     installAudioSpatialGlobals();
     installAudioEffectGlobals();
+    installAudioScriptGlobals();
     installOfflineAudioGlobals();
 
     // 3. MediaStream, AudioWorklet, the synth and the sequencer

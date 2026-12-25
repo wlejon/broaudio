@@ -49,7 +49,7 @@ const std::vector<float>& spectrumOf(HostAnalyserNode& analyser) {
         real[static_cast<size_t>(i)] *= static_cast<float>(0.42 - 0.5 * std::cos(at) + 0.08 * std::cos(2.0 * at));
     }
     broaudio::fft(real.data(), imag.data(), n);
-    const float keep = analyser.smoothingTimeConstant;
+    const float keep = static_cast<float>(analyser.smoothingTimeConstant);
     for (size_t k = 0; k < half; ++k)
         mags[k] = keep * mags[k] + (1.0f - keep) * std::hypot(real[k], imag[k]) / static_cast<float>(n);
     return mags;
@@ -104,7 +104,7 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
                [](Value self_, std::span<const Value> a) {
                    HostAnalyserNode* analyser = analyserOf(self_);
                    if (!analyser) return ev::undefined();
-                   const float v = static_cast<float>(numAt(a, 0));
+                   const double v = finiteAt(a, 0, "AnalyserNode: the value");
                    if (!(v < analyser->maxDecibels)) throwDomException("IndexSizeError", "AnalyserNode.minDecibels must be under maxDecibels");
                    analyser->minDecibels = v;
                    return ev::undefined();
@@ -119,7 +119,7 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
                [](Value self_, std::span<const Value> a) {
                    HostAnalyserNode* analyser = analyserOf(self_);
                    if (!analyser) return ev::undefined();
-                   const float v = static_cast<float>(numAt(a, 0));
+                   const double v = finiteAt(a, 0, "AnalyserNode: the value");
                    if (!(v > analyser->minDecibels)) throwDomException("IndexSizeError", "AnalyserNode.maxDecibels must be over minDecibels");
                    analyser->maxDecibels = v;
                    return ev::undefined();
@@ -134,9 +134,9 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
                [](Value self_, std::span<const Value> a) {
                    HostAnalyserNode* analyser = analyserOf(self_);
                    if (!analyser) return ev::undefined();
-                   const double v = numAt(a, 0);
+                   const double v = finiteAt(a, 0, "AnalyserNode.smoothingTimeConstant");
                    if (!(v >= 0.0 && v <= 1.0)) throwDomException("IndexSizeError", "AnalyserNode.smoothingTimeConstant must be in 0..1");
-                   analyser->smoothingTimeConstant = static_cast<float>(v);
+                   analyser->smoothingTimeConstant = v;
                    return ev::undefined();
                });
 
@@ -161,7 +161,8 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
         if (!info) return ev::undefined();
         const std::vector<float>& mags = spectrumOf(*analyser);
         const size_t count = std::min(static_cast<size_t>(info.elementCount), mags.size());
-        const float least = analyser->minDecibels, range = analyser->maxDecibels - least;
+        const float least = static_cast<float>(analyser->minDecibels);
+        const float range = static_cast<float>(analyser->maxDecibels - analyser->minDecibels);
         auto* out = reinterpret_cast<uint8_t*>(info.data);
         for (size_t k = 0; k < count; ++k)
             out[k] = static_cast<uint8_t>(std::clamp(255.0f / range * (toDecibels(mags[k]) - least), 0.0f, 255.0f));
@@ -208,15 +209,23 @@ void decorateAnalyserNodeProto(ObjectBuilder& b) {
 
 }  // namespace
 
-Value makeAnalyserNodeValue(Value context, Value) {
+Value makeAnalyserNodeValue(Value contextValue, Value options) {
+    ev::Persistent context(contextValue), opts(options);
+    auto host = std::make_unique<HostAnalyserNode>();
+    // The two together: one of them alone may be past the other's default.
+    host->minDecibels = numberOption(opts.get(), "minDecibels", host->minDecibels);
+    host->maxDecibels = numberOption(opts.get(), "maxDecibels", host->maxDecibels);
+    if (!(host->minDecibels < host->maxDecibels)) {
+        return throwDomException("IndexSizeError", "AnalyserNode: minDecibels must be under maxDecibels");
+    }
     auto render = std::make_shared<RenderNode>(AudioNodeType::Analyser, 1, 1);
     render->analysis = std::make_shared<broaudio::AnalysisBuffer>(kMostFft);
-    return makeAudioNode(context, g_analyserNodeClass, std::make_unique<HostAnalyserNode>(), std::move(render));
+    return makeAudioNode(context.get(), g_analyserNodeClass, std::move(host), std::move(render));
 }
 
 void installAudioAnalyserGlobals() {
     installNodeClass(g_analyserNodeClass, "AnalyserNode", makeAnalyserNodeValue, decorateAnalyserNodeProto,
-                     {"fftSize", "maxDecibels", "minDecibels", "smoothingTimeConstant"});
+                     {"fftSize", "smoothingTimeConstant"});
 }
 
 } // namespace broaudio::api

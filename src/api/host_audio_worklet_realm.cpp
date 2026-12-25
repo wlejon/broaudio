@@ -35,7 +35,11 @@ std::vector<ev::Persistent> transferList(std::span<const Value> a) {
     if (!ev::isObject(list.get())) return out;
     const Value lenV = ev::getProperty(list.get(), "length");
     const uint32_t len = ev::isNumber(lenV) ? std::min<uint32_t>(saturateU32(ev::toDouble(lenV)), 4096) : 0;
-    for (uint32_t i = 0; i < len; ++i) out.emplace_back(ev::getElement(list.get(), i));
+    for (uint32_t i = 0; i < len; ++i) {
+        out.emplace_back(ev::getElement(list.get(), i));
+        if (!ev::isObject(out.back().get())) ev::throwTypeError("postMessage: only objects can be transferred");
+        if (ev::isArray(out.back().get())) throwDomException("DataCloneError", "postMessage: an array cannot be transferred");
+    }
     return out;
 }
 
@@ -49,91 +53,73 @@ float finiteOr(Value v, float fallback) {
 
 // ---- ports ------------------------------------------------------------------
 
-Value makeWorkletPort(std::shared_ptr<AudioWorkletHost> host, WorkletSend send, std::shared_ptr<bool>& closed) {
-    closed = std::make_shared<bool>(false);
-    ev::Persistent port;
-    const ev::GlobalValue ctor = ev::globalValue("MessagePort");
-    if (ctor.found && ev::isFunction(ctor.value)) {
-        const ev::CallResult r = ev::construct(ctor.value, {});
-        if (!r.thrown && ev::isObject(r.value)) port.set(r.value);
-    }
-    if (!ev::isObject(port.get())) {
-        port.set(ev::createObject());
-        ev::setProperty(port.get(), "onmessage", ev::null());
-    }
-    ObjectBuilder b(port.get());
-    b.def("postMessage", 1, [host, send, closed](Value, std::span<const Value> a) -> Value {
+Value makeWorkletPort(std::shared_ptr<AudioWorkletHost> host, WorkletSend send, WorkletPortRef& state) {
+    state = std::make_shared<WorkletPort>();
+    const ev::CallResult channel = ev::construct(ev::globalValue("MessageChannel").value, {});
+    if (channel.thrown) return ev::throwValue(channel.value);
+    ObjectBuilder b(ev::getProperty(channel.value, "port1"));
+    b.def("postMessage", 1, [host, send, state](Value, std::span<const Value> a) -> Value {
         const std::vector<ev::Persistent> transfers = transferList(a);
         std::vector<Value> values;
         for (const auto& t : transfers) values.push_back(t.get());
         std::shared_ptr<WorkletMessage> m = host->serialize(a.empty() ? ev::undefined() : a[0], values);
-        if (m && !*closed) send(std::move(m));
+        if (m && !state->closed) send(std::move(m));
         return ev::undefined();
     });
-    b.def("close", 0, [closed](Value self, std::span<const Value>) -> Value {
-        *closed = true;
-        // MessagePort.prototype's own.
-        const Value proto = ev::isObject(self) ? ev::getPrototype(self) : ev::undefined();
-        const Value close = ev::isObject(proto) ? ev::getProperty(proto, "close") : ev::undefined();
-        if (ev::isFunction(close)) ev::call(close, self, {});
+    b.def("start", 0, [state](Value, std::span<const Value>) -> Value {
+        state->started = true;
+        return ev::undefined();
+    });
+    b.def("close", 0, [state](Value, std::span<const Value>) -> Value {
+        state->closed = true;
+        state->waiting.clear();
         return ev::undefined();
     });
     return b.get();
 }
 
-void deliverToWorkletPort(AudioWorkletHost& host, Value portValue, const std::shared_ptr<bool>& closed,
-                          const WorkletMessage& message) {
-    if (!ev::isObject(portValue) || (closed && *closed)) return;
+void flushWorkletPort(AudioWorkletHost& host, Value portValue, const WorkletPortRef& state) {
+    if (!state || state->waiting.empty() || !ev::isObject(portValue)) return;
     ev::Persistent port(portValue);
-    const ev::CallResult data = ev::catchThrow([&] { return host.deserialize(message); });
-    if (data.thrown) {
-        host.report(data.value, "AudioWorklet message");
-        return;
-    }
-    ObjectBuilder init;
-    init.set("data", data.value);
-    init.set("ports", ev::makeArray(0));
-
-    // A port not started keeps its messages, and start() runs them.
-    ev::Persistent queue(ev::getProperty(port.get(), "_queue"));
-    if (ev::isArray(queue.get()) && !ev::toBool(ev::getProperty(port.get(), "_started"))) {
-        const uint32_t n = saturateU32(ev::toDouble(ev::getProperty(queue.get(), "length")));
-        ev::setElement(queue.get(), n, init.get());
-        return;
-    }
-
-    ev::Persistent event;
-    const ev::GlobalValue ctor = ev::globalValue("MessageEvent");
-    if (ctor.found && ev::isFunction(ctor.value)) {
-        ev::Persistent type(ev::fromUtf8("message"));
-        const Value args[2] = {type.get(), init.get()};
-        const ev::CallResult r = ev::construct(ctor.value, std::span<const Value>(args, 2));
-        if (!r.thrown) event.set(r.value);
-    }
-    if (!ev::isObject(event.get())) {
-        init.set("type", "message");
-        event.set(init.get());
-    }
-    const Value arg = event.get();
-    for (const char* handler : {"onmessage", "dispatchEvent"}) {
-        const Value fn = ev::getProperty(port.get(), handler);
-        if (!ev::isFunction(fn)) continue;
-        const ev::CallResult r = ev::call(fn, port.get(), std::span<const Value>(&arg, 1));
-        if (r.thrown) host.report(r.value, "AudioWorklet message handler");
+    if (!state->started && !ev::isFunction(ev::getProperty(port.get(), "onmessage"))) return;
+    state->started = true;
+    // (A handler may close the port.)
+    while (!state->waiting.empty()) {
+        const std::shared_ptr<WorkletMessage> message = std::move(state->waiting.front());
+        state->waiting.pop_front();
+        const ev::CallResult r = ev::catchThrow([&]() -> Value {
+            ObjectBuilder init;
+            init.set("data", host.deserialize(*message));
+            ev::Persistent type(ev::fromUtf8("message"));
+            const Value args[2] = {type.get(), init.get()};
+            const ev::CallResult event =
+                ev::construct(ev::globalValue("MessageEvent").value, std::span<const Value>(args, 2));
+            if (event.thrown) return ev::throwValue(event.value);
+            ev::Persistent e(event.value);
+            const Value dispatch = ev::getProperty(port.get(), "dispatchEvent");
+            const Value arg = e.get();
+            const ev::CallResult sent = ev::call(dispatch, port.get(), std::span<const Value>(&arg, 1));
+            return sent.thrown ? ev::throwValue(sent.value) : ev::undefined();
+        });
+        if (r.thrown) host.report(r.value, "AudioWorklet message");
     }
 }
 
-void describeThrown(Value thrown, std::string& name, std::string& message) {
-    name = "Error";
+void describeThrown(Value thrown, WorkletEvent& e) {
+    e.name = "Error";
     if (!ev::isObject(thrown)) {
-        message = ev::isSymbol(thrown) ? "a symbol was thrown" : ev::toUtf8(thrown);
+        e.text = ev::isSymbol(thrown) ? "a symbol was thrown" : ev::toUtf8(thrown);
         return;
     }
-    ev::Persistent e(thrown);
-    const Value n = ev::getProperty(e.get(), "name");
-    if (ev::isString(n)) name = ev::toUtf8(n);
-    const Value m = ev::getProperty(e.get(), "message");
-    message = ev::isString(m) ? ev::toUtf8(m) : "an object was thrown";
+    ev::Persistent error(thrown);
+    const auto text = [&](const char* name, std::string& out) {
+        const Value v = ev::getProperty(error.get(), name);
+        if (ev::isString(v)) out = ev::toUtf8(v);
+    };
+    e.text = "an object was thrown";
+    text("name", e.name);
+    text("message", e.text);
+    text("stack", e.stack);
 }
 
 // ---- processors -------------------------------------------------------------
@@ -161,7 +147,7 @@ struct WorkletRealm::Processor {
     using Channels = std::vector<Block>;
     std::shared_ptr<WorkletNodeShared> node;
     ev::Persistent object, port;
-    std::shared_ptr<bool> portClosed;
+    WorkletPortRef portState;
     std::vector<Channels> inputs, outputs;
     ev::Persistent inputArray, outputArray;
     std::vector<Block> params;  // each 1 or kRenderQuantum long
@@ -190,9 +176,9 @@ struct WorkletRealm::Processor {
                 blocks[i][c].make(kRenderQuantum);
                 inner.set(static_cast<uint32_t>(c), blocks[i][c].view.get());
             }
-            outer.set(static_cast<uint32_t>(i), inner.get());
+            outer.set(static_cast<uint32_t>(i), ev::freeze(inner.get()));
         }
-        array.set(outer.get());
+        array.set(ev::freeze(outer.get()));
     }
 };
 
@@ -218,7 +204,7 @@ void WorkletRealm::install() {
         WorkletEvent e;
         e.message = std::move(m);
         scope_.emit(std::move(e));
-    }, portClosed_));
+    }, portState_));
     ev::setGlobalValue("port", port_.get());
 
     ev::setGlobalFunction("__workletTakePort", 0, [this](Value, std::span<const Value>) -> Value {
@@ -255,7 +241,14 @@ Value WorkletRealm::registerProcessor(std::span<const Value> a) {
         return ev::throwTypeError("registerProcessor: the processor's prototype must be an object");
     }
     ev::Persistent list(ev::getProperty(ctor.get(), "parameterDescriptors"));
-    if (ev::isObject(list.get())) {
+    if (!ev::isUndefined(list.get())) {
+        // Any iterable.
+        ev::Persistent array(ev::globalValue("Array").value);
+        const Value given = list.get();
+        const ev::CallResult made =
+            ev::call(ev::getProperty(array.get(), "from"), array.get(), std::span<const Value>(&given, 1));
+        if (made.thrown) return ev::throwValue(made.value);
+        list.set(made.value);
         const Value lenV = ev::getProperty(list.get(), "length");
         const uint32_t len = ev::isNumber(lenV) ? std::min<uint32_t>(saturateU32(ev::toDouble(lenV)), 4096) : 0;
         for (uint32_t i = 0; i < len; ++i) {
@@ -300,7 +293,7 @@ void WorkletRealm::addModule(int id, const WorkletModule& module) {
     e.kind = WorkletEvent::Kind::ModuleDone;
     e.id = id;
     e.ok = !r.thrown;
-    if (r.thrown) describeThrown(r.value, e.name, e.text);
+    if (r.thrown) describeThrown(r.value, e);
     scope_.emit(std::move(e));
 }
 
@@ -314,7 +307,7 @@ void WorkletRealm::createProcessor(const std::shared_ptr<WorkletNodeShared>& nod
         e.id = id;
         e.message = std::move(m);
         scope_.emit(std::move(e));
-    }, p.portClosed));
+    }, p.portState));
     processors_[id] = std::move(owned);
 
     const auto cls = classes_.find(node->processor);
@@ -330,11 +323,16 @@ void WorkletRealm::createProcessor(const std::shared_ptr<WorkletNodeShared>& nod
 
 void WorkletRealm::destroyProcessor(int id) { processors_.erase(id); }
 
-void WorkletRealm::postMessage(int id, const WorkletMessage& message) {
-    if (id == 0) return deliverToWorkletPort(scope_.host(), port_.get(), portClosed_, message);
+void WorkletRealm::postMessage(int id, std::shared_ptr<WorkletMessage> message) {
     const auto it = processors_.find(id);
-    if (it == processors_.end()) return;
-    deliverToWorkletPort(scope_.host(), it->second->port.get(), it->second->portClosed, message);
+    if (id != 0 && it == processors_.end()) return;
+    WorkletPort& port = id == 0 ? *portState_ : *it->second->portState;
+    if (!port.closed) port.waiting.push_back(std::move(message));
+}
+
+void WorkletRealm::flushPorts() {
+    flushWorkletPort(scope_.host(), port_.get(), portState_);
+    for (const auto& [id, p] : processors_) flushWorkletPort(scope_.host(), p->port.get(), p->portState);
 }
 
 // A processor that threw makes silence from then on.
@@ -344,7 +342,7 @@ void WorkletRealm::fail(Processor& p, Value thrown) {
     WorkletEvent e;
     e.kind = WorkletEvent::Kind::ProcessorError;
     e.id = p.node->id;
-    describeThrown(thrown, e.name, e.text);
+    describeThrown(thrown, e);
     scope_.emit(std::move(e));
 }
 
@@ -393,6 +391,17 @@ uint32_t workletOutputChannels(const WorkletNodeShared& node, uint32_t output, c
     return 1;
 }
 
+// `process` came out as no function: it is none, or its getter threw, which
+// Reflect.get lets through.
+static Value withoutProcess(Value object) {
+    ev::Persistent target(object), name(ev::fromUtf8("process")), reflect(ev::globalValue("Reflect").value);
+    const Value args[2] = {target.get(), name.get()};
+    const ev::CallResult r =
+        ev::call(ev::getProperty(reflect.get(), "get"), reflect.get(), std::span<const Value>(args, 2));
+    if (r.thrown) return ev::throwValue(r.value);
+    return ev::throwTypeError("AudioWorkletProcessor: process is not a function");
+}
+
 void WorkletRealm::process(WorkletNodeShared& node, WorkletIo& io, int64_t frame) {
     io.outputs.resize(node.outputs);
     for (uint32_t o = 0; o < node.outputs; ++o)
@@ -408,10 +417,8 @@ void WorkletRealm::process(WorkletNodeShared& node, WorkletIo& io, int64_t frame
     syncParams(p, io);
     const Value fn = ev::getProperty(p.object.get(), "process");
     const Value args[3] = {p.inputArray.get(), p.outputArray.get(), p.paramObject.get()};
-    const ev::CallResult r =
-        ev::isFunction(fn)
-            ? ev::call(fn, p.object.get(), std::span<const Value>(args, 3))
-            : ev::catchThrow([] { return ev::throwTypeError("AudioWorkletProcessor: process is not a function"); });
+    const ev::CallResult r = ev::isFunction(fn) ? ev::call(fn, p.object.get(), std::span<const Value>(args, 3))
+                                                : ev::catchThrow([&] { return withoutProcess(p.object.get()); });
     if (r.thrown) return fail(p, r.value);
     node.active.store(ev::toBool(r.value), std::memory_order_release);
     for (size_t o = 0; o < p.outputs.size(); ++o)
@@ -419,8 +426,10 @@ void WorkletRealm::process(WorkletNodeShared& node, WorkletIo& io, int64_t frame
             std::copy_n(p.outputs[o][c].data(), kRenderQuantum, io.outputs[o].channel(static_cast<int>(c)));
 }
 
-void WorkletRealm::endQuantum() {
+void WorkletRealm::endQuantum(int64_t next) {
+    frame_ = next;
     if (ev::microtasksPending()) ev::drainMicrotasks();
+    flushPorts();
 }
 
 }  // namespace broaudio::api

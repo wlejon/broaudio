@@ -84,7 +84,7 @@ void renderQuanta(HostOfflineContext& c, int64_t end, WorkletRealm* realm) {
         const size_t n = static_cast<size_t>(std::min<int64_t>(kRenderQuantum, c.length - c.frame));
         for (int ch = 0; bus && ch < std::min(c.channels, bus->channels); ++ch)
             std::copy_n(bus->channel(ch), n, c.output[static_cast<size_t>(ch)].begin() + static_cast<std::ptrdiff_t>(at));
-        if (realm) realm->endQuantum();
+        if (realm) realm->endQuantum(r.frame);
         c.frame += kRenderQuantum;
         *c.clock = static_cast<double>(c.frame) / r.sampleRate();
     }
@@ -97,6 +97,27 @@ void scheduleRender(const ev::Persistent& ctx) {
     queueJob([target]() { renderStep(target); });
 }
 
+// `ended` for the sources that have played to their end, each as a job of its own.
+void fireEnded(const ev::Persistent& ctx) {
+    ev::Persistent playing(ev::getProperty(ctx.get(), "_playing"));
+    if (!ev::isObject(playing.get())) return;
+    const uint32_t count = saturateU32(ev::toDouble(ev::getProperty(playing.get(), "length")));
+    ev::Persistent on(ev::makeArray());
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        ev::Persistent source(ev::getElement(playing.get(), i));
+        const HostAudioNode* n = hostAudioNodeOf(source.get());
+        if (!n) continue;
+        if (!n->node->render->ended.load(std::memory_order_acquire)) {
+            ev::setElement(on.get(), kept++, source.get());
+            continue;
+        }
+        n->node->playing = false;
+        queueJob([source]() { dispatchTargetEvent(source.get(), "ended", ev::undefined()); });
+    }
+    ev::setProperty(ctx.get(), "_playing", on.get());
+}
+
 void renderStep(const ev::Persistent& ctx) {
     HostOfflineContext* c = offlineContextOf(ctx.get());
     if (!c || c->state != "running") return;
@@ -107,10 +128,19 @@ void renderStep(const ev::Persistent& ctx) {
     // With worklets, on their thread, this one waiting: process() runs in graph
     // order, at the frame it renders. If their program was ended the rest is
     // rendered here, their nodes silent.
-    if (const auto scope = offlineWorkletScope(ctx.get()))
-        scope->runSync([&](WorkletRealm& realm) { renderQuanta(*c, end, &realm); });
-    renderQuanta(*c, end, nullptr);
+    const auto scope = offlineWorkletScope(ctx.get());
+    while (c->frame < end) {
+        // Up to where a script processor has a block for the script.
+        const int64_t next = std::min(end, nextScriptFrame(*c->graph, c->frame));
+        if (scope) scope->runSync([&](WorkletRealm& realm) { renderQuanta(*c, next, &realm); });
+        renderQuanta(*c, next, nullptr);
+        tickScriptProcessors(c->graph.get());
+        c = offlineContextOf(ctx.get());
+        c->graph->flush(/*now=*/true);
+    }
     c->graph->tick();
+    fireEnded(ctx);
+    c = offlineContextOf(ctx.get());
     if (c->frame < c->length) {
         // At a suspend(time): suspended until resume(), its promise resolved.
         const int64_t frame = c->frame;
@@ -186,7 +216,7 @@ Value constructOfflineContext(std::span<const Value> a) {
     auto* c = new HostOfflineContext();
     c->channels = static_cast<int>(channels);
     c->length = static_cast<int64_t>(length);
-    c->graph = std::make_unique<AudioGraph>(std::floor(rate), c->clock);
+    c->graph = std::make_unique<AudioGraph>(std::floor(rate), false, [clock = c->clock] { return *clock; });
     NodeSettings& heard = c->graph->destination()->edit();
     heard.channelCount = static_cast<uint32_t>(channels);
     heard.channelCountMode = NodeSettings::kModeExplicit;
@@ -249,7 +279,9 @@ void decorateOfflineContextProto(ObjectBuilder& b) {
         ev::Persistent ctx(self_);
         HostOfflineContext* c = offlineContextOf(ctx.get());
         if (!c) return ev::throwTypeError("suspend: not an OfflineAudioContext");
+        if (!hasArg(a, 0)) return rejected("TypeError", "suspend: 1 argument required");
         const double t = numAt(a, 0);
+        if (c->state == "closed") return rejected("InvalidStateError", "suspend: the context is closed");
         if (!(t >= 0.0)) return rejected("InvalidStateError", "suspend: negative suspend time");
         int64_t frame = static_cast<int64_t>(std::ceil(t * c->sampleRate() / kRenderQuantum)) * kRenderQuantum;
         if (frame >= c->length || frame < c->frame || (c->started && frame == c->frame))
@@ -281,6 +313,27 @@ void decorateOfflineContextProto(ObjectBuilder& b) {
 
 }  // namespace
 
+// Held by its context, in a list the collector sees: one that is never rendered
+// keeps nothing alive but itself.
+static void addToList(const ev::Persistent& context, const char* name, const ev::Persistent& object) {
+    ev::Persistent list(ev::getProperty(context.get(), name));
+    if (!ev::isObject(list.get())) {
+        list.set(ev::makeArray());
+        ev::setProperty(context.get(), name, list.get());
+    }
+    const uint32_t count = saturateU32(ev::toDouble(ev::getProperty(list.get(), "length")));
+    ev::setElement(list.get(), count, object.get());
+}
+
+void holdOfflineSource(Value object) {
+    ev::Persistent source(object), context(ev::getProperty(source.get(), "context"));
+    if (offlineContextOf(context.get())) addToList(context, "_playing", source);
+}
+
+void keepWithContext(Value contextValue, Value object) {
+    addToList(ev::Persistent(contextValue), "_kept", ev::Persistent(object));
+}
+
 AudioGraph* offlineContextGraph(Value context) {
     const HostOfflineContext* c = offlineContextOf(context);
     return c ? c->graph.get() : nullptr;
@@ -290,6 +343,7 @@ void installOfflineAudioGlobals() {
     g_offlineAudioContextClass.install(
         "OfflineAudioContext", 3, [](Value, std::span<const Value> a) { return constructOfflineContext(a); },
         decorateOfflineContextProto);
+    inheritEventTarget(g_offlineAudioContextClass);
     g_offlineCompletionEventClass.install(
         "OfflineAudioCompletionEvent", 2,
         [](Value, std::span<const Value> a) -> Value {

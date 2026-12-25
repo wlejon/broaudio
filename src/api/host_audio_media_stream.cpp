@@ -29,13 +29,24 @@ Value makeSource(Value contextValue, Value streamValue) {
     if (!ev::isObject(stream.get()) || !hostMediaStreamOf(stream.get())) {
         return ev::throwTypeError("Expected MediaStream argument");
     }
+    // A stream of video alone has nothing to hear.
+    ev::Persistent list(ev::getProperty(stream.get(), "getAudioTracks"));
+    if (ev::isFunction(list.get())) {
+        const ev::CallResult tracks = ev::call(list.get(), stream.get(), {});
+        if (tracks.thrown) return ev::throwValue(tracks.value);
+        if (ev::isObject(tracks.value) && ev::toDouble(ev::getProperty(tracks.value, "length")) == 0.0) {
+            return throwInvalidStateError("MediaStreamAudioSourceNode: the stream has no audio track");
+        }
+    }
     if (outputOf()) {
         if (std::shared_ptr<MediaElementOutput> out = outputOf()(stream.get())) {
-            return makeOutputSourceNodeValue(context.get(), std::move(out), g_mediaStreamAudioSourceNodeClass);
+            ObjectBuilder b(makeOutputSourceNodeValue(context.get(), std::move(out), g_mediaStreamAudioSourceNodeClass));
+            b.set("mediaStream", stream.get());
+            return b.get();
         }
     }
     auto render = std::make_shared<RenderNode>(AudioNodeType::MediaStreamSource, 0, 1);
-    render->input = std::make_shared<GraphInput>(1);
+    render->input = makeGraphInput(context.get(), 1);
     ObjectBuilder b(makeAudioNode(context.get(), g_mediaStreamAudioSourceNodeClass, std::make_unique<HostAudioNode>(),
                                   std::move(render)));
     b.set("mediaStream", stream.get());
@@ -47,7 +58,6 @@ Value makeDestination(Value contextValue) {
     ev::Persistent context(contextValue);
     const HostAudioContext* live = hostAudioContextOf(context.get());
     if (!live) return ev::throwTypeError("MediaStreamAudioDestinationNode: the first argument must be an AudioContext");
-    if (live->state == "closed") return throwInvalidStateError("createMediaStreamDestination: the context is closed");
     auto render = std::make_shared<RenderNode>(AudioNodeType::MediaStreamDestination, 1, 0);
     render->record = std::make_shared<LiveRecord>();
     ObjectBuilder b(makeAudioNode(context.get(), g_mediaStreamAudioDestinationNodeClass,

@@ -87,11 +87,9 @@ void decorateIIR(ObjectBuilder& b) {
 }
 
 std::shared_ptr<const std::vector<double>> readCoefficients(Value v, const char* what) {
-    if (ev::isUndefined(v)) ev::throwTypeError(std::string(what) + " is required");
-    std::vector<float> f;
-    if (!readFloatArrayArg(v, FloatArrayArg::Float32OrPlain, what, f)) return nullptr;
+    std::vector<double> f = finiteNumbers(v, what);
     if (f.empty() || f.size() > 20) throwNotSupportedError(std::string(what) + ": 1 to 20 coefficients");
-    return std::make_shared<const std::vector<double>>(f.begin(), f.end());
+    return std::make_shared<const std::vector<double>>(std::move(f));
 }
 
 }  // namespace
@@ -101,7 +99,7 @@ Value makeBiquadFilterNodeValue(Value context, Value) {
     const ParamSpec params[] = {{"frequency", 350.0f, 0.0f, nyquist},
                                 {"detune", 0.0f, -153600.0f, 153600.0f},
                                 {"Q", 1.0f},
-                                {"gain", 0.0f, -kMostFloat, 1541.0f}};
+                                {"gain", 0.0f, -kMostFloat, 1541.273681640625f}};
     return makeAudioNode(context, g_biquadFilterNodeClass, std::make_unique<HostAudioNode>(),
                          std::make_shared<RenderNode>(AudioNodeType::BiquadFilter, 1, 1), params);
 }
@@ -110,7 +108,6 @@ Value makeIIRFilterNodeValue(Value contextValue, Value feedforward, Value feedba
     ev::Persistent context(contextValue), back(feedback);
     const auto forward = readCoefficients(feedforward, "IIRFilterNode: feedforward");
     const auto recursive = readCoefficients(back.get(), "IIRFilterNode: feedback");
-    if (!forward || !recursive) return ev::undefined();
     if ((*recursive)[0] == 0.0) return throwInvalidStateError("IIRFilterNode: feedback[0] is 0");
     if (std::all_of(forward->begin(), forward->end(), [](double v) { return v == 0.0; })) {
         return throwInvalidStateError("IIRFilterNode: feedforward is all zeros");
@@ -127,7 +124,7 @@ Value makeIIRFilterNodeValue(Value contextValue, Value feedforward, Value feedba
 
 void installAudioFilterGlobals() {
     installNodeClass(g_biquadFilterNodeClass, "BiquadFilterNode", makeBiquadFilterNodeValue, decorateBiquad,
-                     {"type", "Q", "detune", "frequency", "gain"});
+                     {"type", "Q", "detune", "frequency", "gain"}, {"frequency", "detune", "Q", "gain"});
     installNodeClass(g_iirFilterNodeClass, "IIRFilterNode", [](Value context, Value options) -> Value {
         if (!ev::isObject(options)) return ev::throwTypeError("IIRFilterNode: options are required");
         ev::Persistent ctx(context), opts(options);

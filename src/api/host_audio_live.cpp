@@ -250,6 +250,7 @@ bool anyLiveContext() {
 }
 
 void LiveContext::pause(bool paused) {
+    if (graph->closed) return;  // its engine may be gone
     if (output) output->pause(paused);
     // The engine is every context's: it rests when none of them runs.
     bool running = false;

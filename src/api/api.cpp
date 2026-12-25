@@ -29,6 +29,11 @@ broaudio::Engine* existingAudioEngine() {
 }
 
 void setAudioEngine(broaudio::Engine* engine) {
+    // What plays on the engine that goes, and reads its clock, ends with it.
+    if (s_customEngine && s_customEngine != engine) {
+        stopAudioWorklets();
+        shutdownLiveGraphs();
+    }
     s_customEngine = engine;
     s_engineProvider = nullptr;
 }

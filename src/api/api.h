@@ -109,6 +109,8 @@ void setMediaStreamOutput(std::function<std::shared_ptr<MediaElementOutput>(bron
 broaudio::Engine* getAudioEngine();
 
 /// Explicitly provide an external broaudio::Engine to back the Web Audio and Mic APIs.
+/// Contexts open on the one before are closed: call this while that one still lives
+/// (with null, before the host replaces it).
 void setAudioEngine(broaudio::Engine* engine);
 
 /// As setAudioEngine, but the host's engine is asked for only when a script

@@ -1,7 +1,7 @@
 #pragma once
 
 // The receiving end of a call: packets that come unevenly, late or not at all
-// go in, sound without a gap comes out, 10 ms at a time.
+// go in, sound without a gap comes out, 5 ms at a time.
 //
 // How long it waits follows the network: as long as 97 of 100 packets need.
 // To wait longer or shorter the sound is stretched or shortened by whole
@@ -43,7 +43,7 @@ public:
 
 struct VoicePlayoutConfig {
     int channels = 2;                   // 1 or 2
-    double leastDelaySeconds = 0.02;
+    double leastDelaySeconds = 0.01;
     double mostDelaySeconds = 0.4;
 };
 
@@ -65,7 +65,7 @@ struct VoicePlayoutStats {
 class VoicePlayout {
 public:
     static constexpr int kSampleRate = 48000;
-    static constexpr int kStep = 480;           // frames pull() gives: 10 ms
+    static constexpr int kStep = 240;           // frames pull() gives: 5 ms
     static constexpr size_t kMostBytes = 1500;  // of a packet
 
     // The decoder must outlive it.
@@ -77,7 +77,7 @@ public:
     // As it arrives, by RTP's numbers; `timestamp` counts at 48 kHz.
     void insert(uint16_t sequence, uint32_t timestamp, const uint8_t* packet, size_t size, int64_t nowUs);
 
-    // To be called every 10 ms by the same clock. False: nothing plays, and
+    // To be called every 5 ms by the same clock. False: nothing plays, and
     // `out` is silence.
     bool pull(float* out, int64_t nowUs);
 

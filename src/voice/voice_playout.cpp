@@ -22,13 +22,16 @@ constexpr int kMostLost = 5;                            // packets in a row that
 constexpr int kGap = 960;                               // frames between timestamps that are a silence
 constexpr int kLine = 3 * PacketDecoder::kMostFrames;
 
-constexpr int64_t kBinUs = 5'000;
-constexpr int kBins = 128;
+constexpr int64_t kBinUs = 1'000;
+constexpr int kBins = 640;
 // How fast a bad stretch of the network is forgotten: in some 10 s.
-constexpr float kFade = 0.995f, kOnTime = 0.97f;
+constexpr float kFade = 0.995f, kOnTime = 0.985f;
+constexpr float kLossy = 1.5f;                          // packets lost of late: the next ones are waited for, which know them
 constexpr int64_t kWindowUs = 5'000'000;
-constexpr int64_t kStepUs = 10'000;
+constexpr int64_t kStepUs = 5'000;
+constexpr int64_t kNearUs = 5'000;                       // of its aim the wait is let be
 constexpr int64_t kFarBehindUs = 500'000;
+constexpr int kAllFarBehind = 10;                       // packets in a row: the network is slower now
 constexpr int64_t kNone = std::numeric_limits<int64_t>::min();
 
 int64_t usOf(int64_t frames) { return frames * 125 / 6; }
@@ -84,6 +87,8 @@ struct VoicePlayout::Impl {
     int64_t lastSequence = kNone, lastTimestamp = 0;
     int64_t base = 0, least = 0, leastWas = 0, windowStart = kNone;     // arrival less timestamp, at the least
     float lateness[kBins] = {};
+    float losses = 0.0f;                // of late
+    int farBehind = 0;                  // packets in a row that came too late to be played
     int64_t targetUs;
     int64_t networkUs = leastUs, extraUs = 0;   // what the network asks for, and the owner beside it
 
@@ -110,6 +115,13 @@ struct VoicePlayout::Impl {
     void measure(int64_t timestamp)
     {
         const int64_t transit = now - usOf(timestamp);
+        farBehind = windowStart != kNone && transit - base > targetUs + kFarBehindUs ? farBehind + 1 : 0;
+        if (farBehind >= kAllFarBehind) {
+            // By the wait of before there would be no sound until it is forgotten.
+            windowStart = kNone;
+            farBehind = 0;
+            std::fill(std::begin(lateness), std::end(lateness), 0.0f);
+        }
         if (windowStart == kNone) {
             windowStart = now;
             least = leastWas = transit;
@@ -129,7 +141,9 @@ struct VoicePlayout::Impl {
         int enough = 0;
         while (enough + 1 < kBins && (below += lateness[enough]) < all * kOnTime) ++enough;
         // (What is played now has to be there to its last frame.)
-        networkUs = std::clamp((enough + 1) * kBinUs + kStepUs, leastUs, mostUs);
+        losses *= kFade;
+        const int64_t repair = losses > kLossy ? usOf(frame) : 0;
+        networkUs = std::clamp((enough + 1) * kBinUs + kStepUs + repair, leastUs, mostUs);
         targetUs = networkUs + extraUs;
     }
 
@@ -342,6 +356,7 @@ struct VoicePlayout::Impl {
         if (n <= 0) n = decoder.conceal(frame, decoded.data());
         ++expected;
         ++stats.lost;
+        losses += 1.0f;
         if (n > 0) {
             n = std::min(n, PacketDecoder::kMostFrames);
             append(decoded.data(), n);
@@ -364,7 +379,7 @@ struct VoicePlayout::Impl {
         untilNext = std::max(untilNext - kStep, 0);
         if (tail > 0 || resting) return;
         const int64_t off = behindUs(lineEnd - ahead()) - targetUs;
-        const bool shorter = off > std::max<int64_t>(10'000, targetUs / 4), longer = off < -5'000;
+        const bool shorter = off > std::max(kNearUs, targetUs / 4), longer = off < -kNearUs;
         if ((!shorter && !longer) || untilNext > 0) return;
         const bool soon = off > 100'000;
 
@@ -375,7 +390,9 @@ struct VoicePlayout::Impl {
             }
         if (tail > 0) return;
         const int there = ahead();
-        const int most = std::min({kMostPeriod, there / 2, shorter ? there - kStep : kMostPeriod});
+        // (No more than leaves it as near on the other side.)
+        const int over = shorter ? static_cast<int>(std::min<int64_t>((off + kNearUs) * 6 / 125, kMostPeriod)) : kMostPeriod;
+        const int most = std::min({over, there / 2, shorter ? there - kStep : kMostPeriod});
         const int frames = std::min(kLikeFrames, there - most);
         if (most < kLeastPeriod) return;
 

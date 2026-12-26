@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
@@ -20,7 +21,7 @@ bool NullDevice::operator==(const NullDevice& o) const
            info.isDefault == o.info.isDefault && info.channels == o.info.channels &&
            info.sampleRate == o.info.sampleRate && toneHz == o.toneHz && toneGain == o.toneGain &&
            noiseGain == o.noiseGain && hears == o.hears && hearsGain == o.hearsGain &&
-           hearsDelaySeconds == o.hearsDelaySeconds;
+           hearsDelaySeconds == o.hearsDelaySeconds && chirpEverySeconds == o.chirpEverySeconds;
 }
 
 namespace detail {
@@ -144,6 +145,7 @@ public:
             delay_ = is.hearsDelaySeconds;
             tone_ = is.toneHz > 0.0 ? is.toneGain : 0.0f;
             noise_ = is.noiseGain;
+            chirp_ = is.chirpEverySeconds;
         }
 
         EndpointCallbacks cb;
@@ -203,7 +205,7 @@ private:
     void capture(int frames, int64_t timeNs)
     {
         if (lost()) return;
-        if (hears_ == 0.0f && tone_ == 0.0f && noise_ == 0.0f) {
+        if (hears_ == 0.0f && tone_ == 0.0f && noise_ == 0.0f && chirp_ <= 0.0) {
             callbacks_.capture(callbacks_.user, nullptr, frames, timeNs);
             return;
         }
@@ -214,6 +216,10 @@ private:
             if (hears_ != 0.0f) {
                 const double t = 1e-9 * static_cast<double>(timeNs) + static_cast<double>(i) / f.sampleRate;
                 v += hears_ * from->at(t - delay_);
+            }
+            if (chirp_ > 0.0) {
+                const double t = 1e-9 * static_cast<double>(timeNs) + static_cast<double>(i) / f.sampleRate;
+                v += nullChirp(t - std::floor(t / chirp_) * chirp_);
             }
             if (tone_ != 0.0f) {
                 v += tone_ * static_cast<float>(std::sin(2.0 * std::numbers::pi * phase_));
@@ -236,7 +242,7 @@ private:
     Line* line_ = nullptr;
     std::vector<float> made_;
     float hears_ = 0.0f, tone_ = 0.0f, noise_ = 0.0f;
-    double delay_ = 0.0, phase_ = 0.0;
+    double delay_ = 0.0, phase_ = 0.0, chirp_ = 0.0;
     uint32_t seed_ = 1;
 };
 
@@ -329,6 +335,27 @@ float nullOutputPeak(const std::string& id)
 {
     const auto d = detail::world().find(DeviceFlow::Output, id);
     return d ? d->peak.exchange(0.0f, std::memory_order_relaxed) : 0.0f;
+}
+
+double nullClock()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+float nullChirp(double seconds)
+{
+    if (seconds < 0.0 || seconds >= kNullChirpSeconds) return 0.0f;
+    constexpr double kFrom = 300.0, kTo = 3000.0;
+    const double part = seconds / kNullChirpSeconds;
+    const double turns = seconds * (kFrom + 0.5 * (kTo - kFrom) * part);
+    const double edge = std::min({1.0, part * 10.0, (1.0 - part) * 10.0});  // 4 ms in and out
+    return static_cast<float>(0.5 * edge * std::sin(2.0 * std::numbers::pi * turns));
+}
+
+void nullOutputSound(const std::string& id, double from, int sampleRate, float* out, int frames)
+{
+    const auto d = detail::world().find(DeviceFlow::Output, id);
+    for (int i = 0; i < frames; ++i) out[i] = d ? d->at(from + static_cast<double>(i) / sampleRate) : 0.0f;
 }
 
 } // namespace broaudio

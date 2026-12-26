@@ -80,12 +80,14 @@ private:
     }
 };
 
+constexpr int64_t kStepUs = int64_t{1'000'000} * VoicePlayout::kStep / VoicePlayout::kSampleRate;
+
 struct Call {
     Numbers decoder;
     VoicePlayout playout{decoder};
     std::vector<float> heard;           // the left channel
-    std::vector<bool> plays;            // for each 10 ms
-    std::vector<double> delay;
+    std::vector<bool> plays;            // for each step
+    std::vector<double> delay;          // for each 10 ms
     uint64_t allocations = 0;
 
     // `way`: when a packet sent at `ms` arrives, in ms after that; less than 0 for never.
@@ -99,12 +101,12 @@ struct Call {
         }
         std::stable_sort(arrivals.begin(), arrivals.end(), [](const Arrival& a, const Arrival& b) { return a.us < b.us; });
         const int64_t end = (arrivals.empty() ? 0 : arrivals.back().us) + 1'000'000;
-        heard.reserve(heard.size() + static_cast<size_t>(end / 10'000 + 2) * 480);
-        plays.reserve(plays.size() + static_cast<size_t>(end / 10'000 + 2));
+        heard.reserve(heard.size() + static_cast<size_t>(end / kStepUs + 2) * VoicePlayout::kStep);
+        plays.reserve(plays.size() + static_cast<size_t>(end / kStepUs + 2));
         delay.reserve(delay.size() + static_cast<size_t>(end / 10'000 + 2));
         const uint64_t before = g_allocations.load();
         size_t next = 0;
-        for (int64_t now = 3'000; now < end; now += 10'000) {
+        for (int64_t now = 3'000; now < end; now += kStepUs) {
             for (; next < arrivals.size() && arrivals[next].us <= now; ++next) {
                 const uint32_t n = arrivals[next].n;
                 playout.insert(static_cast<uint16_t>(65'000 + n), 4'294'000'000u + (timestamp ? timestamp(static_cast<int>(n)) : n * kFrame),
@@ -112,7 +114,7 @@ struct Call {
             }
             float out[2 * VoicePlayout::kStep];
             plays.push_back(playout.pull(out, now));
-            delay.push_back(playout.stats().delaySeconds);
+            if (plays.size() % 2 == 1) delay.push_back(playout.stats().delaySeconds);
             for (int i = 0; i < VoicePlayout::kStep; ++i) heard.push_back(out[2 * i]);
         }
         allocations = g_allocations.load() - before;
@@ -184,11 +186,11 @@ TEST(an_even_network_changes_nothing)
     const VoicePlayoutStats& s = c.playout.stats();
     ASSERT_EQ(s.played, uint64_t{200});
     ASSERT_EQ(s.lost + s.late + s.stretched + s.shortened, uint64_t{0});
-    // Sample for sample, some 30 ms later than it arrived.
-    const auto first = static_cast<size_t>(std::find(c.plays.begin(), c.plays.end(), true) - c.plays.begin()) * 480;
-    ASSERT_LT(first / 48.0, 62.0);
+    // Sample for sample, some 10 ms later than it arrived.
+    const auto first = static_cast<size_t>(std::find(c.plays.begin(), c.plays.end(), true) - c.plays.begin()) * VoicePlayout::kStep;
+    ASSERT_LT(first / 48.0, 48.0);
     for (int i = 480; i < 190 * kFrame; ++i) ASSERT_NEAR(c.heard[first + static_cast<size_t>(i)], sound(i), 1e-6);
-    for (size_t i = 10; i < 390; ++i) ASSERT_LT(c.delay[i], 0.035);
+    for (size_t i = 10; i < 390; ++i) ASSERT_LT(c.delay[i], 0.017);
     ASSERT_TRUE(c.playout.idle());
     PASS();
 }
@@ -292,6 +294,16 @@ TEST(a_long_break_and_on_again)
     ASSERT_GT(c.rms(7.5, 9.5), 0.12);
     ASSERT_LT(c.largestStep(0.2, 10.0), 1.7 * ownStep());
     ASSERT_TRUE(c.playout.idle());
+    PASS();
+}
+
+TEST(a_network_that_gets_much_slower_is_followed)
+{
+    Call c;
+    c.run(500, [](int n, double) { return n < 200 ? 20.0 : 1220.0; });
+    c.print("1.2 s more from 4 s on");
+    ASSERT_GT(c.quietest(5.7, 11.0), 0.06);
+    ASSERT_LT(c.delay[1000], 0.045);
     PASS();
 }
 

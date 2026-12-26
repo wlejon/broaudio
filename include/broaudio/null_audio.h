@@ -9,6 +9,7 @@
 
 #include "broaudio/audio_system.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -27,6 +28,9 @@ struct NullDevice {
     std::string hears;                  // the id of an output
     float  hearsGain = 0.0f;
     double hearsDelaySeconds = 0.02;
+    // A chirp (nullChirp) that begins whenever nullClock() is a multiple of
+    // this, for the way from an input to an output to be timed. 0: none.
+    double chirpEverySeconds = 0.0;
 
     bool operator==(const NullDevice&) const;
 };
@@ -39,5 +43,16 @@ void setNullDevices(std::optional<std::vector<NullDevice>> devices);
 // The largest sample the output played since it was last asked; 0 for one that
 // is not there.
 float nullOutputPeak(const std::string& id);
+
+// The clock the null devices run by, in seconds: the machine's steady one, the
+// same in every process.
+double nullClock();
+// The chirp `seconds` after its beginning: 40 ms from 300 to 3000 Hz, half the
+// full scale; 0 before and after.
+constexpr double kNullChirpSeconds = 0.04;
+float nullChirp(double seconds);
+// What the output played from `from` on by that clock, mixed to one channel;
+// 0 where nothing played, and where it is over a second ago.
+void nullOutputSound(const std::string& id, double from, int sampleRate, float* out, int frames);
 
 } // namespace broaudio

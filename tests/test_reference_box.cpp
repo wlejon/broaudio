@@ -571,6 +571,29 @@ TEST(pane_and_spinning_block) {
     PASS();
 }
 
+TEST(a_large_block_sounds) {
+    // Past ka = 2 a face's cells are larger than half a wave toward some
+    // observers, where their directivity is negative.
+    BoxDrop d;
+    namedMaterial("granite", d.body);
+    namedMaterial("concrete", d.floor);
+    d.size = {1.0, 0.82, 0.82};
+    d.orientation = boxOrientationDeg(8.5, 5.5, 0);
+    d.speed = 3.0;
+    d.maxImpacts = 1;
+    d.observerDistance = 1.4;
+    d.duration = 0.3;
+    d.maxModes = 12;
+    ImpactReference r;
+    std::string err;
+    ASSERT_TRUE(boxDrop(d, r, &err));
+    size_t bad = 0;
+    for (float v : r.pressure) bad += std::isfinite(v) ? 0 : 1;
+    ASSERT_EQ(bad, static_cast<size_t>(0));
+    ASSERT_GT(r.peakPa, 1.0);
+    PASS();
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     return runAllTests();

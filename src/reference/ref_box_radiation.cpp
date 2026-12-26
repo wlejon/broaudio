@@ -240,7 +240,8 @@ void BoxRadiator::rayleigh(double omega, const Vec3& obs, std::vector<cplx>& acc
         const double R = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
         const int b = (cl.axis + 1) % 3, cc = (cl.axis + 2) % 3;
         const double shape = sinc(0.5 * k * cl.du * r[b] / R) * sinc(0.5 * k * cl.dv * r[cc] / R);
-        const cplx g = pre * std::polar(cl.area * shape / R, k * R);
+        // (std::polar takes no negative length, and `shape` changes sign.)
+        const cplx g = pre * (cl.area * shape / R) * std::polar(1.0, k * R);
         const double* v = &vn_[i * nch_];
         for (int ch = 0; ch < nch_; ++ch) acc[static_cast<size_t>(ch)] += v[ch] * g;
     }

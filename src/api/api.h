@@ -58,6 +58,19 @@ void drainMicChunks();
 /// host next drains microtasks.
 void tickAsyncJobs();
 
+/// Settle thread-local audio work (such as `bro.ear.fit` jobs) on a Worker
+/// thread without touching main-thread live AudioContext or AudioWorklet state.
+void tickWorkerAudio();
+
+/// Join and release thread-local Worker audio jobs (`bro.ear.fit`) before a
+/// Worker thread tears down its Bronze heap.
+void shutdownWorkerAudio();
+
+/// Tear down live audio contexts, worklets, mic/loopback captures, media
+/// element sources, and async jobs on hot reload while preserving the
+/// configured audio engine / provider for the reloaded page.
+void shutdownForReload();
+
 /// How a path handed to the file loaders and savers (`createClipFromFile`,
 /// `createClipFromFileAsync`, `createStreamFromFile`, `decodeAudioFile`,
 /// `saveWav`, `exportRecordingToWav`, `savePreset`, `loadPreset`, and

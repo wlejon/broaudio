@@ -1,4 +1,5 @@
 #include "api.h"
+#include "host_audio_ear.h"
 #include "host_audio_internal.h"
 #include "host_audio_worklet.h"
 #include "object_builder.h"
@@ -39,19 +40,32 @@ void setAudioEngine(broaudio::Engine* engine) {
 }
 
 void setAudioEngineProvider(std::function<broaudio::Engine*()> provider) {
-    s_customEngine = nullptr;
+    if (s_customEngine) {
+        shutdownForReload();
+        s_customEngine = nullptr;
+    }
     s_engineProvider = std::move(provider);
 }
 
-void shutdownAudio() {
-    stopAudioWorklets();  // their threads render into the engine
-    // Background clip loads hold the engine pointer: join them before the
-    // engine they decode into goes away.
+void tickWorkerAudio() {
+    tickEarFitJobs();
+}
+
+void shutdownWorkerAudio() {
+    shutdownEarFitJobs();
+}
+
+void shutdownForReload() {
+    stopAudioWorklets();
     shutdownActiveMic();
     shutdownActiveLoopback();
     shutdownAsyncJobs();
     shutdownLiveGraphs();
     shutdownMediaElementSources();
+}
+
+void shutdownAudio() {
+    shutdownForReload();
     if (s_defaultEngine) {
         s_defaultEngine->shutdown();
         s_defaultEngine.reset();

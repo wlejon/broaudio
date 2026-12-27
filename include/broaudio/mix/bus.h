@@ -75,6 +75,7 @@ struct Bus {
     // loads it. convolutionClipId is the clip the IR was taken from (-1 none).
     std::atomic<bool> convolutionEnabled{false};
     std::atomic<float> convolutionMix{1.0f};
+    std::atomic<float> convolutionSpread{0.0f};
     std::atomic<int> convolutionClipId{-1};
     AtomicSharedPtr<PartitionedConvolver> convolver;
 

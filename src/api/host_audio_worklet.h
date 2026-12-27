@@ -54,6 +54,7 @@ class WorkletScope;
 struct WorkletPort {
     bool closed = false, started = false;
     std::deque<std::shared_ptr<WorkletMessage>> waiting;
+    ev::Persistent keep;  // the port itself, from being started until what waits is delivered
 };
 using WorkletPortRef = std::shared_ptr<WorkletPort>;
 
@@ -133,6 +134,9 @@ public:
     bool runSync(Job job);
     void stop();
     std::vector<WorkletEvent> takeEvents();
+    // JS thread: whatever was posted has run, microtasks and all, so that
+    // nothing more is said until something is posted or rendered.
+    bool settled();
     // From now on the thread renders `output`'s graph ahead of the callback.
     void drive(std::shared_ptr<LiveOutput> output);
 
@@ -157,6 +161,7 @@ private:
     std::condition_variable wake_, done_;
     std::deque<std::shared_ptr<Task>> tasks_;
     std::shared_ptr<LiveOutput> output_;
+    bool busy_ = false;  // with tasks taken from the queue
     bool exited_ = false;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> dead_{false};
@@ -224,7 +229,10 @@ struct WorkletContext {
     std::unordered_map<std::string, WorkletModuleEntry> modules;  // by path or inline URL
     std::vector<WorkletNodeEntry> nodes;
     std::weak_ptr<LiveContext> live;  // none: an offline context's
-    ev::Persistent hold;  // an offline context until its last messages are delivered
+    // An offline context until its processors have settled and what they said is
+    // delivered: a script that only waits for a message is held by nothing else.
+    ev::Persistent hold;
+    uint64_t posts = 0;  // jobs posted by scripts
     int nextId = 1;
     bool dead = false;
 };

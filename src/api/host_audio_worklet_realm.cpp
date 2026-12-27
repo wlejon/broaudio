@@ -66,13 +66,36 @@ Value makeWorkletPort(std::shared_ptr<AudioWorkletHost> host, WorkletSend send, 
         if (m && !state->closed) send(std::move(m));
         return ev::undefined();
     });
-    b.def("start", 0, [state](Value, std::span<const Value>) -> Value {
+    // Started with messages waiting, it is kept until they are delivered: the
+    // script that waits for them may be held by its listener alone.
+    b.def("start", 0, [state](Value self, std::span<const Value>) -> Value {
         state->started = true;
+        if (!state->waiting.empty()) state->keep.set(self);
         return ev::undefined();
     });
+    const ev::Persistent proto(ev::getProperty(ev::globalValue("MessagePort").value, "prototype"));
+    const ev::Persistent name(ev::fromUtf8("onmessage"));
+    const Value of[2] = {proto.get(), name.get()};
+    const ev::CallResult own = ev::call(ev::getProperty(ev::globalValue("Object").value, "getOwnPropertyDescriptor"),
+                                        ev::undefined(), std::span<const Value>(of, 2));
+    if (own.thrown) return ev::throwValue(own.value);
+    const ev::Persistent accessor(own.value);
+    b.accessor("onmessage",
+        [get = ev::Persistent(ev::getProperty(accessor.get(), "get"))](Value self, std::span<const Value>) -> Value {
+            const ev::CallResult r = ev::call(get.get(), self, {});
+            return r.thrown ? ev::throwValue(r.value) : r.value;
+        },
+        [state, set = ev::Persistent(ev::getProperty(accessor.get(), "set"))](Value self_, std::span<const Value> a) -> Value {
+            const ev::Persistent self(self_);
+            const ev::CallResult r = ev::call(set.get(), self.get(), a);
+            if (r.thrown) return ev::throwValue(r.value);
+            if (!state->waiting.empty() && ev::isFunction(ev::getProperty(self.get(), "onmessage"))) state->keep.set(self.get());
+            return ev::undefined();
+        });
     b.def("close", 0, [state](Value, std::span<const Value>) -> Value {
         state->closed = true;
         state->waiting.clear();
+        state->keep.set(ev::undefined());
         return ev::undefined();
     });
     return b.get();
@@ -83,6 +106,7 @@ void flushWorkletPort(AudioWorkletHost& host, Value portValue, const WorkletPort
     ev::Persistent port(portValue);
     if (!state->started && !ev::isFunction(ev::getProperty(port.get(), "onmessage"))) return;
     state->started = true;
+    state->keep.set(ev::undefined());
     // (A handler may close the port.)
     while (!state->waiting.empty()) {
         const std::shared_ptr<WorkletMessage> message = std::move(state->waiting.front());

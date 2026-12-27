@@ -48,8 +48,9 @@ public:
     void processBlock(const float* inL, const float* inR, float* outL, float* outR);
 
     // Bus insert: in-place on interleaved stereo, out = dry*(1-mix) + wet*mix,
-    // with `mix` advanced per sample.
-    void processInterleaved(float* buf, int n, ParamRamp& mix);
+    // with `mix` advanced per sample. `spread` 0..1 is how far each channel of
+    // the IR hears the other side too: at 1 both are fed the mean of the two.
+    void processInterleaved(float* buf, int n, ParamRamp& mix, float spread = 0.0f);
 
     // Silence the history (FIFO and spectra) without reallocating.
     void clear();

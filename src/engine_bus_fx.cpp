@@ -169,7 +169,7 @@ void Engine::processBusConvolution(Bus& bus, float* buf, int numFrames)
     auto conv = bus.convolver.load(std::memory_order_acquire);
     if (!conv) return;
     bus.convMix.follow(std::clamp(bus.convolutionMix.load(std::memory_order_relaxed), 0.0f, 1.0f));
-    conv->processInterleaved(buf, numFrames, bus.convMix);
+    conv->processInterleaved(buf, numFrames, bus.convMix, bus.convolutionSpread.load(std::memory_order_relaxed));
 }
 
 void Engine::updateBusMeters(Bus& bus, int numFrames)
@@ -378,6 +378,18 @@ float Engine::getBusConvolutionMix(int busId) const
 {
     auto b = findBus(busId);
     return b ? b->convolutionMix.load(std::memory_order_relaxed) : 1.0f;
+}
+
+void Engine::setBusConvolutionSpread(int busId, float spread)
+{
+    if (auto b = findBus(busId))
+        b->convolutionSpread.store(std::clamp(spread, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+float Engine::getBusConvolutionSpread(int busId) const
+{
+    auto b = findBus(busId);
+    return b ? b->convolutionSpread.load(std::memory_order_relaxed) : 0.0f;
 }
 
 void Engine::setBusConvolutionEnabled(int busId, bool enabled)

@@ -104,6 +104,11 @@ std::vector<WorkletEvent> WorkletScope::takeEvents() {
     return std::exchange(events_, {});
 }
 
+bool WorkletScope::settled() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tasks_.empty() && !busy_;
+}
+
 void WorkletScope::drive(std::shared_ptr<LiveOutput> output) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -167,6 +172,7 @@ void WorkletScope::threadMain() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 output = output_;
                 batch.swap(tasks_);
+                busy_ = !batch.empty();
             }
             for (auto& task : batch) {
                 bool completed = false;
@@ -198,6 +204,10 @@ void WorkletScope::threadMain() {
                 // collected arrays.
                 ev::drainMicrotasks();
             });
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                busy_ = false;
+            }
             if (playing) {
                 liveSleep();
                 continue;
@@ -217,6 +227,7 @@ void WorkletScope::threadMain() {
 
     std::lock_guard<std::mutex> lock(mutex_);
     exited_ = true;
+    busy_ = false;
     for (auto& task : tasks_) task->finished = true;
     tasks_.clear();
     done_.notify_all();

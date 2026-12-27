@@ -132,6 +132,32 @@ TEST(bus_convolution_fed_by_a_send) {
     PASS();
 }
 
+// What comes in at the left alone: the return stays there at spread 0, and
+// reaches both sides alike at 1.
+TEST(spread_takes_an_echo_to_both_ears) {
+    std::vector<float> ir(64, 0.0f);
+    ir[10] = 1.0f;
+    for (const float spread : {0.0f, 0.5f, 1.0f}) {
+        auto conv = PartitionedConvolver::create(ir.data(), static_cast<int>(ir.size()), 1);
+        ASSERT_TRUE(conv != nullptr);
+        ParamRamp mix;
+        mix.snap(1.0f);
+        std::vector<float> buf(2 * 512, 0.0f);
+        buf[0] = 0.8f;
+        conv->processInterleaved(buf.data(), 512, mix, spread);
+        const int at = 10 + PartitionedConvolver::kDefaultBlock;
+        ASSERT_NEAR(buf[2 * at], 0.8f * (1.0f - 0.5f * spread), 1e-5f);
+        ASSERT_NEAR(buf[2 * at + 1], 0.8f * 0.5f * spread, 1e-5f);
+    }
+    Engine e;
+    e.initHeadless();
+    const int bus = e.createBus();
+    ASSERT_NEAR(e.getBusConvolutionSpread(bus), 0.0f, 1e-6f);
+    e.setBusConvolutionSpread(bus, 7.0f);
+    ASSERT_NEAR(e.getBusConvolutionSpread(bus), 1.0f, 1e-6f);
+    PASS();
+}
+
 TEST(effect_order_accepts_convolution_and_refills) {
     Engine e;
     e.initHeadless();

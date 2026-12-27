@@ -129,7 +129,7 @@ static void run(const char* label, bool device, const std::string& body) {
             result = evaluate("globalThis.onTick && onTick(); RESULT");
         }
         if (result != "SUCCESS") {
-            std::cerr << label << ": " << result << std::endl;
+            std::cerr << label << ": " << result << evaluate("globalThis.STEP ? ', at ' + STEP : ''") << std::endl;
             std::exit(1);
         }
         broaudio::api::shutdownAudio();
@@ -185,13 +185,30 @@ int main() {
         await c.audioWorklet.addModule(MODULE);
         const w = new AudioWorkletNode(c, 'scale');
         w.port.postMessage({ sign: 3 });
-        await new Promise((done) => { let n = 0; globalThis.onTick = () => { if (++n === 20) done(); }; });
+        await new Promise((done) => { let n = 0; globalThis.onTick = () => { if (++n === 20) { globalThis.onTick = null; done(); } }; });
+        // From here on nothing but the port holds what waits for it.
+        globalThis.STEP = 'start()';
         const said = await new Promise((done) => { w.port.addEventListener('message', (e) => done(e.data)); w.port.start(); });
         expect(said.was === 3, 'kept until start(): ' + JSON.stringify(said));
+        globalThis.STEP = 'onmessage';
+        const v = new AudioWorkletNode(c, 'scale');
+        for (let sign = 4; sign < 12; sign++) {
+            v.port.postMessage({ sign });
+            const { was } = await new Promise((done) => { v.port.onmessage = (e) => done(e.data); });
+            expect(was === sign, 'answered: ' + was + ' to ' + sign);
+        }
+        globalThis.STEP = 'onmessage, late';
+        const u = new AudioWorkletNode(c, 'scale');
+        u.port.postMessage({ sign: 5 });
+        await new Promise((done) => { let n = 0; globalThis.onTick = () => { if (++n === 20) { globalThis.onTick = null; done(); } }; });
+        const late = await new Promise((done) => { u.port.onmessage = (e) => done(e.data); });
+        expect(late.was === 5 && typeof u.port.onmessage === 'function', 'late: ' + late.was);
+        globalThis.STEP = 'rendering';
         const bad = new AudioWorkletNode(c, 'throws');
         const failed = new Promise((done) => { bad.onprocessorerror = done; });
         bad.connect(c.destination);
         await c.startRendering();
+        globalThis.STEP = 'onprocessorerror';
         const e = await failed;
         expect(e.message === 'Error: on purpose' && e.lineno > 0 && e.colno > 0, e.message + ' at ' + e.lineno + ':' + e.colno);
     )JS");

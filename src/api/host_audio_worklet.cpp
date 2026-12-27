@@ -47,13 +47,18 @@ void rejectWith(const ev::Persistent& promise, const std::string& name, const st
 // ---- AudioWorklet -----------------------------------------------------------
 
 // Runs `job` on the worklet's thread, where currentFrame is the context's next
-// one by then.
-void postAtFrame(WorkletScope& scope, WorkletScope::Job job) {
+// one by then. Until it has, and its answer is delivered, the offline context or
+// the live node `id` is kept.
+void postAtFrame(WorkletScope& scope, WorkletScope::Job job, int id = 0) {
     int64_t frame = 0;
     if (const WorkletContextRef c = workletContextFor(&scope)) {
+        ++c->posts;
         const Value worklet = c->worklet.get();
-        const AudioGraph* g = ev::isObject(worklet) ? contextGraph(ev::getProperty(worklet, "_context")) : nullptr;
+        const ev::Persistent context(ev::isObject(worklet) ? ev::getProperty(worklet, "_context") : ev::undefined());
+        const AudioGraph* g = ev::isObject(context.get()) ? contextGraph(context.get()) : nullptr;
         if (g) frame = std::llround(g->now() * g->sampleRate());
+        if (!scope.live()) c->hold.set(context.get());
+        else if (WorkletNodeEntry* n = nodeEntry(*c, id)) n->pin.set(n->node.get());
     }
     scope.post([frame, job = std::move(job)](WorkletRealm& realm) {
         realm.reach(frame);
@@ -75,6 +80,7 @@ WorkletContextRef openScope(HostAudioWorklet& w, Value self, Value context) {
     ev::Persistent port(makeWorkletPort(host, [scope = ctx->scope](std::shared_ptr<WorkletMessage> m) {
         postAtFrame(*scope, [m](WorkletRealm& realm) { realm.postMessage(0, m); });
     }, ctx->port));
+    ev::setProperty(port.get(), "_owner", worklet.get());
     ev::setProperty(worklet.get(), "_port", port.get());
     return ctx;
 }
@@ -279,10 +285,13 @@ Value constructNode(Value self_, std::span<const Value> a) {
 
     WorkletNodeEntry entry;
     entry.shared = ref;
-    b.set("port", makeWorkletPort(audioWorkletHost(),
+    const ev::Persistent port(makeWorkletPort(audioWorkletHost(),
         [scope = ctx->scope, id = ref->id](std::shared_ptr<WorkletMessage> m) {
-            postAtFrame(*scope, [m, id](WorkletRealm& realm) { realm.postMessage(id, m); });
+            postAtFrame(*scope, [m, id](WorkletRealm& realm) { realm.postMessage(id, m); }, id);
         }, entry.port));
+    // Messages come through the node, which is there as long as its port.
+    ev::setProperty(port.get(), "_owner", b.get());
+    b.set("port", port.get());
     applyNodeOptions(b.get(), options.get(), {});
 
     postAtFrame(*ctx->scope, [ref, cloned](WorkletRealm& realm) { realm.createProcessor(ref, *cloned); });
@@ -414,6 +423,8 @@ void closeContext(const WorkletContextRef& ctx) {
     ctx->dead = true;
     ctx->scope->stop();
     takeBack(*ctx);
+    for (const WorkletNodeEntry& n : ctx->nodes) n.port->keep.set(ev::undefined());
+    if (ctx->port) ctx->port->keep.set(ev::undefined());
     ctx->nodes.clear();
     ctx->modules.clear();
     ctx->hold.set(ev::undefined());
@@ -490,6 +501,9 @@ void tickAudioWorklets() {
     // look nodes up again for each event.
     const std::vector<WorkletContextRef> contexts = workletContexts();
     for (const WorkletContextRef& c : contexts) {
+        // (In this order: once settled, all it said is among the events.)
+        const uint64_t posts = c->posts;
+        const bool settled = c->scope->settled();
         const std::vector<WorkletEvent> events = c->scope->takeEvents();
         for (const WorkletEvent& e : events)
             if (!c->dead) handleEvent(*c, e);
@@ -500,22 +514,23 @@ void tickAudioWorklets() {
         for (const int id : late)
             if (const WorkletNodeEntry* n = nodeEntry(*c, id)) flushPort(*c, n);
         flushPort(*c, nullptr);
-        c->hold.set(ev::undefined());
+        const bool answered = settled && c->posts == posts;
+        if (answered) c->hold.set(ev::undefined());
 
         std::erase_if(c->nodes, [&](const WorkletNodeEntry& n) {
             if (!n.shared->released.load(std::memory_order_acquire)) return false;
             c->scope->post([id = n.shared->id](WorkletRealm& realm) { realm.destroyProcessor(id); });
             return true;
         });
-        // A live node is kept while its processor has more to say or something
-        // is connected to it.
+        // A live node is kept while its processor has more to say, has not
+        // answered yet, or something is connected to it.
         if (!c->live.lock()) continue;
         for (WorkletNodeEntry& n : c->nodes) {
             const Value object = ev::isObject(n.pin.get()) ? n.pin.get() : n.node.get();
             const HostAudioWorkletNode* host = workletNodeOf(object);
             const bool sounds = host && (n.shared->active.load(std::memory_order_acquire) ||
                                          (host->graph() && host->graph()->hears(*host->node)));
-            n.pin.set(sounds ? object : ev::undefined());
+            n.pin.set(sounds || !answered ? object : ev::undefined());
         }
     }
     for (const WorkletContextRef& c : contexts) {

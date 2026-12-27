@@ -159,7 +159,18 @@ void registerAudioContextBusFx(ObjectBuilder& b) {
         return ev::fromDouble(e && !a.empty() ? e->getBusConvolutionMix(i32At(a, 0)) : 1.0);
     });
 
-    b.def("setBusConvolutionEnabled", 2, [](Value, std::span<const Value> a) {
+    b.def("setBusConvolutionSpread", 2, [](Value, std::span<const Value> a) {
+        auto* e = getAudioEngine();
+        if (e && a.size() >= 2) e->setBusConvolutionSpread(i32At(a, 0), static_cast<float>(numAt(a, 1)));
+        return ev::undefined();
+    });
+
+    b.def("getBusConvolutionSpread", 1, [](Value, std::span<const Value> a) {
+        auto* e = getAudioEngine();
+        return ev::fromDouble(e && !a.empty() ? e->getBusConvolutionSpread(i32At(a, 0)) : 0.0);
+    });
+
+    b.def("setBusConvolutionEnabled", 2,[](Value, std::span<const Value> a) {
         auto* e = getAudioEngine();
         if (e && a.size() >= 2) e->setBusConvolutionEnabled(i32At(a, 0), boolAt(a, 1));
         return ev::undefined();

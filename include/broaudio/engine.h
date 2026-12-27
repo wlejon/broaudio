@@ -220,8 +220,13 @@ public:
     // de-zippered per sample. The slot is EffectSlot::Convolution, last in the
     // default order. A bus with convolution enabled runs the interpreted
     // effect chain (the JIT pipeline does not fuse it).
+    // Spread (0 default .. 1): how much of each side of what comes in is heard
+    // by the IR's other channel. At 0 a source at the left echoes at the left
+    // alone; at 1 a room's echo reaches both ears, wherever its source is.
     bool setBusConvolutionImpulse(int busId, int clipId);
     int getBusConvolutionImpulse(int busId) const;
+    void setBusConvolutionSpread(int busId, float spread);
+    float getBusConvolutionSpread(int busId) const;
     void setBusConvolutionMix(int busId, float mix);
     float getBusConvolutionMix(int busId) const;
     void setBusConvolutionEnabled(int busId, bool enabled);

@@ -181,14 +181,15 @@ void PartitionedConvolver::processBlock(const float* inL, const float* inR, floa
     std::memcpy(outR, outBlk_[1].data(), bytes);
 }
 
-void PartitionedConvolver::processInterleaved(float* buf, int n, ParamRamp& mix)
+void PartitionedConvolver::processInterleaved(float* buf, int n, ParamRamp& mix, float spread)
 {
+    const float cross = 0.5f * spread;
     float* curL = time_[0].data() + B_;
     float* curR = time_[1].data() + B_;
     for (int i = 0; i < n; ++i) {
         const float dl = buf[2 * i], dr = buf[2 * i + 1];
-        curL[pos_] = dl;
-        curR[pos_] = dr;
+        curL[pos_] = dl + cross * (dr - dl);
+        curR[pos_] = dr + cross * (dl - dr);
         const float m = mix.next();
         buf[2 * i]     = dl + m * (outBlk_[0][pos_] - dl);
         buf[2 * i + 1] = dr + m * (outBlk_[1][pos_] - dr);

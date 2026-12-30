@@ -116,7 +116,7 @@ static void test_files() {
         const stream = ctx.createStreamFromFile("vfs/tone.wav", { prebufferFrames: 256, gain: 0.5, loop: false });
         if (!(stream >= 0)) throw new Error("createStreamFromFile: " + stream);
         const stats = ctx.getStreamStats(stream);
-        if (!stats || typeof stats.bufferedFrames !== "number") throw new Error("getStreamStats: " + JSON.stringify(stats));
+        if (!stats || typeof stats.bufferedFrames !== "number" || typeof stats.buffering !== "boolean") throw new Error("getStreamStats: " + JSON.stringify(stats));
         ctx.closeStream(stream);
         expectTypeError(() => ctx.createStreamFromFile(), "createStreamFromFile()");
         let threw = false;

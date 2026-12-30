@@ -419,6 +419,7 @@ void registerAudioContextPlayback(ObjectBuilder& b) {
         obj.set("bufferedFrames", ev::fromDouble(stats.bufferedFrames));
         obj.set("underrunFrames", ev::fromDouble(stats.underrunFrames));
         obj.set("finished", ev::fromBool(stats.finished));
+        obj.set("buffering", ev::fromBool(stats.buffering));
         obj.set("duration", ev::fromDouble(stats.durationSeconds));
         obj.set("position", ev::fromDouble(stats.positionSeconds));
         return obj.get();

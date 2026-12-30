@@ -79,6 +79,7 @@ struct StreamStats {
     uint64_t underrunFrames = 0;  // silent frames emitted while starved
     bool finished = false;        // disk stream: EOF reached and ring drained
     bool valid = false;           // false when the id is not a streaming playback
+    bool buffering = false;       // disk stream: prebuffering before mixer starts reading
     // Disk stream: the file's length in seconds (0 = unknown, and always 0
     // for live PCM streams). positionSeconds is getPlaybackPositionSeconds.
     double durationSeconds = 0.0;

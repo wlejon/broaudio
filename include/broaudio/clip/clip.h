@@ -70,10 +70,11 @@ struct AudioClip {
     // moment). Position queries wrap a looping stream's file time by it.
     std::atomic<double> streamDurationSeconds{0.0};
 
-    // Disk streams: started (createStreamFromFile) but held silent until the
-    // worker has decoded the prebuffer. The stream counts as playing in that
-    // window (isClipPlaying), and a pause in it cancels the worker's release:
-    // whoever clears it (the worker's exchange, or a pause) decides.
+    // Disk streams: single-writer-per-flag prebuffer gate. pb->playing is owned
+    // exclusively by the control plane (starts true for disk streams); this
+    // flag is initialized before RCU publish and cleared (release) once by the
+    // decode worker when prebuffered or streamEnded. The mixer skips mixing
+    // while it is true.
     std::atomic<bool> streamStartPending{false};
 
     int numFrames() const { return channels > 0 ? static_cast<int>(samples.size()) / channels : 0; }

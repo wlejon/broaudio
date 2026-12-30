@@ -14,8 +14,7 @@ namespace broaudio {
 namespace {
 
 inline void deactivate(ClipPlayback& pb) {
-    pb.playing.store(false, std::memory_order_relaxed);
-    pb.active.store(false, std::memory_order_relaxed);
+    pb.active.store(false, std::memory_order_release);
 }
 
 // Time constant of each of the delay line's two cascaded one-poles.
@@ -118,8 +117,8 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
 
     for (auto& pbPtr : *currentPlaybacks) {
         ClipPlayback& pb = *pbPtr;
-        if (!pb.active.load(std::memory_order_relaxed)) continue;
-        if (!pb.playing.load(std::memory_order_relaxed)) continue;
+        if (!pb.active.load(std::memory_order_acquire)) continue;
+        if (!pb.playing.load(std::memory_order_acquire)) continue;
 
         AudioClip* clip = nullptr;
         if (!pb.synth && !pb.source) {
@@ -128,6 +127,7 @@ void Engine::mixPlaybacks(int numFrames, const BusList& buses)
             }
             if (!clip) continue;
         }
+        if (clip && clip->streaming && clip->streamStartPending.load(std::memory_order_acquire)) continue;
 
         const int targetBusId = pb.busId.load(std::memory_order_relaxed);
         float* targetBuf = nullptr;

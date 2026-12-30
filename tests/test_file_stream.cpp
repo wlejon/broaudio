@@ -79,7 +79,11 @@ static bool waitFor(F pred, int timeoutMs = 20000)
 // promise. Returns false if the worker made no progress before the deadline.
 static bool renderFed(Engine& e, int id, int frames)
 {
-    if (!waitFor([&] { return e.isPlaybackPlaying(id); })) return false;
+    if (!waitFor([&] {
+            StreamStats st = e.getStreamStats(id);
+            return st.valid && !st.buffering;
+        }))
+        return false;
     int rendered = 0;
     while (rendered < frames) {
         const int want = std::min(512, frames - rendered);
@@ -237,7 +241,10 @@ TEST(file_stream_underrun_counts_and_recovers) {
     ASSERT_TRUE(id >= 0);
     // Playing, not just buffered: until the worker releases playback the
     // mixer reads nothing, so there would be nothing to starve.
-    ASSERT_TRUE(waitFor([&] { return e.isPlaybackPlaying(id); }));
+    ASSERT_TRUE(waitFor([&] {
+        StreamStats st = e.getStreamStats(id);
+        return st.valid && !st.buffering;
+    }));
 
     e.renderBlock(sr);  // 1 s of virtual audio, no real time for the worker
     StreamStats st = e.getStreamStats(id);
@@ -278,7 +285,10 @@ TEST(file_stream_small_ring_tops_up_after_partial_drain) {
     std::string err;
     int id = e.createStreamFromFile(WAV_PATH, opts, &err);
     ASSERT_TRUE(id >= 0);
-    ASSERT_TRUE(waitFor([&] { return e.isPlaybackPlaying(id); }));
+    ASSERT_TRUE(waitFor([&] {
+        StreamStats st = e.getStreamStats(id);
+        return st.valid && !st.buffering;
+    }));
 
     // Drain by assorted partial amounts, from both sides of the old dead zone.
     // Whatever the level lands on, the worker must keep the ring at least half
@@ -576,6 +586,41 @@ TEST(file_stream_position_wraps_and_finishes) {
     ASSERT_FALSE(e.isPlaybackPlaying(id));
     ASSERT_NEAR(e.getPlaybackPositionSeconds(id), 0.4, 1e-3);
     ASSERT_NEAR(e.getPlaybackPosition(id), 1.0, 1e-3);
+    e.closeStream(id);
+    std::remove(WAV_PATH);
+    PASS();
+}
+
+TEST(file_stream_pause_while_buffering_sticks) {
+    Engine e;
+    ASSERT_TRUE(e.initHeadless());
+    const int sr = e.sampleRate();
+    auto sine = sineMono(sr * 2, 440.0f, sr);
+    ASSERT_TRUE(saveWav(WAV_PATH, sine.data(), sr * 2, 1, sr));
+
+    std::string err;
+    int id = e.createStreamFromFile(WAV_PATH, &err);
+    ASSERT_TRUE(id >= 0);
+    ASSERT_TRUE(e.isPlaybackPlaying(id));
+    e.setPlaybackPlaying(id, false);
+    ASSERT_TRUE(e.getPlaybackState(id) == Engine::PlaybackState::Paused);
+
+    ASSERT_TRUE(waitFor([&] { return !e.getStreamStats(id).buffering; }));
+    ASSERT_TRUE(e.getPlaybackState(id) == Engine::PlaybackState::Paused);
+    e.renderBlock(1024);
+    StreamStats st = e.getStreamStats(id);
+    ASSERT_EQ(static_cast<int>(st.playedFrames), 0);
+    ASSERT_EQ(static_cast<int>(st.underrunFrames), 0);
+
+    e.setPlaybackPlaying(id, true);
+    ASSERT_TRUE(renderFed(e, id, sr / 4));
+    const uint64_t playedMid = e.getStreamStats(id).playedFrames;
+    ASSERT_TRUE(playedMid > 0);
+    e.setPlaybackPlaying(id, false);
+    e.setPlaybackPlaying(id, true);
+    ASSERT_TRUE(renderFed(e, id, sr / 4));
+    ASSERT_TRUE(e.getStreamStats(id).playedFrames > playedMid);
+
     e.closeStream(id);
     std::remove(WAV_PATH);
     PASS();

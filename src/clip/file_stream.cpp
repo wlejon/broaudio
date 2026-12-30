@@ -126,22 +126,27 @@ void FileStreamRunner::worker()
         // release store precedes this one).
         clip_->streamSeekApplied.store(seekGen, std::memory_order_release);
 
+        // Release playback once the prebuffer is decoded (or after step() has
+        // published streamEnded for a file shorter than the prebuffer).
+        // Only clears streamStartPending; playback_->playing belongs to the
+        // control plane.
+        auto maybeRelease = [this] {
+            if (!started_ &&
+                (clip_->writeFrames.load(std::memory_order_relaxed) >=
+                     static_cast<uint64_t>(prebufferFrames_) ||
+                 clip_->streamEnded.load(std::memory_order_relaxed))) {
+                started_ = true;
+                clip_->streamStartPending.store(false, std::memory_order_release);
+            }
+        };
+
         // Top the ring up until it's full, the file is done, we're told to
         // stop, or a new seek arrives.
         while (!stop_.load(std::memory_order_acquire) &&
-               seekSeconds_.load(std::memory_order_acquire) < 0.0 && step()) {}
-
-        // Release playback once the prebuffer is decoded (or the whole file
-        // is, if it's shorter than the prebuffer).
-        if (!started_ &&
-            (clip_->writeFrames.load(std::memory_order_relaxed) >=
-                 static_cast<uint64_t>(prebufferFrames_) ||
-             decoderEof_)) {
-            started_ = true;
-            // Unless it was paused while it buffered.
-            if (clip_->streamStartPending.exchange(false, std::memory_order_acq_rel))
-                playback_->playing.store(true, std::memory_order_release);
+               seekSeconds_.load(std::memory_order_acquire) < 0.0 && step()) {
+            maybeRelease();
         }
+        maybeRelease();
 
         std::unique_lock<std::mutex> lk(mutex_);
         cv_.wait_for(lk, kWakeInterval, [this] {

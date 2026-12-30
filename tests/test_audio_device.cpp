@@ -18,7 +18,10 @@ static void waitMs(int ms) { std::this_thread::sleep_for(std::chrono::millisecon
 
 static bool waitUntil(const std::function<bool()>& done)
 {
-    for (int i = 0; i < 2000 && !done(); ++i) waitMs(1);
+    for (int i = 0; i < 2000; ++i) {
+        if (done()) return true;
+        waitMs(1);
+    }
     return done();
 }
 
@@ -41,8 +44,12 @@ TEST(engine_init_on_null_devices) {
     e.setGain(v, 1.0f);
     e.startVoice(v, 0.0);
 
-    ASSERT_TRUE(waitUntil([&] { return e.currentTime() > 0.05; }));   // the callback drives the clock
-    ASSERT_GT(e.outputLatencySeconds(), 0.0);
+    double outLat = 0.0;
+    ASSERT_TRUE(waitUntil([&] {
+        outLat = e.outputLatencySeconds();
+        return e.currentTime() > 0.05 && outLat > 0.0;
+    }));   // the callback drives the clock
+    ASSERT_GT(outLat, 0.0);
     ASSERT_GT(e.getBusPeakL(Engine::MASTER_BUS_ID), 0.001f);
     ASSERT_GT(static_cast<int>(e.outputStreamStats().callbacks), 3);
     ASSERT_TRUE(e.outputStreamInfo().open);

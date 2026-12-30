@@ -65,8 +65,7 @@ void Engine::deleteClip(int clipId)
     auto newPB = std::make_shared<PlaybackList>();
     for (auto& pb : *currentPB) {
         if (pb->clipId == clipId) {
-            pb->playing.store(false, std::memory_order_relaxed);
-            pb->active.store(false, std::memory_order_relaxed);
+            pb->active.store(false, std::memory_order_release);
         } else {
             newPB->push_back(pb);
         }
@@ -237,23 +236,18 @@ Engine::PlaybackState Engine::getPlaybackState(int instanceId) const
     auto current = playbacks_.load();
     for (auto& pb : *current) {
         if (pb->id != instanceId) continue;
-        if (!pb->active.load(std::memory_order_relaxed)) return PlaybackState::Finished;
-        if (!pb->playing.load(std::memory_order_relaxed)) {
-            // A disk stream buffering its start is playing, not paused.
-            auto clip = pb->clipId > 0 ? findClip(pb->clipId) : nullptr;
-            if (!(clip && clip->streaming && clip->streamStartPending.load(std::memory_order_acquire)))
-                return PlaybackState::Paused;
-            return PlaybackState::Playing;
-        }
+        if (!pb->active.load(std::memory_order_acquire)) return PlaybackState::Finished;
+        if (!pb->playing.load(std::memory_order_acquire)) return PlaybackState::Paused;
         // A disk stream that reached EOF (not looping) and whose ring has
         // drained has nothing left to play: it stays open (closeStream) but
         // is finished, like a one-shot parked at its end.
         if (pb->clipId > 0) {
             if (auto clip = findClip(pb->clipId); clip && clip->streaming &&
-                clip->streamEnded.load(std::memory_order_acquire) &&
-                pb->playPos.load(std::memory_order_relaxed) >=
-                    clip->writeFrames.load(std::memory_order_acquire))
-                return PlaybackState::Finished;
+                clip->streamEnded.load(std::memory_order_acquire)) {
+                const uint64_t pos = pb->playPos.load(std::memory_order_acquire);
+                if (pos >= clip->writeFrames.load(std::memory_order_acquire))
+                    return PlaybackState::Finished;
+            }
         }
         // The mixer begins a scheduled playback inside the block that spans
         // startSample; samplesGenerated_ is the end of the last mixed block.
@@ -271,7 +265,7 @@ Engine::PlaybackState Engine::getPlaybackState(int instanceId) const
 // ring-read branch when clip->streaming is set.
 // ---------------------------------------------------------------------------
 int Engine::createStreamPlayback(int channels, int ringFrames, bool startPlaying,
-                                 float gain, bool loop,
+                                 bool startPending, float gain, bool loop,
                                  std::shared_ptr<AudioClip>& outClip,
                                  std::shared_ptr<ClipPlayback>& outPb)
 {
@@ -293,6 +287,7 @@ int Engine::createStreamPlayback(int channels, int ringFrames, bool startPlaying
     clip->streaming = true;
     clip->ringFrames = ringFrames;
     clip->writeFrames.store(0, std::memory_order_relaxed);
+    clip->streamStartPending.store(startPending, std::memory_order_relaxed);
     int clipId = clip->id;
 
     pb->id = nextPlaybackId_++;
@@ -325,7 +320,7 @@ int Engine::createStream(int channels, int ringFrames)
     std::shared_ptr<AudioClip> clip;
     std::shared_ptr<ClipPlayback> pb;
     return createStreamPlayback(channels, ringFrames, /*startPlaying=*/true,
-                                1.0f, false, clip, pb);
+                                /*startPending=*/false, 1.0f, false, clip, pb);
 }
 
 int Engine::pushStreamSamples(int instanceId, const float* samples, int numSamples)
@@ -393,16 +388,16 @@ int Engine::createStreamFromFile(const char* path, const FileStreamOptions& opts
 
     std::shared_ptr<AudioClip> clip;
     std::shared_ptr<ClipPlayback> pb;
-    // startPlaying=false: the worker releases playback once the prebuffer is
-    // decoded, so the mixer never counts pre-start silence as underrun.
+    // startPlaying=true, startPending=true: pb->playing stays owned by the
+    // control plane while streamStartPending holds the mixer silent until the
+    // worker finishes prebuffering (or hits EOF).
     int id = createStreamPlayback(decoder->channels(), ringFrames,
-                                  /*startPlaying=*/false, opts.gain, opts.loop,
-                                  clip, pb);
+                                  /*startPlaying=*/true, /*startPending=*/true,
+                                  opts.gain, opts.loop, clip, pb);
     if (id < 0) {
         return fail("cannot allocate a ring of " + std::to_string(ringFrames) + " frames");
     }
 
-    clip->streamStartPending.store(true, std::memory_order_release);
     if (decoder->totalFrames() > 0)
         clip->streamDurationSeconds.store(
             static_cast<double>(decoder->totalFrames()) / decoder->sampleRate(),
@@ -428,13 +423,17 @@ StreamStats Engine::getStreamStats(int instanceId) const
     if (!clip || !clip->streaming) return s;
 
     s.valid = true;
+    // Load in reverse causal order of the worker -> mixer pipeline so
+    // !buffering sees prebuffer/streamEnded and finished never sees
+    // streamEnded=true paired with stale bufferedFrames=0.
+    s.buffering = clip->streamStartPending.load(std::memory_order_acquire);
+    const bool ended = clip->streamEnded.load(std::memory_order_acquire);
+    s.playedFrames = pb->playPos.load(std::memory_order_acquire);
     s.decodedFrames = clip->writeFrames.load(std::memory_order_acquire);
-    s.playedFrames = pb->playPos.load(std::memory_order_relaxed);
     s.bufferedFrames = s.decodedFrames > s.playedFrames
                            ? s.decodedFrames - s.playedFrames : 0;
     s.underrunFrames = clip->streamUnderrunFrames.load(std::memory_order_relaxed);
-    s.finished = clip->streamEnded.load(std::memory_order_acquire)
-                 && s.bufferedFrames == 0;
+    s.finished = ended && s.bufferedFrames == 0;
     s.durationSeconds = clip->streamDurationSeconds.load(std::memory_order_relaxed);
     s.positionSeconds = getPlaybackPositionSeconds(instanceId);
     return s;
@@ -488,8 +487,7 @@ void Engine::stopPlayback(int instanceId)
     auto newList = std::make_shared<PlaybackList>();
     for (auto& pb : *current) {
         if (pb->id == instanceId) {
-            pb->playing.store(false, std::memory_order_relaxed);
-            pb->active.store(false, std::memory_order_relaxed);
+            pb->active.store(false, std::memory_order_release);
         } else {
             newList->push_back(pb);
         }
@@ -524,16 +522,11 @@ void Engine::setPlaybackLoop(int instanceId, bool loop)
 void Engine::setPlaybackPlaying(int instanceId, bool playing)
 {
     if (auto pb = findPlayback(instanceId)) {
-        // A disk stream still buffering its start: playing is already on its
-        // way (the worker releases it); a pause cancels that release.
-        if (auto clip = findClip(pb->clipId);
-            clip && clip->streaming && clip->streamStartPending.load(std::memory_order_acquire)) {
-            if (playing) return;
-            if (clip->streamStartPending.exchange(false, std::memory_order_acq_rel)) return;
-        }
-        if (playing && !pb->playing.load(std::memory_order_relaxed))
+        auto clip = pb->clipId > 0 ? findClip(pb->clipId) : nullptr;
+        if (playing && !pb->playing.load(std::memory_order_relaxed) &&
+            !(clip && clip->streaming))
             pb->playPos.store(0, std::memory_order_relaxed);
-        pb->playing.store(playing, std::memory_order_relaxed);
+        pb->playing.store(playing, std::memory_order_release);
     }
 }
 
@@ -764,7 +757,7 @@ std::vector<SpatialPlaybackInfo> Engine::activeSpatialPlaybacks() const
     out.reserve(currentPlaybacks->size());
     for (const auto& pb : *currentPlaybacks) {
         if (!pb) continue;
-        if (!pb->active.load(std::memory_order_relaxed)) continue;
+        if (!pb->active.load(std::memory_order_acquire)) continue;
         if (!pb->spatial.spatialEnabled.load(std::memory_order_relaxed)) continue;
         SpatialPlaybackInfo info;
         info.instanceId = pb->id;

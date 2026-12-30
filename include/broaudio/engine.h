@@ -895,7 +895,7 @@ private:
     // Create a streaming clip + persistent playback pair (shared by
     // createStream and createStreamFromFile). Returns the playback id.
     int createStreamPlayback(int channels, int ringFrames, bool startPlaying,
-                             float gain, bool loop,
+                             bool startPending, float gain, bool loop,
                              std::shared_ptr<AudioClip>& outClip,
                              std::shared_ptr<ClipPlayback>& outPb);
 

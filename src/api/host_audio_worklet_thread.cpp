@@ -174,6 +174,12 @@ void WorkletScope::threadMain() {
                 batch.swap(tasks_);
                 busy_ = !batch.empty();
             }
+            if (!batch.empty() && output && output->ahead() && !dead_.load(std::memory_order_relaxed) &&
+                !stopping_.load(std::memory_order_acquire)) {
+                // Top up the live ring with the current plan before potentially slow JS tasks
+                // (createProcessor, postMessage), without pulling a newly published plan ahead of them.
+                guarded([&] { output->renderAhead(*realm, /*applyPublished=*/false); });
+            }
             for (auto& task : batch) {
                 bool completed = false;
                 if (!stopping_.load(std::memory_order_acquire)) {

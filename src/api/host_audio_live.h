@@ -37,10 +37,11 @@ namespace broaudio::api {
 class WorkletRealm;
 class WorkletScope;
 
-// Frames kept rendered ahead of the callback (21 ms at 48 kHz); grown by an
+// Frames kept rendered ahead of the callback (42.7 ms at 48 kHz); grown by an
 // underrun up to kWorkletMaxLead.
-inline constexpr int kWorkletLead = 1024;
-inline constexpr int kWorkletMaxLead = 4096;
+inline constexpr int kWorkletLead = 2048;        // 42.7 ms at 48 kHz
+inline constexpr int kWorkletHandoffLead = 4096; // 85.3 ms one-time handoff cushion
+inline constexpr int kWorkletMaxLead = 8192;     // 170.7 ms adaptive cap after underrun
 
 class LiveOutput final : public broaudio::GraphSource {
 public:
@@ -63,13 +64,13 @@ public:
 
     // Worklet thread.
     bool ahead() const { return driver_.load(std::memory_order_acquire) >= kHandingOver; }
-    void renderAhead(WorkletRealm& realm);
+    void renderAhead(WorkletRealm& realm, bool applyPublished = true);
 
 private:
     enum Driver : int { kCallback, kHandingOver, kWorklet };
 
     int64_t queued() const { return static_cast<int64_t>(ring_.availableRead() / 2); }
-    void renderQuantum(WorkletRealm* realm, int64_t inputWaiting);
+    void renderQuantum(WorkletRealm* realm, int64_t inputWaiting, bool applyPublished = true);
     void fill(const float* pairs);  // a quantum's, or silence when null
     void queue(const float* pairs, int64_t frames);
     void startAt(int64_t first);

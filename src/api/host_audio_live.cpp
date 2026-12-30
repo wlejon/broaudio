@@ -75,11 +75,11 @@ LiveOutput::LiveOutput(const broaudio::Engine& engine, std::shared_ptr<Renderer>
       rate_(ratio_ == 1.0 ? nullptr
                           : StreamResampler::create(2, static_cast<int>(renderer_->sampleRate()), engine.sampleRate())) {}
 
-void LiveOutput::renderQuantum(WorkletRealm* realm, int64_t inputWaiting) {
+void LiveOutput::renderQuantum(WorkletRealm* realm, int64_t inputWaiting, bool applyPublished) {
     const broaudio::Listener& l = engine_.listener();
     const bromath::Vec3 pos = l.position(), forward = l.forward(), up = l.up();
     const ListenerState listener{{pos.x, pos.y, pos.z}, {forward.x, forward.y, forward.z}, {up.x, up.y, up.z}};
-    renderer_->applyPublished();
+    if (applyPublished) renderer_->applyPublished();
     const AudioBus* bus = renderer_->renderQuantum(listener, realm, inputWaiting);
     float pairs[kRenderQuantum * 2] = {};
     if (bus) {
@@ -170,7 +170,7 @@ void LiveOutput::render(float* stereo, int frames, uint64_t start) {
                 }
             });
         }
-        const int64_t want = driver == kHandingOver ? frames + kWorkletLead : frames;
+        const int64_t want = driver == kHandingOver ? frames + kWorkletHandoffLead : frames;
         while (queued() < want) renderQuantum(nullptr, inputWaiting());
     }
 
@@ -200,7 +200,7 @@ void LiveOutput::takeBack() {
     driver_.store(kCallback, std::memory_order_release);
 }
 
-void LiveOutput::renderAhead(WorkletRealm& realm) {
+void LiveOutput::renderAhead(WorkletRealm& realm, bool applyPublished) {
     if (driver_.load(std::memory_order_acquire) != kWorklet) return;
     const int64_t missed = missed_.load(std::memory_order_acquire) - caughtUp_;
     if (missed > 0) {
@@ -214,7 +214,7 @@ void LiveOutput::renderAhead(WorkletRealm& realm) {
         lead_ = std::min(lead_ + 512, kWorkletMaxLead);
     }
     while (queued() < lead_) {
-        renderQuantum(&realm, static_cast<int64_t>(kAheadInput * std::max(1.0, ratio_)));
+        renderQuantum(&realm, static_cast<int64_t>(kAheadInput * std::max(1.0, ratio_)), applyPublished);
         realm.endQuantum(renderer_->frame);
     }
 }

@@ -70,7 +70,14 @@ public:
     void setOutputDevice(const std::string& id)
     {
         deviceConfig_.outputDevice = id;
-        if (stream_) stream_->setOutput(StreamOutput{.device = id});
+        if (stream_) stream_->setOutput(StreamOutput{.device = id, .periodSeconds = outputPeriodSeconds_});
+    }
+    // How often the device asks for sound (a wish); 0: AudioDeviceConfig's.
+    void setOutputPeriodSeconds(double seconds)
+    {
+        if (seconds == outputPeriodSeconds_) return;
+        outputPeriodSeconds_ = seconds;
+        if (stream_) stream_->setOutput(StreamOutput{.device = deviceConfig_.outputDevice, .periodSeconds = seconds});
     }
     const std::string& outputDevice() const { return deviceConfig_.outputDevice; }
     StreamSideInfo outputStreamInfo() const;
@@ -952,6 +959,7 @@ private:
 
     // Device I/O.
     AudioDeviceConfig deviceConfig_;
+    double outputPeriodSeconds_ = 0.0;   // 0: deviceConfig_'s
     std::shared_ptr<AudioSystem> system_;
     std::unique_ptr<DeviceStream> stream_;
     std::function<void(const DeviceEvent&)> deviceEventFn_;

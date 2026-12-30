@@ -5,6 +5,8 @@
 #include <broaudio/dsp/resampler.h>
 #include <broaudio/io/audio_file.h>
 
+#include <algorithm>
+#include <optional>
 #include <string_view>
 
 namespace broaudio::api {
@@ -42,9 +44,14 @@ HostAudioContext* hostAudioContextOf(Value v) {
 }
 
 // new AudioContext({ latencyHint, sampleRate }): what is not one is refused.
-// The rate asked for, or 0.
-static int readContextOptions(Value value) {
-    if (ev::isUndefined(value) || ev::isNull(value)) return 0;
+struct ContextOptions {
+    int rate = 0;                          // asked for, or 0
+    std::optional<double> periodSeconds;   // what the latencyHint makes of the device's; 0: the shortest
+};
+
+static ContextOptions readContextOptions(Value value) {
+    ContextOptions out;
+    if (ev::isUndefined(value) || ev::isNull(value)) return out;
     if (!ev::isObject(value)) ev::throwTypeError("AudioContext: the options must be an object");
     ev::Persistent options(value);
     ev::Persistent hint(ev::getProperty(options.get(), "latencyHint"));
@@ -53,20 +60,24 @@ static int readContextOptions(Value value) {
         if (h != "interactive" && h != "balanced" && h != "playback") {
             ev::throwTypeError("AudioContext: latencyHint cannot be '" + h + "'");
         }
+        out.periodSeconds = h == "interactive" ? 0.0 : h == "balanced" ? 0.010 : 0.020;
     } else if (!ev::isUndefined(hint.get())) {
         const Value v = hint.get();
-        finiteAt(std::span<const Value>(&v, 1), 0, "AudioContext: latencyHint");
+        // (Two periods are kept waiting for the device.)
+        out.periodSeconds = std::clamp(finiteAt(std::span<const Value>(&v, 1), 0, "AudioContext: latencyHint") * 0.5, 0.0, 0.1);
     }
-    if (ev::isUndefined(ev::getProperty(options.get(), "sampleRate"))) return 0;
+    if (ev::isUndefined(ev::getProperty(options.get(), "sampleRate"))) return out;
     const double rate = numberOption(options.get(), "sampleRate", 0.0);
     if (!(rate >= 3000.0 && rate <= 768000.0)) throwNotSupportedError("AudioContext: sampleRate must be in 3000..768000");
-    return static_cast<int>(std::lround(rate));
+    out.rate = static_cast<int>(std::lround(rate));
+    return out;
 }
 
 Value makeAudioContextValue(Value options) {
-    const int rate = readContextOptions(options);
+    const ContextOptions asked = readContextOptions(options);
+    if (auto* e = getAudioEngine(); e && asked.periodSeconds) e->setOutputPeriodSeconds(*asked.periodSeconds);
     auto* ctx = new HostAudioContext();
-    ctx->live = openLiveContext(rate);
+    ctx->live = openLiveContext(asked.rate);
     ctx->live->pause(false);
     ObjectBuilder b(g_audioContextClass.make(ctx, hostAudioContextDtor));
 

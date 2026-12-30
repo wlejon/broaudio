@@ -66,6 +66,9 @@ struct StreamOutput {
     // The device for ourselves, past the system's mixer: less delay, and no
     // other program is heard on it meanwhile. Shared where it is refused.
     bool        exclusive = false;
+    // How often to be called, a wish; 0: the config's periodFrames. Longer
+    // ones outlast a busy machine, and are heard later.
+    double      periodSeconds = 0.0;
     // VirtualMic: its name in other programs (its id there is the config's
     // streamName, or one made from this), and whether it is the default
     // microphone while it exists.

@@ -201,6 +201,7 @@ bool DeviceStream::Impl::openOutput(const StreamOutput& want, const std::string&
 {
     EndpointSpec spec = baseSpec(config, DeviceFlow::Output, device);
     spec.output = want;
+    if (want.periodSeconds > 0.0) spec.periodSeconds = want.periodSeconds;
     spec.channels = config.outputChannels;
     EndpointCallbacks cb;
     cb.user = this;

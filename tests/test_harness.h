@@ -75,10 +75,11 @@ inline void tellFailure(const char* file, int line, const char* format, ...) {
     } } while(0)
 
 #define ASSERT_NEAR(a, b, tol) do { \
-    float _a = static_cast<float>(a); float _b = static_cast<float>(b); \
-    if (std::fabs(_a - _b) > static_cast<float>(tol)) { \
+    double _a = static_cast<double>(a); double _b = static_cast<double>(b); \
+    double _tol = static_cast<double>(tol); \
+    if (!(std::fabs(_a - _b) <= _tol)) { \
         tellFailure(__FILE__, __LINE__, "%s=%f != %s=%f (tol=%f)", \
-            #a, _a, #b, _b, static_cast<float>(tol)); \
+            #a, _a, #b, _b, _tol); \
         g_testsFailed++; return; \
     } } while(0)
 

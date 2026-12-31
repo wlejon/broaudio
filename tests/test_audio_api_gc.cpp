@@ -14,9 +14,11 @@
 #include "eval/eval.h"
 #include "broaudio/engine.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
 
 namespace ev = bronze::embed;
 using Value = bronze::Value;
@@ -113,30 +115,39 @@ static void test_buffers() {
 }
 
 static void test_decode() {
-    runScript("decodeAudioData callbacks and promise fields", withPrelude(R"JS(
+    runScript("decodeAudioData begins", withPrelude(R"JS(
         const bytes = wavBytes(441, 44100);
-        let got = null, err = null;
-        const p = ctx.decodeAudioData(bytes.buffer, (b) => { churn(); got = b; }, (e) => { err = e; });
-        expect(err === null, "valid WAV reported an error: " + err);
-        expect(got instanceof AudioBuffer, "success callback gets an AudioBuffer");
-        expect(got.numberOfChannels === 1, "decoded channels " + got.numberOfChannels);
+        const d = globalThis.decodes = { rate: ctx.sampleRate, got: null, err: null, bad: null, kept: null, refused: null };
+        const p = ctx.decodeAudioData(bytes.buffer, (b) => { churn(); d.got = b; }, (e) => { d.err = e; });
+        // (Copied by the call: what is written afterwards is not decoded.)
+        bytes.fill(0);
         expect(p instanceof Promise, "decodeAudioData returns a Promise");
-        expect(p.samples instanceof Float32Array && p.samples.length === p.numFrames, "promise samples field");
-        expect(got.samples === p.samples, "the AudioBuffer and the promise share one samples array");
-        expect(p.channels === 1 && p.sampleRate === ctx.sampleRate, "promise channels/sampleRate");
-        const peak = p.samples.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+        p.then((b) => { d.kept = b; });
+        ctx.decodeAudioData(new Uint8Array([1, 2, 3, 4]).buffer, () => { throw new Error("success on garbage"); },
+                            (e) => { churn(); d.bad = e; }).catch(() => {});
+        ctx.decodeAudioData(new Uint8Array([1, 2, 3]).buffer).catch((e) => { d.refused = e; });
+        churn();
+        expect(d.got === null && d.bad === null, "nothing is answered inside the call");
+        return "SUCCESS";
+    )JS"));
+    for (int i = 0; i < 2000; ++i) {
+        broaudio::api::tickAsyncJobs();
+        ev::drainMicrotasks();
+        if (ev::toUtf8(bronze::eval::evalScript("String(!!(decodes.kept && decodes.bad && decodes.refused))").value) == "true") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    runScript("decodeAudioData settles on the tick", withPrelude(R"JS(
+        const d = globalThis.decodes;
+        expect(d.err === null, "valid WAV reported an error: " + d.err);
+        expect(d.got instanceof AudioBuffer, "success callback gets an AudioBuffer");
+        expect(d.kept === d.got, "the promise resolves with the same AudioBuffer");
+        expect(d.got.numberOfChannels === 1 && d.got.sampleRate === d.rate, "decoded shape");
+        const data = d.got.getChannelData(0);
+        expect(data.length === d.got.length && data.length > 400, "decoded length " + data.length);
+        const peak = data.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
         expect(peak > 0.3 && peak < 0.6, "decoded peak " + peak);
-
-        let bad = null;
-        const p2 = ctx.decodeAudioData(new Uint8Array([1, 2, 3, 4]).buffer, () => { throw new Error("success on garbage"); },
-                                       (e) => { churn(); bad = e; });
-        expect(bad instanceof Error, "error callback gets an Error");
-        expect(bad.name === "EncodingError", "error name " + bad.name);
-        expect(p2 instanceof Promise, "failed decode still returns the Promise");
-        p2.catch(() => {});
-        const p3 = ctx.decodeAudioData(new Uint8Array([1, 2, 3]).buffer);
-        expect(p3 instanceof Promise, "no callbacks + garbage: a Promise, rejected");
-        p3.catch(() => {});
+        expect(d.bad instanceof Error && d.bad.name === "EncodingError", "error callback: " + d.bad);
+        expect(d.refused && d.refused.name === "EncodingError", "rejected: " + d.refused);
         return "SUCCESS";
     )JS"));
 }

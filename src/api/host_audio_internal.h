@@ -501,6 +501,12 @@ std::string audioWritePath(const std::string& path);
 // on the JS thread — resolved with the clip id, or rejected with an Error
 // whose message is "<path>: <decoder's reason>".
 Value launchClipLoad(const std::string& resolvedPath);
+// decodeAudioData (host_audio_decode.cpp): `bytes` decoded to `rate` on a
+// thread of its own; the promise settles, and the callbacks (or undefined) are
+// called, from tickDecodes, which tickAsyncJobs() calls.
+Value launchDecode(std::vector<uint8_t> bytes, int rate, Value onSuccess, Value onError);
+void tickDecodes();
+void shutdownDecodes();
 // Join every outstanding job without touching JS (shutdownAudio).
 void shutdownAsyncJobs();
 void shutdownActiveMic();

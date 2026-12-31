@@ -164,6 +164,7 @@ void tickAsyncJobs() {
     // buffer sources get their `onended` (host_audio_live.cpp).
     tickLiveParams();
     tickAudioWorklets();
+    tickDecodes();
     // bro.ear.fit's async jobs: scoring requests, progress, completion.
     tickEarFitJobs();
     auto& v = jobs();
@@ -184,6 +185,7 @@ void tickAsyncJobs() {
 
 void shutdownAsyncJobs() {
     shutdownEarFitJobs();
+    shutdownDecodes();
     auto& v = jobs();
     std::vector<std::unique_ptr<ClipLoadJob>> all;
     all.swap(v);

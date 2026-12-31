@@ -154,80 +154,29 @@ void decorateBaseAudioContextMembers(ObjectBuilder& b) {
     // decodeAudioData
     b.def("decodeAudioData", 3, [](Value self_, std::span<const Value> a) -> Value {
         // Decoded to the context's rate: the engine's, or an offline context's own.
-        const int engRate = contextSampleRate(self_);
-        // The callbacks are read from `a` (rooted) at each use, never from a
-        // local copy: every call below allocates.
-        const bool hasSuccessCb = a.size() >= 2 && ev::isFunction(a[1]);
-        const bool hasErrorCb = a.size() >= 3 && ev::isFunction(a[2]);
-        ev::Persistent p(ev::createPromise());
-        auto fail = [&](const std::string& msg, const char* name = "EncodingError") -> Value {
-            ev::Persistent err(hostMakeDomError(name, msg));
-            if (hasErrorCb) {
+        const int rate = contextSampleRate(self_);
+        if (a.empty()) return rejectedPromise("TypeError", "decodeAudioData: audio buffer argument required");
+        // (Refused at once; what the bytes turn out to be is told on the tick.)
+        const char* refused = nullptr;
+        const uint8_t* raw = nullptr;
+        size_t len = 0, elemSize = 1;
+        const bool detached = isDetachedBuffer(a[0]);
+        if (detached) refused = "decodeAudioData: the buffer is detached";
+        else if (!bufferBytes(a[0], &raw, &len, &elemSize) || len == 0) refused = "decodeAudioData: invalid buffer";
+        if (refused) {
+            ev::Persistent p(ev::createPromise());
+            ev::Persistent err(hostMakeDomError(detached ? "DataCloneError" : "EncodingError", refused));
+            if (a.size() >= 3 && ev::isFunction(a[2])) {
                 const Value arg = err.get();
                 ev::call(a[2], ev::undefined(), std::span<const Value>(&arg, 1));
             }
             ev::rejectPromise(p.get(), err.get());
             return p.get();
-        };
-        if (a.empty()) {
-            ev::Persistent err(hostMakeDomError("TypeError", "decodeAudioData: audio buffer argument required"));
-            ev::rejectPromise(p.get(), err.get());
-            return p.get();
         }
-
-        if (isDetachedBuffer(a[0])) return fail("decodeAudioData: the buffer is detached", "DataCloneError");
-        const uint8_t* rawData = nullptr;
-        size_t rawLen = 0, elemSize = 1;
-        if (!bufferBytes(a[0], &rawData, &rawLen, &elemSize) || rawLen == 0) {
-            return fail("decodeAudioData: invalid buffer");
-        }
-
-        // rawData points into the moving heap; the decode consumes it before
-        // anything allocates.
-        broaudio::AudioFileData data = broaudio::loadAudioFileFromMemory(rawData, rawLen);
-        if (!data.valid()) {
-            return fail(data.error.empty() ? "decodeAudioData: failed to decode audio" : data.error);
-        }
-
-        std::vector<float> samples;
-        int numFrames = data.numFrames;
-        if (data.sampleRate > 0 && data.sampleRate != engRate && data.channels > 0) {
-            samples = broaudio::resample(data.samples.data(), data.numFrames, data.channels, data.sampleRate, engRate);
-            numFrames = static_cast<int>(samples.size() / data.channels);
-        } else {
-            samples = std::move(data.samples);
-        }
-
-        ev::Persistent bufVal(makeAudioBufferValue(data.channels, numFrames, engRate));
-        HostAudioBuffer* hostBuf = hostAudioBufferOf(bufVal.get());
-        if (hostBuf && numFrames > 0 && data.channels > 0) {
-            hostBuf->channels.resize(data.channels, std::vector<float>(numFrames, 0.0f));
-            for (int c = 0; c < data.channels; ++c) {
-                for (int i = 0; i < numFrames; ++i) {
-                    hostBuf->channels[c][i] = samples[i * data.channels + c];
-                }
-            }
-        }
-
-        ev::Persistent samplesArr(makeFloat32Array(samples));
-        // The AudioDecodedBuffer fields, on the AudioBuffer and (for the
-        // synchronous `ctx.decodeAudioData(bytes).samples` form) on the
-        // promise itself.
-        auto decorate = [&](ev::Persistent& target) {
-            target.set(ev::setProperty(target.get(), "samples", samplesArr.get()));
-            target.set(ev::setProperty(target.get(), "channels", ev::fromDouble(data.channels)));
-            target.set(ev::setProperty(target.get(), "sampleRate", ev::fromDouble(engRate)));
-            target.set(ev::setProperty(target.get(), "numFrames", ev::fromDouble(numFrames)));
-        };
-        decorate(bufVal);
-        decorate(p);
-
-        if (hasSuccessCb) {
-            const Value arg = bufVal.get();
-            ev::call(a[1], ev::undefined(), std::span<const Value>(&arg, 1));
-        }
-        ev::resolvePromise(p.get(), bufVal.get());
-        return p.get();
+        // `raw` points into the moving heap: copied before anything allocates there.
+        std::vector<uint8_t> bytes(raw, raw + len);
+        return launchDecode(std::move(bytes), rate, a.size() >= 2 ? a[1] : ev::undefined(),
+                            a.size() >= 3 ? a[2] : ev::undefined());
     });
 
 }

@@ -30,6 +30,7 @@ set(BROAUDIO_API_SOURCES
     host_audio_sequence_ext.cpp
     host_audio_presets.cpp
     host_audio_io.cpp
+    host_audio_decode.cpp
     host_audio_ear.cpp
     host_audio_ear_fit.cpp
     host_audio_ear_fit_job.cpp

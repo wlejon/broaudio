@@ -97,6 +97,19 @@ static void run(const char* label, const std::string& body, void (*after)(broaud
 }
 
 static void test_live_is_offline() {
+    // A glide each block, as a game sends one each frame: the live context lets
+    // go of those gone by, the offline one has all of them from the start. (Whole
+    // quanta a block: a glide asked for inside one already made comes late.)
+    run("one graph, live and offline: a value that glides on and on", R"JS(
+        const frames = 96256, step = 512, next = rand(7), to = Array.from({ length: frames / step }, () => next());
+        const make = (c) => { const s = c.createConstantSource(), g = c.createGain(); g.gain.value = 0.3; s.connect(g).connect(c.destination); s.start(0); return g.gain; };
+        const ctx = new AudioContext(); ctx.setLimiterEnabled(false); const gain = make(ctx); ctx.startRecording({ channels: 2, seconds: 4 });
+        for (const v of to) { gain.setTargetAtTime(v, ctx.currentTime, 0.05); ctx.renderBlock(step); }
+        const got = ctx.stopRecording(), off = new OfflineAudioContext(2, frames, 48000), all = make(off);
+        to.forEach((v, k) => all.setTargetAtTime(v, k * step / 48000, 0.05));
+        const l = (await off.startRendering()).getChannelData(0);
+        for (let i = 0; i < frames; i++) if (Math.abs(got[2 * i] / 0.5 - l[i]) > 1e-5) throw new Error('frame ' + i + ': live ' + got[2 * i] / 0.5 + '; offline ' + l[i]);
+    )JS");
     run("one graph, live and offline: sources, automation, effects", R"JS(
         await same((c) => {
             const o = c.createOscillator(), g = c.createGain(), f = c.createBiquadFilter(), p = c.createStereoPanner();

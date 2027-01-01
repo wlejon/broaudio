@@ -39,6 +39,9 @@ double HostAudioParam::now() const {
     return e ? e->currentTime() : 0.0;
 }
 
+// How far back the renderer may still be asked for a value.
+constexpr double kSettledSeconds = 0.1;
+
 // Keeps the points in order, a later call after an earlier one of the same time,
 // and lets go of those that say nothing about now any more. A point in the past
 // counts from now.
@@ -49,6 +52,20 @@ void HostAudioParam::insert(ParamTimelineEvent e) {
     for (size_t i = 0; i < timeline.size() && timeline[i].time <= t; ++i)
         if (timeline[i].type != ParamEventType::SetTarget && timeline[i].type != ParamEventType::SetValueCurve) settled = i;
     timeline.erase(timeline.begin(), timeline.begin() + static_cast<std::ptrdiff_t>(settled));
+    // A value that only ever glides on (setTargetAtTime() once a frame) never
+    // has such a point: what came before the last glide well under way becomes
+    // the value that one began from.
+    size_t glide = 0;
+    for (size_t i = 0; i < timeline.size() && timeline[i].time < t - kSettledSeconds; ++i) glide = i;
+    if (glide > 1 && timeline[glide].type == ParamEventType::SetTarget) {
+        const auto upTo = timeline.begin() + static_cast<std::ptrdiff_t>(glide);
+        const double at = timeline[glide].time;
+        ParamTimelineEvent from;
+        from.time = at;
+        from.value = paramSegmentAt(value, std::vector<ParamTimelineEvent>(timeline.begin(), upTo), at).at(at);
+        timeline.erase(timeline.begin() + 1, upTo);
+        timeline.front() = std::move(from);
+    }
     const auto it = std::upper_bound(timeline.begin(), timeline.end(), e.time,
                                      [](double t, const ParamTimelineEvent& o) { return t < o.time; });
     timeline.insert(it, std::move(e));

@@ -45,21 +45,30 @@ void RcuDomain::retire(void* node, Deleter deleter) noexcept
 
 void RcuDomain::reclaim() noexcept
 {
-    std::lock_guard<std::mutex> lock(retireMutex_);
-    Retired** prev = &retired_;
-    Retired* cur = retired_;
-    uint64_t gen = generation();
-    while (cur) {
-        if (gen > cur->gen) {
-            *prev = cur->next;
-            cur->deleter(cur->node);
-            Retired* dead = cur;
-            cur = cur->next;
-            delete dead;
-        } else {
-            prev = &cur->next;
-            cur = cur->next;
+    Retired* deadList = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        Retired** prev = &retired_;
+        Retired* cur = retired_;
+        uint64_t gen = generation();
+        while (cur) {
+            if (gen > cur->gen) {
+                *prev = cur->next;
+                Retired* dead = cur;
+                cur = cur->next;
+                dead->next = deadList;
+                deadList = dead;
+            } else {
+                prev = &cur->next;
+                cur = cur->next;
+            }
         }
+    }
+    while (deadList) {
+        Retired* dead = deadList;
+        deadList = dead->next;
+        dead->deleter(dead->node);
+        delete dead;
     }
 }
 

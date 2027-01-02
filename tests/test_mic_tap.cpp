@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cmath>
 #include <numbers>
+#include <thread>
 #include <vector>
 
 using namespace broaudio;
@@ -179,6 +180,66 @@ TEST(mic_tap_invalid_inputs_return_invalid_id) {
     ASSERT_EQ(e.addMicTap({}, nullptr), kInvalidMicTapId);
     MicTapConfig bad; bad.chunkFrames = -1;
     ASSERT_EQ(e.addMicTap(bad, [](const float*, int){}), kInvalidMicTapId);
+    PASS();
+}
+
+TEST(mic_tap_and_air_table_concurrent_rcu_stress) {
+    Engine e;
+    ASSERT_TRUE(e.initHeadless());
+    auto in = ramp(64);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> tapsAdded{0};
+    std::atomic<uint64_t> statsRead{0};
+    std::atomic<uint64_t> airRead{0};
+
+    auto writer = [&](int worker) {
+        for (int i = 0; i < 250; ++i) {
+            MicTapId id = e.addMicTap({}, [](const float*, int) {});
+            if (id != kInvalidMicTapId) {
+                tapsAdded.fetch_add(1, std::memory_order_relaxed);
+                if ((i + worker) % 3 == 0) (void)e.getMicTapStats(id);
+                e.removeMicTap(id);
+            }
+        }
+    };
+
+    std::thread w1(writer, 0);
+    std::thread w2(writer, 1);
+
+    std::thread reader([&]() {
+        do {
+            (void)e.getMicTapStats(1);
+            e.injectMicSamples(in.data(), static_cast<int>(in.size()));
+            e.update();
+            statsRead.fetch_add(1, std::memory_order_relaxed);
+        } while (!stop.load(std::memory_order_relaxed));
+    });
+
+    std::thread airWriter([&]() {
+        for (int i = 0; i < 20; ++i) {
+            e.setSpatialAirConditions(15.0f + static_cast<float>(i % 10), 40.0f + static_cast<float>(i % 20));
+        }
+    });
+
+    std::thread airReader([&]() {
+        do {
+            (void)e.prepareAirTable();
+            (void)e.airFilterTable();
+            airRead.fetch_add(1, std::memory_order_relaxed);
+        } while (!stop.load(std::memory_order_relaxed));
+    });
+
+    w1.join();
+    w2.join();
+    airWriter.join();
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+    airReader.join();
+
+    ASSERT_EQ(tapsAdded.load(), static_cast<uint64_t>(500));
+    ASSERT_TRUE(statsRead.load() > 0);
+    ASSERT_TRUE(airRead.load() > 0);
+    e.shutdown();
     PASS();
 }
 

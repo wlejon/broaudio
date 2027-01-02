@@ -59,17 +59,19 @@ std::shared_ptr<JitBusPipeline> JitCompiler::compileSync(const JitTopology& topo
 void JitCompiler::compileAsync(const JitTopology& topology,
                               std::function<void(std::shared_ptr<JitBusPipeline>)> onComplete)
 {
+    std::shared_ptr<JitBusPipeline> hitPipeline;
     {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         auto it = cache_.find(topology);
         if (it != cache_.end()) {
             auto kernel = it->second;
             auto fnPtr = kernel ? kernel->as<BusJitFn>() : nullptr;
-            if (onComplete) {
-                onComplete(std::make_shared<JitBusPipeline>(topology, kernel, fnPtr));
-            }
-            return;
+            hitPipeline = std::make_shared<JitBusPipeline>(topology, kernel, fnPtr);
         }
+    }
+    if (hitPipeline) {
+        if (onComplete) onComplete(std::move(hitPipeline));
+        return;
     }
 
     {

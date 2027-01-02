@@ -1,5 +1,6 @@
 #pragma once
 
+#include <condition_variable>
 #include <span>
 
 #include "broaudio/graph_source.h"
@@ -711,7 +712,10 @@ public:
     float spatialAirAbsorptionStrength() const { return airStrength_.load(std::memory_order_relaxed); }
     void setPlaybackSpatialAirAbsorption(int instanceId, bool enabled, bool waitForTable = true);
     bool prepareAirTable();
-    std::shared_ptr<const AirFilterTable> airFilterTable() const { return airTable_.load(); }
+    std::shared_ptr<const AirFilterTable> airFilterTable() const {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        return airTable_.load();
+    }
 
     // Propagation delay: a spatialized playback with it on is heard
     // distance / speedOfSound later, capped at the max delay.
@@ -972,7 +976,7 @@ private:
     int sampleRate_ = 48000;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> micCapturing_{false};
-    bool micStarted_ = false;   // startMicCapture() without its stopMicCapture()
+    std::atomic<bool> micStarted_{false};   // startMicCapture() without its stopMicCapture()
     bool openMic();
     void closeMic();
     void closeMicIfUnused();
@@ -1000,11 +1004,20 @@ private:
     using MicTap = EngineMicTap;
     using MicTapList = std::vector<std::shared_ptr<MicTap>>;
     AtomicSharedPtr<const MicTapList> micTaps_{rcu_, std::make_shared<const MicTapList>()};
-    // Single-writer-per-slot — callers must serialise addMicTap / removeMicTap
-    // externally. nextMicTapId_ is only touched by those calls.
+    // Serialises addMicTap / removeMicTap COW publishes and nextMicTapId_.
+    std::mutex micTapWriteMutex_;
     MicTapId nextMicTapId_ = 1;
     // What the host's capture holder holds of each tap, by id (capture_gate.h).
     // The microphone itself is held by the AudioSystem.
+    struct MicTapGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        Engine* owner = nullptr;
+        bool shuttingDown = false;
+        int inFlight = 0;
+        explicit MicTapGate(Engine* e) : owner(e) {}
+    };
+    std::shared_ptr<MicTapGate> micTapGate_{std::make_shared<MicTapGate>(this)};
     std::mutex tapHoldsMu_;
     std::vector<std::pair<MicTapId, uint64_t>> tapHolds_;
     void revokeMicTap(MicTapId id, const std::string& refusal);

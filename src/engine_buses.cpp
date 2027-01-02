@@ -38,11 +38,12 @@ int Engine::createBus(std::shared_ptr<RingBuffer<float>> tap)
     bus->jitPipeline.setDomain(rcu_);
     bus->convolver.setDomain(rcu_);
     bus->customDspProcessor.setDomain(rcu_);
-    syncBusJitTopology(*bus);
+    auto created = bus;
 
     auto newList = std::make_shared<BusList>(*buses_.load());
     newList->push_back(std::move(bus));
     buses_.store(std::move(newList));
+    syncBusJitTopology(*created);
 
     return id;
 }

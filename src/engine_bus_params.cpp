@@ -325,14 +325,17 @@ void Engine::syncBusJitTopology(Bus& bus)
     topo.hasDistortion = bus.distortionParams.enabled.load(std::memory_order_relaxed);
     topo.distortionMode = static_cast<DistortionMode>(bus.distortionParams.mode.load(std::memory_order_relaxed));
 
-    if (topo == bus.currentTopology && bus.jitPipeline.load(std::memory_order_relaxed) != nullptr) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(bus.jitMutex);
+        if (topo == bus.currentTopology && bus.jitPipeline.load(std::memory_order_relaxed) != nullptr) {
+            return;
+        }
+        bus.currentTopology = topo;
     }
-
-    bus.currentTopology = topo;
     int busId = bus.id;
 
     jitCompiler_.compileAsync(topo, [this, busId](std::shared_ptr<JitBusPipeline> pipeline) {
+        RcuDomain::ReadScope rcuScope(rcu_);
         auto currentBuses = buses_.load();
         for (auto& b : *currentBuses) {
             if (b->id == busId) {

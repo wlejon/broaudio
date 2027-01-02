@@ -61,7 +61,10 @@ void Engine::ensureAirTable()
 
 bool Engine::prepareAirTable()
 {
-    if (airTable_.load()) return true;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        if (airTable_.load()) return true;
+    }
     std::lock_guard<std::mutex> lock(airWriteMutex_);
     if (airTable_.load()) return true;
     auto fit = airFit(sampleRate_, airTemperature_.load(std::memory_order_relaxed),

@@ -129,7 +129,11 @@ void Engine::applyEnginePreset(const EnginePreset& p)
     // Child buses — we apply to existing buses by index.
     // If the preset has more buses than currently exist, create them.
     // If fewer, extra buses remain as-is.
-    auto busList = buses_.load();
+    std::shared_ptr<const BusList> busList;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        busList = buses_.load();
+    }
     int existingChildren = 0;
     for (auto& b : *busList) {
         if (b->id != MASTER_BUS_ID) existingChildren++;

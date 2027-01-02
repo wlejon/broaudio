@@ -98,7 +98,12 @@ void Engine::closeMic()
 void Engine::closeMicIfUnused()
 {
     if (micStarted_) return;
-    for (auto& t : *micTaps_.load())
+    std::shared_ptr<const MicTapList> taps;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        taps = micTaps_.load();
+    }
+    for (auto& t : *taps)
         if (t->cfg.live) return;
     closeMic();
 }
@@ -175,19 +180,58 @@ MicTapId Engine::addMicTap(const MicTapConfig& cfg, MicTapCallback cb)
         }
     }
 
-    tap->id = nextMicTapId_++;
-
-    // COW publish: copy the current list, append, store.
-    auto current = micTaps_.load();
-    auto next = std::make_shared<MicTapList>(*current);
-    next->push_back(tap);
-    micTaps_.store(std::shared_ptr<const MicTapList>(std::move(next)));
-    const MicTapId id = tap->id;
-    if (uint64_t held = holdCapture("record from the microphone", [this, id](const std::string& refusal) {
-            revokeMicTap(id, refusal);
+    MicTapId id = kInvalidMicTapId;
+    {
+        // COW publish: copy the current list, append, store.
+        std::lock_guard<std::mutex> lock(micTapWriteMutex_);
+        tap->id = nextMicTapId_++;
+        id = tap->id;
+        auto current = micTaps_.load();
+        auto next = std::make_shared<MicTapList>(*current);
+        next->push_back(tap);
+        micTaps_.store(std::shared_ptr<const MicTapList>(std::move(next)));
+    }
+    std::weak_ptr<MicTapGate> weakGate = micTapGate_;
+    if (uint64_t held = holdCapture("record from the microphone", [weakGate, id](const std::string& refusal) {
+            auto gate = weakGate.lock();
+            if (!gate) return;
+            Engine* owner = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(gate->mu);
+                if (!gate->owner || gate->shuttingDown) return;
+                owner = gate->owner;
+                ++gate->inFlight;
+            }
+            owner->revokeMicTap(id, refusal);
+            {
+                std::lock_guard<std::mutex> lock(gate->mu);
+                --gate->inFlight;
+            }
+            gate->cv.notify_all();
         })) {
-        std::lock_guard<std::mutex> lock(tapHoldsMu_);
-        tapHolds_.emplace_back(id, held);
+        bool keepHold = false;
+        {
+            std::lock_guard<std::mutex> wlock(micTapWriteMutex_);
+            auto current = micTaps_.load();
+            bool stillPresent = false;
+            for (const auto& t : *current) {
+                if (t->id == id) { stillPresent = true; break; }
+            }
+            bool shuttingDown = false;
+            {
+                std::lock_guard<std::mutex> glock(micTapGate_->mu);
+                shuttingDown = micTapGate_->shuttingDown;
+            }
+            if (stillPresent && !shuttingDown) {
+                std::lock_guard<std::mutex> hlock(tapHoldsMu_);
+                tapHolds_.emplace_back(id, held);
+                keepHold = true;
+            }
+        }
+        if (!keepHold) {
+            releaseCapture(held);
+            return kInvalidMicTapId;
+        }
     }
     if (cfg.live) openMic();
     return id;
@@ -202,8 +246,12 @@ void Engine::revokeMicTap(MicTapId id, const std::string& refusal)
                         tapHolds_.end());
     }
     std::function<void(const std::string&)> onRevoked;
-    for (auto& t : *micTaps_.load())
-        if (t->id == id) onRevoked = t->cfg.onRevoked;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        auto taps = micTaps_.load();
+        for (auto& t : *taps)
+            if (t->id == id) onRevoked = t->cfg.onRevoked;
+    }
     log(LogLevel::Warn, "broaudio: microphone tap removed: %s", refusal.c_str());
     if (onRevoked) onRevoked(refusal);
     removeMicTap(id);
@@ -212,24 +260,32 @@ void Engine::revokeMicTap(MicTapId id, const std::string& refusal)
 void Engine::removeMicTap(MicTapId id)
 {
     if (id == kInvalidMicTapId) return;
+    uint64_t token = 0;
     {
         std::lock_guard<std::mutex> lock(tapHoldsMu_);
         for (auto it = tapHolds_.begin(); it != tapHolds_.end(); ++it) {
             if (it->first != id) continue;
-            uint64_t token = it->second;
+            token = it->second;
             tapHolds_.erase(it);
-            releaseCapture(token);
             break;
         }
     }
-    auto current = micTaps_.load();
-    auto next = std::make_shared<MicTapList>();
-    next->reserve(current->size());
-    for (auto& t : *current) {
-        if (t->id != id) next->push_back(t);
+    releaseCapture(token);
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lock(micTapWriteMutex_);
+        auto current = micTaps_.load();
+        auto next = std::make_shared<MicTapList>();
+        next->reserve(current->size());
+        for (auto& t : *current) {
+            if (t->id != id) next->push_back(t);
+        }
+        if (next->size() != current->size()) {
+            micTaps_.store(std::shared_ptr<const MicTapList>(std::move(next)));
+            removed = true;
+        }
     }
-    if (next->size() == current->size()) return;  // not found
-    micTaps_.store(std::shared_ptr<const MicTapList>(std::move(next)));
+    if (!removed) return;  // not found
     // The removed tap's shared_ptr drops off the list here. Any audio-thread
     // callback that captured an old snapshot still holds it through the
     // ReadScope; once that scope ends and QSBR observes a quiescent state,
@@ -241,7 +297,11 @@ MicTapStats Engine::getMicTapStats(MicTapId id) const
 {
     MicTapStats stats{};
     if (id == kInvalidMicTapId) return stats;
-    auto list = micTaps_.load();
+    std::shared_ptr<const MicTapList> list;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        list = micTaps_.load();
+    }
     for (auto& t : *list) {
         if (t->id != id) {
             continue;
@@ -354,7 +414,11 @@ void Engine::startRecording(int channels, double maxSeconds)
     uint64_t frames = static_cast<uint64_t>(std::max(1.0, std::min(wantFrames, capFrames)));
 
     recording_.store(false, std::memory_order_release);
-    auto tap = recordTap_.load();
+    std::shared_ptr<RecordTap> tap;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        tap = recordTap_.load();
+    }
     if (!tap || tap->channels != channels || tap->frames != frames) {
         auto fresh = std::make_shared<RecordTap>();
         fresh->channels = channels;
@@ -394,7 +458,11 @@ void Engine::stopRecording()
 {
     recording_.store(false, std::memory_order_release);
 
-    auto tap = recordTap_.load();
+    std::shared_ptr<RecordTap> tap;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        tap = recordTap_.load();
+    }
     uint64_t endPos = recordWritePos_.load(std::memory_order_acquire);
     uint64_t startPos = recordStartPos_.load(std::memory_order_relaxed);
     if (!tap || endPos <= startPos) {
@@ -423,7 +491,11 @@ void Engine::startMonitorTap(double maxSeconds)
     const uint64_t frames = static_cast<uint64_t>(std::max(1.0, std::min(wantFrames, capFrames)));
 
     monitorActive_.store(false, std::memory_order_release);
-    auto tap = monitorTap_.load();
+    std::shared_ptr<EngineMonitorTap> tap;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        tap = monitorTap_.load();
+    }
     if (!tap || tap->capacityFrames != frames) {
         auto fresh = std::make_shared<EngineMonitorTap>();
         fresh->capacityFrames = frames;
@@ -513,7 +585,11 @@ bool Engine::stopMonitorTap(MonitorCapture& out)
 
     out.sampleRate = sampleRate_;
     out.clock = playoutClockSnapshot();
-    auto tap = monitorTap_.load();
+    std::shared_ptr<EngineMonitorTap> tap;
+    {
+        RcuDomain::ReadScope rcuScope(rcu_);
+        tap = monitorTap_.load();
+    }
     const double device = tap && tap->markCount && out.clock.realtime ? tap->latencySeconds : outputLatencySeconds();
     out.deviceLatencySeconds = std::max(0.0, device + outputLatencyOffsetSeconds());
     const uint64_t endSample = monitorEndSample_.load(std::memory_order_acquire);

@@ -73,6 +73,12 @@ bool Engine::init(const AudioDeviceConfig& config)
     }
     if (!config.inputDevice.empty()) micInput_.device = config.inputDevice;
 
+    {
+        std::lock_guard<std::mutex> lock(micTapGate_->mu);
+        micTapGate_->owner = this;
+        micTapGate_->shuttingDown = false;
+    }
+
     // Create master bus (id 0)
     {
         auto master = std::make_shared<Bus>();
@@ -82,11 +88,12 @@ bool Engine::init(const AudioDeviceConfig& config)
         master->jitPipeline.setDomain(rcu_);
         master->convolver.setDomain(rcu_);
         master->customDspProcessor.setDomain(rcu_);
-        syncBusJitTopology(*master);
+        auto createdMaster = master;
 
         auto list = std::make_shared<BusList>();
         list->push_back(std::move(master));
         buses_.store(std::move(list));
+        syncBusJitTopology(*createdMaster);
     }
 
     // Pre-allocate scratch buffers
@@ -255,6 +262,12 @@ bool Engine::initHeadless()
 {
     if (initialized_) return true;
 
+    {
+        std::lock_guard<std::mutex> lock(micTapGate_->mu);
+        micTapGate_->owner = this;
+        micTapGate_->shuttingDown = false;
+    }
+
     // Create master bus (id 0) — same as init() but no audio device
     {
         auto master = std::make_shared<Bus>();
@@ -337,17 +350,27 @@ void Engine::shutdown()
     stopAllFileStreams();
     closeMic();
     {
-        std::lock_guard<std::mutex> lock(tapHoldsMu_);
-        for (auto& hold : tapHolds_) releaseCapture(hold.second);
-        tapHolds_.clear();
+        std::unique_lock<std::mutex> lock(micTapGate_->mu);
+        micTapGate_->shuttingDown = true;
+        micTapGate_->owner = nullptr;
+        micTapGate_->cv.wait(lock, [this]() { return micTapGate_->inFlight == 0; });
     }
+    std::vector<std::pair<MicTapId, uint64_t>> holdsToRelease;
+    {
+        std::lock_guard<std::mutex> lock(tapHoldsMu_);
+        holdsToRelease.swap(tapHolds_);
+    }
+    for (auto& hold : holdsToRelease) releaseCapture(hold.second);
     jitCompiler_.shutdown();
     // Once this returns the callback is not running.
     stream_.reset();
     heardNs_ = 0;
     // Drop active mic taps and reclaim retired RCU snapshots, which may own
     // resamplers.
-    micTaps_.store(std::make_shared<const MicTapList>());
+    {
+        std::lock_guard<std::mutex> lock(micTapWriteMutex_);
+        micTaps_.store(std::make_shared<const MicTapList>());
+    }
     rcu_.reclaim();
     system_.reset();
     initialized_ = false;

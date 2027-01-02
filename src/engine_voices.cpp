@@ -70,7 +70,8 @@ int Engine::createVoice()
     auto newList = std::make_shared<VoiceList>();
     newList->reserve(current->size() + 1);
     for (auto& v : *current) {
-        bool finished = v->started && (v->envStage == EnvStage::Done || !v->active);
+        bool finished = !v->triggerStart.load(std::memory_order_acquire)
+                        && v->over.load(std::memory_order_acquire);
         bool persistent = v->persistent.load(std::memory_order_relaxed);
         if (!finished || persistent) newList->push_back(v);
     }

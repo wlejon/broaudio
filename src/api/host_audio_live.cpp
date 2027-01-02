@@ -185,7 +185,10 @@ void LiveOutput::render(float* stereo, int frames, uint64_t start) {
         if (got < want) break;
     }
     if (left > 0) missed_.fetch_add(left, std::memory_order_release);
-    if (driver == kHandingOver) driver_.store(kWorklet, std::memory_order_release);
+    if (driver == kHandingOver) {
+        int expected = kHandingOver;
+        driver_.compare_exchange_strong(expected, kWorklet, std::memory_order_acq_rel);
+    }
 }
 
 void LiveOutput::handOver() {

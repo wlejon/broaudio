@@ -59,24 +59,29 @@ void Engine::generateSamples(int numFrames, const BusList& buses)
     for (auto& voicePtr : *currentVoices) {
         Voice& voice = *voicePtr;
 
-        if (voice.triggerStart.exchange(false, std::memory_order_acquire)) {
-            voice.appliedStartSeq = voice.startSeq.load(std::memory_order_relaxed);
-            voice.pendingReleaseAt = std::numeric_limits<double>::infinity();
-            if (voice.active && voice.started) {
-                voice.envStage = EnvStage::Attack;
-            } else {
-                voice.started = true;
-                voice.active = true;
-                for (int u = 0; u < Voice::MAX_UNISON; u++)
-                    voice.phases[u] = 0.0f;
-                voice.envStage = EnvStage::Attack;
-                voice.envLevel = 0.0f;
-                voice.smoothGain.init(sampleRate_);
-                voice.smoothGain.snap(voice.gain.load(std::memory_order_relaxed));
-                voice.smoothPan.init(sampleRate_);
-                voice.smoothPan.snap(voice.pan.load(std::memory_order_relaxed));
-                voice.smoothFreq.init(sampleRate_);
-                voice.smoothFreq.snap(voice.frequency.load(std::memory_order_relaxed));
+        if (voice.triggerStart.load(std::memory_order_relaxed)) {
+            // Clear `over` before clearing `triggerStart` so reapers (which
+            // check `!triggerStart` then `over`) never observe (F, T).
+            voice.over.store(false, std::memory_order_release);
+            if (voice.triggerStart.exchange(false, std::memory_order_acq_rel)) {
+                voice.appliedStartSeq = voice.startSeq.load(std::memory_order_relaxed);
+                voice.pendingReleaseAt = std::numeric_limits<double>::infinity();
+                if (voice.active && voice.started) {
+                    voice.envStage = EnvStage::Attack;
+                } else {
+                    voice.started = true;
+                    voice.active = true;
+                    for (int u = 0; u < Voice::MAX_UNISON; u++)
+                        voice.phases[u] = 0.0f;
+                    voice.envStage = EnvStage::Attack;
+                    voice.envLevel = 0.0f;
+                    voice.smoothGain.init(sampleRate_);
+                    voice.smoothGain.snap(voice.gain.load(std::memory_order_relaxed));
+                    voice.smoothPan.init(sampleRate_);
+                    voice.smoothPan.snap(voice.pan.load(std::memory_order_relaxed));
+                    voice.smoothFreq.init(sampleRate_);
+                    voice.smoothFreq.snap(voice.frequency.load(std::memory_order_relaxed));
+                }
             }
         }
 
@@ -343,7 +348,8 @@ void Engine::reapFinishedVoicesLocked()
     auto current = voices_.load();
     bool needRebuild = false;
     for (auto& v : *current) {
-        if (v->started && (v->envStage == EnvStage::Done || !v->active)
+        if (!v->triggerStart.load(std::memory_order_acquire)
+            && v->over.load(std::memory_order_acquire)
             && !v->persistent.load(std::memory_order_relaxed)) {
             needRebuild = true;
             break;
@@ -354,7 +360,8 @@ void Engine::reapFinishedVoicesLocked()
     auto newList = std::make_shared<VoiceList>();
     newList->reserve(current->size());
     for (auto& v : *current) {
-        bool finished = v->started && (v->envStage == EnvStage::Done || !v->active);
+        bool finished = !v->triggerStart.load(std::memory_order_acquire)
+                        && v->over.load(std::memory_order_acquire);
         bool persistent = v->persistent.load(std::memory_order_relaxed);
         if (!finished || persistent) newList->push_back(v);
     }

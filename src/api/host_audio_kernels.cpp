@@ -618,8 +618,13 @@ void processWaveShaper(const RenderNode& n, const AudioBus& in, AudioBus& out) {
     for (int c = 0; c < in.channels; ++c) {
         const float* x = in.channel(c);
         float* y = out.channel(c);
+        if (len == 1) {
+            std::fill_n(y, kRenderQuantum, curve[0]);
+            continue;
+        }
         for (int i = 0; i < kRenderQuantum; ++i) {
-            const double v = (static_cast<double>(len) - 1.0) / 2.0 * (static_cast<double>(x[i]) + 1.0);
+            const double sample = std::isnan(x[i]) ? 0.0 : static_cast<double>(x[i]);
+            const double v = (static_cast<double>(len) - 1.0) / 2.0 * (sample + 1.0);
             if (v < 0.0) {
                 y[i] = curve[0];
             } else if (v >= static_cast<double>(len) - 1.0) {

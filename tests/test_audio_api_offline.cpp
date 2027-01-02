@@ -136,6 +136,8 @@ static void test_samples_match_chromium() {
         near(rms(b.getChannelData(0)), 0.369462, 1e-5, 'pan L'); near(rms(b.getChannelData(1)), 0.602907, 1e-5, 'pan R');
         let d = (await render((c) => { const o = c.createOscillator(); const w = c.createWaveShaper(); w.curve = new Float32Array([-1, -0.2, 0, 0.5, 1]); o.connect(w).connect(c.destination); o.start(); })).getChannelData(0);
         near(rms(d), 0.667924, 1e-5, 'shaper');
+        d = (await render((c) => { const buf = c.createBuffer(1, 128, c.sampleRate); buf.getChannelData(0).fill(NaN); const src = c.createBufferSource(); src.buffer = buf; const w = c.createWaveShaper(); w.curve = new Float32Array([-1, 0.25, 1]); src.connect(w).connect(c.destination); src.start(); })).getChannelData(0);
+        near(d[0], 0.25, 1e-5, 'shaper NaN maps to center');
         d = (await render((c) => { const k = c.createConstantSource(); k.offset.value = 0.25; const o = c.createOscillator(); const g = c.createGain(); g.gain.value = 0; k.connect(g.gain); o.connect(g).connect(c.destination); k.start(); o.start(); })).getChannelData(0);
         near(rms(d), 0.176777, 1e-5, 'constant source into a gain');
     )JS");

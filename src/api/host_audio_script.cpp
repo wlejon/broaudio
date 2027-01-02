@@ -107,7 +107,9 @@ void processScript(RenderNode& n, const AudioBus& in, AudioBus& out) {
     if (pipe.toScript.availableWrite() >= kRenderQuantum * inputs) {
         for (size_t c = 0; c < inputs; ++c)
             for (size_t i = 0; i < kRenderQuantum; ++i)
-                frames[i * inputs + c] = pipe.inputs > 0 ? in.channel(static_cast<int>(c))[i] : 0.0f;
+                frames[i * inputs + c] = (pipe.inputs > 0 && static_cast<int>(c) < in.channels)
+                                             ? in.channel(static_cast<int>(c))[i]
+                                             : 0.0f;
         pipe.toScript.push(frames, kRenderQuantum * inputs);
     }
     out.setSilent(std::max(pipe.outputs, 1));

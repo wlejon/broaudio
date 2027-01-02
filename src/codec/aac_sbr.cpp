@@ -117,6 +117,7 @@ bool Regions::make(const Header& h, int rate)
     int k2 = 0;
     if (h.stop < 14) {
         const int from = rounded(128.0 * 2 * lowest / rate);
+        if (from < 1 || from >= 64) return false;
         int width[13];
         widths(from, 64, 13, width);
         k2 = from;

@@ -292,8 +292,9 @@ void Engine::generateSamples(int numFrames, const BusList& buses)
                     sumL += s * panL;
                     sumR += s * panR;
 
-                    voice.phases[u] += uPhaseInc;
-                    if (voice.phases[u] >= 1.0f) voice.phases[u] -= 1.0f;
+                    voice.phases[u] += std::isfinite(uPhaseInc) ? uPhaseInc : 0.0f;
+                    if (!std::isfinite(voice.phases[u])) voice.phases[u] = 0.0f;
+                    else voice.phases[u] -= std::floor(voice.phases[u]);
                 }
             }
 

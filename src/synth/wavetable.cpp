@@ -18,13 +18,17 @@ void WavetableBank::addLevel(const float* table, float maxPhaseInc)
 
 float WavetableBank::cubicInterp(const float* table, float index)
 {
-    int i0 = static_cast<int>(index);
-    float frac = index - static_cast<float>(i0);
+    static_assert((TABLE_SIZE & (TABLE_SIZE - 1)) == 0, "TABLE_SIZE must be a power of two");
+    constexpr int kMask = TABLE_SIZE - 1;
+    if (!std::isfinite(index)) return 0.0f;
+    const float wrapped = index - std::floor(index / static_cast<float>(TABLE_SIZE)) * static_cast<float>(TABLE_SIZE);
+    int i0 = static_cast<int>(wrapped);
+    float frac = wrapped - static_cast<float>(i0);
 
-    int im1 = (i0 - 1 + TABLE_SIZE) % TABLE_SIZE;
-    int i1  = (i0 + 1) % TABLE_SIZE;
-    int i2  = (i0 + 2) % TABLE_SIZE;
-    i0 = i0 % TABLE_SIZE;
+    int im1 = (i0 - 1) & kMask;
+    int i1  = (i0 + 1) & kMask;
+    int i2  = (i0 + 2) & kMask;
+    i0 &= kMask;
 
     float y0 = table[im1];
     float y1 = table[i0];
@@ -42,7 +46,7 @@ float WavetableBank::cubicInterp(const float* table, float index)
 
 float WavetableBank::sample(float phase, float phaseInc) const
 {
-    if (numLevels_ == 0) return 0.0f;
+    if (numLevels_ == 0 || !std::isfinite(phase)) return 0.0f;
 
     // Select mipmap level: find the first level whose maxPhaseInc >= our phaseInc
     int level = numLevels_ - 1;  // default to highest (most filtered)
@@ -53,8 +57,8 @@ float WavetableBank::sample(float phase, float phaseInc) const
         }
     }
 
-    float index = phase * static_cast<float>(TABLE_SIZE);
-    if (index < 0.0f) index += static_cast<float>(TABLE_SIZE);
+    const float wrapped = phase - std::floor(phase);
+    float index = wrapped * static_cast<float>(TABLE_SIZE);
 
     return cubicInterp(levels_[level].table, index);
 }

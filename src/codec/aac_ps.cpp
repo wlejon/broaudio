@@ -202,6 +202,8 @@ bool ParametricStereo::read(Bits& in, size_t end)
 
     const bool fine = s.levelMode > 2;
     const int most = fine ? 15 : 7;
+    if (!s.levels) std::fill(s.level[0], s.level[0] + 34, 0);
+    else for (int b = 0; b < 34; ++b) s.level[0][b] = std::clamp(s.level[0][b], -most, most);
     for (int e = 0; e < count; ++e) {
         if (!s.levels) std::fill(s.level[e + 1], s.level[e + 1] + 34, 0);
         else if (!s.numbers(in, s.level, e, kBands[s.levelMode % 3], fine ? kIidFreqFine : kIidFreq, fine ? kIidTimeFine : kIidTime, -most, most, false))
@@ -340,15 +342,16 @@ Mix ParametricStereo::State::mixOf(int levelStep, int alikeStep) const
     static constexpr float kFine[16] = {0, 2, 4, 6, 8, 10, 13, 16, 19, 22, 25, 30, 35, 40, 45, 50};
     static constexpr float kAlike[8] = {1, 0.937f, 0.84118f, 0.60092f, 0.36764f, 0, -0.589f, -1};
     const int a = std::abs(levelStep);
-    const float db = levelMode > 2 ? kFine[a] : kSteps[a], root2 = std::numbers::sqrt2_v<float>;
+    const int al = std::clamp(alikeStep, 0, 7);
+    const float db = levelMode > 2 ? kFine[std::min(a, 15)] : kSteps[std::min(a, 7)], root2 = std::numbers::sqrt2_v<float>;
     const float c = std::pow(10.0f, (levelStep < 0 ? -db : db) / 20);   // the left over the right
     const float right = root2 / std::sqrt(1 + c * c), left = c * right;
     if (likenessMode < 3) {
-        const float alpha = 0.5f * std::acos(kAlike[alikeStep]), beta = alpha * (right - left) / root2;
+        const float alpha = 0.5f * std::acos(kAlike[al]), beta = alpha * (right - left) / root2;
         return {{left * std::cos(beta + alpha), 0}, {right * std::cos(beta - alpha), 0},
                 {left * std::sin(beta + alpha), 0}, {right * std::sin(beta - alpha), 0}};
     }
-    const float rho = std::max(kAlike[alikeStep], 0.05f);
+    const float rho = std::max(kAlike[al], 0.05f);
     const float alpha = 0.5f * std::atan2(2 * c * rho, c * c - 1), sum = c + 1 / c;
     const float mu = std::sqrt(1 + (4 * rho * rho - 4) / (sum * sum));
     const float gamma = std::atan(std::sqrt((1 - mu) / (1 + mu)));

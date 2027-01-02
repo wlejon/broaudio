@@ -120,7 +120,12 @@ Value runProcessBlockOnProcessor(const VerifiedDspProcessor& proc, std::span<con
 
     // Case 1: processBlock(numSamples, sampleRate = 48000, startTime = 0)
     if (args[0].isNumber()) {
-        int n = std::max(0, static_cast<int>(args[0].asNumber()));
+        const double nRaw = args[0].asNumber();
+        if (!std::isfinite(nRaw) || nRaw < 0.0 || nRaw > 16777216.0) {
+            ev::throwRangeError("processBlock: numSamples out of range");
+            return ev::undefined();
+        }
+        int n = static_cast<int>(nRaw);
         double sr = (args.size() >= 2 && args[1].isNumber()) ? args[1].asNumber() : 48000.0;
         double st = (args.size() >= 3 && args[2].isNumber()) ? args[2].asNumber() : 0.0;
         std::vector<float> out(static_cast<size_t>(n), 0.0f);
@@ -131,7 +136,7 @@ Value runProcessBlockOnProcessor(const VerifiedDspProcessor& proc, std::span<con
     // Case 2: processBlock(inputFloat32Array, [outputFloat32Array | sampleRate], [startTime])
     if (ev::isTypedArray(args[0])) {
         auto inInfo = ev::typedArrayInfo(args[0]);
-        if (!inInfo.data || inInfo.bytesPerElement != sizeof(float)) {
+        if (!inInfo.data || inInfo.elementKind != ev::elements::Float32) {
             ev::throwTypeError("processBlock: input buffer must be a Float32Array");
             return ev::undefined();
         }
@@ -140,7 +145,7 @@ Value runProcessBlockOnProcessor(const VerifiedDspProcessor& proc, std::span<con
 
         if (args.size() >= 2 && ev::isTypedArray(args[1])) {
             auto outInfo = ev::typedArrayInfo(args[1]);
-            if (!outInfo.data || outInfo.bytesPerElement != sizeof(float)) {
+            if (!outInfo.data || outInfo.elementKind != ev::elements::Float32) {
                 ev::throwTypeError("processBlock: output buffer must be a Float32Array");
                 return ev::undefined();
             }

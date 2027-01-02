@@ -94,6 +94,7 @@ bool spelt(Bits& in, Config& c)
             for (const Slot& s : *some) (in.get(2) == 1 ? raised : level).push_back(s);
             *some = std::move(level);
         }
+    if (in.at() > remarks + 8 * end) return false;
     in.skip(remarks + 8 * end - in.at());
     // The front comes from its middle outwards, so its last pair is left and right.
     std::vector<Slot> slots;

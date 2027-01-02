@@ -7,10 +7,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <thread>
+#if !defined(_WIN32)
+#include <sys/types.h>
+#endif
 
 namespace broaudio::reference {
 
@@ -265,10 +269,28 @@ bool loadBank(const std::string& path, Bank& bank, std::string* error) {
         std::fclose(f);
         return fail(path + ": a different feature layout");
     }
+    constexpr size_t kRowFloats = static_cast<size_t>(kLabelCount + 1 + kFeatureCells);
+    constexpr size_t kRowBytes = kRowFloats * sizeof(float);
+#ifdef _WIN32
+    const int64_t pos = _ftelli64(f);
+    bool sized = pos >= 0 && _fseeki64(f, 0, SEEK_END) == 0;
+    const int64_t end = sized ? _ftelli64(f) : -1;
+    if (sized) sized = _fseeki64(f, pos, SEEK_SET) == 0;
+#else
+    const off_t pos = ftello(f);
+    bool sized = pos >= 0 && fseeko(f, 0, SEEK_END) == 0;
+    const off_t end = sized ? ftello(f) : -1;
+    if (sized) sized = fseeko(f, pos, SEEK_SET) == 0;
+#endif
+    const uint64_t rem = (sized && end >= pos) ? static_cast<uint64_t>(end - pos) : 0;
+    if (!sized || rows > rem / kRowBytes) {
+        std::fclose(f);
+        return fail(path + " is truncated");
+    }
     bank = Bank{};
     bank.heard = heard != 0;
     bank.entries.resize(rows);
-    std::vector<float> row(kLabelCount + 1 + kFeatureCells);
+    std::vector<float> row(kRowFloats);
     for (BankEntry& e : bank.entries) {
         if (std::fread(row.data(), sizeof(float), row.size(), f) != row.size()) {
             std::fclose(f);

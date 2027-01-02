@@ -15,6 +15,8 @@
 
 #include "host_audio_internal.h"
 
+#include <exception>
+
 namespace broaudio::api {
 
 namespace {
@@ -454,19 +456,35 @@ void registerAudioContextPresets(ObjectBuilder& b) {
     // ---- JSON -> object ---------------------------------------------------
     b.def("voicePresetFromJson", 1, [](Value, std::span<const Value> a) -> Value {
         if (a.empty()) return ev::null();
-        return voicePresetToJs(broaudio::voicePresetFromJson(jsonArg(a[0])));
+        try {
+            return voicePresetToJs(broaudio::voicePresetFromJson(jsonArg(a[0])));
+        } catch (const std::exception& e) {
+            return ev::throwTypeError(e.what());
+        }
     });
     b.def("busPresetFromJson", 1, [](Value, std::span<const Value> a) -> Value {
         if (a.empty()) return ev::null();
-        return busPresetToJs(broaudio::busPresetFromJson(jsonArg(a[0])));
+        try {
+            return busPresetToJs(broaudio::busPresetFromJson(jsonArg(a[0])));
+        } catch (const std::exception& e) {
+            return ev::throwTypeError(e.what());
+        }
     });
     b.def("modPresetFromJson", 1, [](Value, std::span<const Value> a) -> Value {
         if (a.empty()) return ev::null();
-        return modPresetToJs(broaudio::modPresetFromJson(jsonArg(a[0])));
+        try {
+            return modPresetToJs(broaudio::modPresetFromJson(jsonArg(a[0])));
+        } catch (const std::exception& e) {
+            return ev::throwTypeError(e.what());
+        }
     });
     b.def("enginePresetFromJson", 1, [](Value, std::span<const Value> a) -> Value {
         if (a.empty()) return ev::null();
-        return enginePresetToJs(broaudio::enginePresetFromJson(jsonArg(a[0])));
+        try {
+            return enginePresetToJs(broaudio::enginePresetFromJson(jsonArg(a[0])));
+        } catch (const std::exception& e) {
+            return ev::throwTypeError(e.what());
+        }
     });
 
     // ---- apply to the live engine ------------------------------------------
